@@ -44,8 +44,7 @@ enum class Kind : std::uint8_t {
   kEvent = 3,
 };
 
-// Section 13. Later slices implement most of these; the numbers are fixed here
-// so every slice and the Python client agree on one table.
+// Section 13. The numbers are fixed: every client has this table too.
 enum class Opcode : std::uint16_t {
   kError = 0x0000,
   kHello = 0x0001,
@@ -882,6 +881,23 @@ inline bool read_key_request(Reader& r, KeyRequest& out) {
   return r.skip(1);
 }
 
+// TEXT. The flags byte was added after the text: a client may leave it out.
+inline constexpr std::uint8_t kTextFlagReplace = 1U << 0;
+
+inline void write_text_request(Writer& w, const std::string& text,
+                               std::uint8_t flags) {
+  w.str(text);
+  if (flags != 0) w.u8(flags);
+}
+
+inline bool read_text_request(Reader& r, std::string& text,
+                              std::uint8_t& flags) {
+  flags = 0;
+  r.str(text);
+  if (r.remaining() > 0) r.u8(flags);
+  return r.ok();
+}
+
 // MOUSE. The button bits are SDL's, which the mouse devices take.
 inline constexpr std::uint8_t kMouseButtonLeft = 1U << 0;
 inline constexpr std::uint8_t kMouseButtonMiddle = 1U << 1;
@@ -1419,6 +1435,31 @@ inline void write_media_slot_request(Writer& w, std::uint8_t slot) {
 inline bool read_media_slot_request(Reader& r, std::uint8_t& slot) {
   r.u8(slot);
   return r.skip(3);
+}
+
+// MEDIA_EJECT reply flags.
+inline constexpr std::uint8_t kMediaEjectUnsaved = 1U << 0;
+
+struct MediaEjected {
+  std::uint64_t generation = 0;
+  std::uint8_t flags = 0;
+  std::string saved_as;  // the disc's writes went here, not to its own file
+};
+
+inline void write_media_ejected(Writer& w, const MediaEjected& m) {
+  w.u64(m.generation);
+  w.u8(m.flags);
+  w.zeros(3);
+  w.str(m.saved_as);
+}
+
+inline bool read_media_ejected(Reader& r, MediaEjected& out) {
+  out = MediaEjected{};
+  if (!r.u64(out.generation)) return false;
+  if (r.remaining() == 0) return true;  // an older core
+  r.u8(out.flags);
+  r.skip(3);
+  return r.str(out.saved_as);
 }
 
 // The tape deck: the last fields of MEDIA_INFO for the tape slot, and the

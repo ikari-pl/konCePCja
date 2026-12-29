@@ -13,7 +13,7 @@
  *   - deep   (state_hash): FNV-1a over every board Device's save() blob — the
  *                          logical machine state. Buildable because B1 (yjpy)
  *                          made save() deterministic + pointer-free across all
- *                          18 devices (device.h contract: logical, versioned).
+ *                          devices (device.h contract: logical, versioned).
  *
  * SHARED SEAM (cv2 invariant #1): the framebuffer this hashes is the one
  * caller-owned RGB24 buffer attached via Machine::attach_framebuffer — the SAME
@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "hw/board.h"
 #include "hw/device.h"
 #include "subcycle/machine.h"
 
@@ -58,33 +59,22 @@ struct NamedDevice {
   const Device* dev;
 };
 
-// The board's 18 devices in a FIXED order (both compared machines enumerate
-// identically, so a plain rolling FNV over them is deterministic without an
-// order-independent combiner). All are hashed, fitted or not: an unfitted
-// peripheral sits at a deterministic construction default, so it costs nothing
-// and adds coverage.
+// Every device on the board, in board order (both compared machines are built
+// alike, so a plain rolling FNV over them is deterministic without an
+// order-independent combiner). Read off the board, not listed here, so a new
+// device is compared from the day it is added. All are hashed, fitted or not:
+// an unfitted peripheral sits at a deterministic construction default, so it
+// costs nothing and adds coverage.
 inline std::vector<NamedDevice> board_devices(
     const subcycle::Machine& machine) {
-  return {
-      {"z80", machine.z80()},
-      {"gate_array", machine.gate_array()},
-      {"crtc", machine.crtc()},
-      {"ppi", machine.ppi()},
-      {"psg", machine.psg()},
-      {"memory", machine.memory()},
-      {"video", machine.video()},
-      {"fdc", machine.fdc()},
-      {"tape", machine.tape()},
-      {"printer", machine.printer()},
-      {"amdrum", machine.amdrum()},
-      {"mf2", machine.mf2()},
-      {"m4", machine.m4()},
-      {"asic", machine.asic()},
-      {"amx", machine.amx()},
-      {"smartwatch", machine.smartwatch()},
-      {"symbiface", machine.symbiface()},
-      {"probe", machine.probe()},
-  };
+  // Machine has no const view of its board; this only reads it.
+  const Board& board = *const_cast<subcycle::Machine&>(machine).board();
+  std::vector<NamedDevice> out;
+  out.reserve(static_cast<size_t>(board.count));
+  for (int i = 0; i < board.count; ++i) {
+    out.push_back({board.dev[i].name, &board.dev[i]});
+  }
+  return out;
 }
 
 // Deep tier, per device: the save() blob (versioned, pointer-free per device.h)

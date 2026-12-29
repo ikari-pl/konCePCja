@@ -741,8 +741,10 @@ dbg::EditTicket DebugTarget::add_symbol(word addr, const std::string& name) {
 
 void DebugTarget::del_symbol(const std::string& name) { submit_sym_del(name); }
 
-void DebugTarget::load_symbols(const std::string& path) {
+bool DebugTarget::load_symbols(const std::string& path, std::string& result) {
+  (void)result;
   submit_sym_load(path);
+  return true;
 }
 
 bool DebugTarget::save_symbols(const std::string& path) {

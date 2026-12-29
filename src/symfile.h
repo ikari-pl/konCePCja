@@ -45,8 +45,10 @@ class Symfile {
   // False when there is no symbol of that name; nothing changed then.
   bool delSymbol(const std::string& name);
 
-  std::string lookupAddr(word addr) const;                    // → name or ""
-  int lookupName(const std::string& name, word& addr) const;  // → 0 on success
+  std::string lookupAddr(word addr) const;  // → name or ""
+  // Returns 0 when found. A name no symbol has as written is found in another
+  // case.
+  int lookupName(const std::string& name, word& addr) const;
   std::vector<std::pair<word, std::string>> listSymbols(
       const std::string& filter = "") const;
   // The symbols and the generation they belong to, taken together.

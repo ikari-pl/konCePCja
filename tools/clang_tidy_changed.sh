@@ -183,9 +183,10 @@ git worktree add --detach --force "$BASE_WT" "$MERGE_BASE" >/dev/null 2>&1 || {
 # A new worktree has its submodules empty, and vendor/SDL is one: every unit
 # that includes SDL then fails to parse at BASE, and the gate stopped on the
 # first PR that touched such a file (#164). Third-party headers are not what
-# this compares, so the baseline borrows the checkout's own.
-for sub in $(git submodule --quiet foreach --recursive 'echo $sm_path' 2>/dev/null); do
-  if [ -d "$sub" ] && [ -z "$(ls -A "$BASE_WT/$sub" 2>/dev/null)" ]; then
+# this compares, so the baseline borrows the checkout's own: whatever is there,
+# as a worktree may hold links to another checkout's instead of a submodule.
+for sub in $(git config -f .gitmodules --get-regexp '\.path$' | cut -d ' ' -f 2-); do
+  if [ -n "$(ls -A "$sub" 2>/dev/null)" ] && [ -z "$(ls -A "$BASE_WT/$sub" 2>/dev/null)" ]; then
     rmdir "$BASE_WT/$sub" 2>/dev/null || rm -rf "${BASE_WT:?}/$sub"
     ln -s "$PWD/$sub" "$BASE_WT/$sub"
   fi

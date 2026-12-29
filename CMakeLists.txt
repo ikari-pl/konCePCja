@@ -23,6 +23,10 @@ set(KONCPC_VERSION "${CMAKE_MATCH_1}")
 # without this line CMake was the half of the fix that silently did nothing.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
              "${CMAKE_SOURCE_DIR}/.release-please-manifest.json")
+# The oldest macOS the app runs on: the makefile's MACOSX_DEPLOYMENT_TARGET.
+# Must be set before project(); ignored on other platforms. vendor/SDL, added
+# below, inherits it.
+set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS version")
 project(koncepcja VERSION ${KONCPC_VERSION} LANGUAGES C CXX)
 # Objective-C++ (src/*.mm) must be enabled here, at the top level and before
 # vendor/SDL is added. Enabled later, next to the .mm glob, CMake 4 never set
@@ -38,6 +42,18 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # ── Options ──────────────────────────────────────────────
 option(WITH_CURL  "Enable libcurl (M4 HTTP)"  OFF)
 option(WITH_JPEG  "Enable libjpeg (AVI rec)"  OFF)
+# Release builds carry the updater (defines KONCPC_UPDATER); it needs a
+# window, so it is ignored when KONCPC_BUILD_MODERN_UI is OFF.  Mirror of the
+# makefile's KONCPC_RELEASE_BUILD=1.  CMake does not link Sparkle, and a
+# macOS release build without it would quietly carry no updater, so it is
+# refused: the macOS release bundle is built by the makefile (macos_bundle).
+option(KONCPC_RELEASE_BUILD "Build with the updater" OFF)
+if(APPLE AND KONCPC_RELEASE_BUILD)
+    message(FATAL_ERROR
+        "A macOS release build needs Sparkle, which only the makefile links: "
+        "run scripts/fetch-sparkle.sh, then "
+        "make ARCH=macos KONCPC_RELEASE_BUILD=1 macos_bundle")
+endif()
 
 # Modern UI gate (P1.5.1 step 4).  ON = the ImGui + SDL_GPU build.  OFF =
 # leave the UI sources out and link a binary that always runs the headless
@@ -57,7 +73,7 @@ execute_process(
 
 # ── SDL3 from vendor submodule ───────────────────────────
 set(SDL_SHARED OFF CACHE BOOL "" FORCE)
-# A vcpkg -static triplet (what CI and the release zips use) builds freetype,
+# A vcpkg -static triplet (what CI and the release zips use) builds
 # libpng and zlib as static libraries against the static C++ runtime. Link
 # ours, SDL and googletest the same way, so koncepcja.exe needs no DLL beside
 # it. With a dynamic triplet everything stays on the DLL runtime as before.
@@ -69,10 +85,10 @@ endif()
 
 set(SDL_STATIC ON  CACHE BOOL "" FORCE)
 set(SDL_TEST   OFF CACHE BOOL "" FORCE)
+include(scripts/apply-sdl-patches.cmake)
 add_subdirectory(vendor/SDL EXCLUDE_FROM_ALL)
 
 # ── External dependencies (vcpkg provides these on Windows) ──
-find_package(Freetype REQUIRED)
 find_package(PNG REQUIRED)
 find_package(ZLIB REQUIRED)
 
@@ -80,7 +96,8 @@ if(WITH_CURL)
     find_package(CURL)
 endif()
 if(WITH_JPEG)
-    find_package(JPEG)
+    # REQUIRED: without it the build would quietly have no AVI recording.
+    find_package(JPEG REQUIRED)
 endif()
 
 # ── Collect main sources ─────────────────────────────────
@@ -113,7 +130,7 @@ endif()
 # Keep this list in sync with MODERN_UI_FILES in the makefile.
 set(MODERN_UI_FILES
     imgui_ui imgui_ui_host devtools_ui debug_target_local command_palette
-    workspace_layout
+    workspace_layout ui_symbols
 )
 list(JOIN MODERN_UI_FILES "|" MODERN_UI_FILES_JOINED)
 set(MODERN_UI_SOURCES_REGEX "src/(${MODERN_UI_FILES_JOINED})\\.cpp$")
@@ -183,10 +200,19 @@ else()
     target_link_libraries(koncepcja_lib PUBLIC SDL3::Headers)
 endif()
 target_link_libraries(koncepcja_lib PUBLIC
-    Freetype::Freetype
     PNG::PNG
     ZLIB::ZLIB
 )
+
+# Opt in to the CoPyCat host. No driver, checkout or USB access in normal builds.
+set(KONCPC_ULTRA_DIR "" CACHE PATH "CoPyCat sim/host/ultra client directory")
+if(KONCPC_ULTRA_DIR)
+    find_package(Threads REQUIRED)
+    target_sources(koncepcja_lib PRIVATE "${KONCPC_ULTRA_DIR}/client.cpp")
+    target_include_directories(koncepcja_lib PUBLIC "${KONCPC_ULTRA_DIR}")
+    target_compile_definitions(koncepcja_lib PUBLIC KONCPC_ULTRA)
+    target_link_libraries(koncepcja_lib PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+endif()
 
 # ── Compile definitions ──────────────────────────────────
 if(GIT_HASH)
@@ -206,6 +232,9 @@ target_compile_definitions(koncepcja_lib PUBLIC KONCPC_VERSION_STRING="v${PROJEC
 # build has it.
 if(KONCPC_BUILD_MODERN_UI)
     target_compile_definitions(koncepcja_lib PUBLIC KONCPC_MODERN_UI KONCPC_SDL)
+    if(KONCPC_RELEASE_BUILD)
+        target_compile_definitions(koncepcja_lib PUBLIC KONCPC_UPDATER)
+    endif()
 endif()
 
 if(WIN32)
@@ -224,7 +253,7 @@ endif()
 
 # ── Platform-specific linking ────────────────────────────
 if(WIN32)
-    target_link_libraries(koncepcja_lib PUBLIC ws2_32 winmm)
+    target_link_libraries(koncepcja_lib PUBLIC ws2_32 winmm winhttp)
 elseif(APPLE)
     find_library(COCOA_FRAMEWORK Cocoa REQUIRED)
     target_link_libraries(koncepcja_lib PUBLIC ${COCOA_FRAMEWORK})
@@ -308,8 +337,16 @@ if(WIN32)
     # directory, so the include path has to name that directory.
     target_sources(koncepcja PRIVATE resources/koncepcja.rc)
     set_source_files_properties(resources/koncepcja.rc PROPERTIES
-        OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/resources/koncepcja.ico"
+        OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/resources/koncepcja.ico;${CMAKE_SOURCE_DIR}/resources/koncepcja.manifest"
     )
+    # The manifest that makes the process code page UTF-8.  Microsoft's linker
+    # merges it into the one it writes; a GNU link takes it from the .rc.
+    if(MSVC)
+        target_sources(koncepcja PRIVATE resources/koncepcja.manifest)
+    else()
+        set_property(SOURCE resources/koncepcja.rc
+            APPEND PROPERTY COMPILE_DEFINITIONS KONCPC_RC_MANIFEST)
+    endif()
 
     # Stage the runtime assets beside the executable so it runs from its own
     # directory -- double-clicked from Explorer, copied elsewhere, or launched
@@ -354,12 +391,15 @@ else()
     if(EXISTS "${CMAKE_SOURCE_DIR}/googletest/CMakeLists.txt")
         add_subdirectory(googletest EXCLUDE_FROM_ALL)
     else()
+        # The commit scripts/fetch-googletest.sh names, in one place.
+        file(STRINGS scripts/fetch-googletest.sh GOOGLETEST_COMMIT
+             REGEX "^COMMIT=")
+        string(REGEX MATCH "[0-9a-f]+" GOOGLETEST_COMMIT "${GOOGLETEST_COMMIT}")
         include(FetchContent)
         FetchContent_Declare(
             googletest
             GIT_REPOSITORY https://github.com/google/googletest.git
-            GIT_TAG        v1.15.2
-            GIT_SHALLOW    TRUE
+            GIT_TAG        ${GOOGLETEST_COMMIT}
         )
         FetchContent_MakeAvailable(googletest)
     endif()
@@ -387,8 +427,12 @@ else()
     target_compile_definitions(test_runner PRIVATE KONCPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
     if(MSVC)
+        # The program's manifest, so the tests read paths as it does (UTF-8).
+        target_sources(test_runner PRIVATE resources/koncepcja.manifest)
         # Relax warnings for test code
         target_compile_options(test_runner PRIVATE /W3 /wd4201 /wd4244 /wd4267 /wd4100)
+    elseif(WIN32)
+        target_sources(test_runner PRIVATE resources/koncepcja.rc)
     endif()
 
     # Register tests with CTest

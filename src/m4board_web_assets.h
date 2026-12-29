@@ -177,7 +177,7 @@ function goBack() {
 
 function doCdOnCpc() {
   fetch('/config.cgi?cd=' + encodeURIComponent(currDir))
-    .then(function() { showToast('CPC directory set to ' + currDir); });
+    .then(function(r) { return cdToast(r, currDir); });
 }
 
 function loadDir(path, skipHistory) {
@@ -215,27 +215,39 @@ function renderFiles(lines) {
 
   for (var d = 0; d < dirs.length; d++) {
     var dpath = currDir + dirs[d].name;
-    html += '<tr class="dir"><td><a href="#" onclick="loadDir(\'' + escAttr(dpath) + '/\');return false">'
-          + esc(dirs[d].name) + '/</a></td><td></td><td></td>'
-          + '<td><a href="#" onclick="doDelete(\'' + escAttr(dpath) + '\');return false" class="del">Del</a></td></tr>';
+    html += '<tr class="dir"><td>' + fileLink('open', dpath, dirs[d].name + '/') + '</td><td></td><td></td>'
+          + '<td>' + fileLink('del', dpath, 'Del') + '</td></tr>';
   }
   for (var k = 0; k < dsks.length; k++) {
     var kpath = currDir + dsks[k].name;
-    html += '<tr class="dsk"><td><a href="#" onclick="loadDir(\'' + escAttr(kpath) + '/\');return false">'
-          + esc(dsks[k].name) + '</a></td><td>' + fmtSize(dsks[k].size) + '</td>'
-          + '<td><a href="#" onclick="doRun(\'' + escAttr(kpath) + '\');return false" class="run">Run</a></td>'
-          + '<td><a href="#" onclick="doDelete(\'' + escAttr(kpath) + '\');return false" class="del">Del</a></td></tr>';
+    html += '<tr class="dsk"><td>' + fileLink('open', kpath, dsks[k].name) + '</td>' + fileCells(kpath, dsks[k].size);
   }
   for (var f = 0; f < files.length; f++) {
     var fpath = currDir + files[f].name;
-    html += '<tr><td><a href="/sd' + encURI(fpath) + '">' + esc(files[f].name) + '</a></td>'
-          + '<td>' + fmtSize(files[f].size) + '</td>'
-          + '<td><a href="#" onclick="doRun(\'' + escAttr(fpath) + '\');return false" class="run">Run</a></td>'
-          + '<td><a href="#" onclick="doDelete(\'' + escAttr(fpath) + '\');return false" class="del">Del</a></td></tr>';
+    html += '<tr><td><a href="' + escAttr('/sd' + encURI(fpath)) + '">' + esc(files[f].name) + '</a></td>'
+          + fileCells(fpath, files[f].size);
   }
   html += '</tbody></table>';
   document.getElementById('file-list').innerHTML = html;
 }
+
+// A name is data, never part of a script: it travels in an attribute, and one
+// listener on the list acts on it.
+function fileLink(action, path, text) {
+  return '<a href="#" class="' + action + '" data-path="' + escAttr(path) + '">' + esc(text) + '</a>';
+}
+function fileCells(path, size) {
+  return '<td>' + fmtSize(size) + '</td><td>' + fileLink('run', path, 'Run') + '</td>'
+       + '<td>' + fileLink('del', path, 'Del') + '</td></tr>';
+}
+document.getElementById('file-list').onclick = function(e) {
+  var path = e.target.getAttribute('data-path');
+  if (path === null) return;
+  e.preventDefault();
+  if (e.target.className === 'open') loadDir(path + '/');
+  else if (e.target.className === 'run') doRun(path);
+  else doDelete(path);
+};
 
 function doRun(path) {
   fetch('/config.cgi?run2=' + encodeURIComponent(path));
@@ -261,9 +273,16 @@ function uploadFiles(files) {
     var fd = new FormData();
     fd.append('file', files[i], currDir + files[i].name);
     var xhr = new XMLHttpRequest();
-    xhr.open('POST', '/', false);
-    xhr.send(fd);
-    status.innerHTML += '<p>' + esc(files[i].name) + ' (' + fmtSize(files[i].size) + ') uploaded</p>';
+    var failure = '';
+    try {
+      xhr.open('POST', '/', false);
+      xhr.send(fd);
+      if (xhr.status !== 200) failure = xhr.responseText || ('error ' + xhr.status);
+    } catch (e) {
+      failure = 'connection lost';
+    }
+    status.innerHTML += '<p>' + esc(files[i].name) + ' (' + fmtSize(files[i].size) + ') ' +
+      (failure ? 'NOT uploaded: ' + esc(failure) : 'uploaded') + '</p>';
   }
   refresh();
 }
@@ -299,10 +318,15 @@ function doRunCmd() {
   if (cmd) fetch('/config.cgi?run=' + encodeURIComponent(cmd))
     .then(function(r) { return r.text(); }).then(function(t) { showToast(t); });
 }
+// A successful cd redirects to this page, which is no message to show.
+function cdToast(r, path) {
+  if (r.ok) { showToast('CPC directory set to ' + path); return; }
+  return r.text().then(showToast);
+}
 function doCdCmd() {
   var path = document.getElementById('cd-path').value.trim();
   if (path) fetch('/config.cgi?cd2=' + encodeURIComponent(path))
-    .then(function(r) { return r.text(); }).then(function(t) { showToast(t); });
+    .then(function(r) { return cdToast(r, path); });
 }
 
 // ── Roms page ──
@@ -341,7 +365,7 @@ function togglePreview(on) {
     var overlay = document.getElementById('preview-overlay');
     overlay.style.display = '';
     var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    previewWs = new WebSocket(proto + '//' + location.host + '/ws/preview');
+    var ws = previewWs = new WebSocket(proto + '//' + location.host + '/ws/preview');
     previewWs.binaryType = 'blob';
     previewWs.onmessage = function(ev) {
       var img = document.getElementById('preview-img');
@@ -351,6 +375,7 @@ function togglePreview(on) {
       if (!previewSized) sizePreview();
     };
     previewWs.onclose = function() {
+      if (previewWs && previewWs !== ws) return;  // switched off and on again
       previewWs = null;
       document.getElementById('preview-toggle').checked = false;
       // Show a blank placeholder on disconnect
@@ -359,7 +384,7 @@ function togglePreview(on) {
       img.alt = 'Disconnected';
     };
     previewWs.onerror = function() {
-      if (previewWs) { previewWs.close(); previewWs = null; }
+      ws.close();
     };
   } else {
     if (previewWs) { previewWs.close(); previewWs = null; }
@@ -383,7 +408,7 @@ function refreshStatus() {
     html += '<tr><td>M4 Board</td><td>' + (s.enabled ? 'Enabled' : 'Disabled') + '</td></tr>';
     html += '<tr><td>SD Path</td><td>' + esc(s.sd_path || '(none)') + '</td></tr>';
     html += '<tr><td>Current Dir</td><td>' + esc(s.current_dir) + '</td></tr>';
-    html += '<tr><td>Open Files</td><td>' + s.open_files + '/4</td></tr>';
+    html += '<tr><td>Open Files</td><td>' + s.open_files + '</td></tr>';
     html += '<tr><td>Commands</td><td>' + s.cmd_count + '</td></tr>';
     html += '<tr><td>Network</td><td>' + (s.network ? 'On' : 'Off') + '</td></tr>';
     html += '<tr><td>CPC</td><td>' + (s.paused ? 'Paused' : 'Running') + '</td></tr>';
@@ -403,7 +428,7 @@ setInterval(function() {
 
 // ── Helpers ──
 function esc(s) { var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
-function escAttr(s) { return s.replace(/'/g, "\\'").replace(/"/g, '&quot;'); }
+function escAttr(s) { return esc(s).replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
 function encURI(s) { return encodeURI(s).replace(/#/g, '%23'); }
 function fmtSize(b) {
   if (!b) return '';

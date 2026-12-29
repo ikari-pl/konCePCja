@@ -8,7 +8,9 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <vector>
 
 #include "hw/board.h"
@@ -65,6 +67,24 @@ TEST(AmxMouse, DrivesRow9LinesOnlyWhilePluggedAndSelected) {
   EXPECT_NE(lines & (1 << 0), 0) << "no vertical motion";
 }
 
+TEST(AmxMouse, EachDirectionAndButtonHasItsOwnLine) {
+  struct Input {
+    int dx, dy;
+    uint8_t buttons;  // SDL order: 1 left, 2 middle, 4 right
+    int low;          // the one line that must be low
+  };
+  for (const Input& i :
+       {Input{0, -1, 0, 0}, Input{0, 1, 0, 1}, Input{-1, 0, 0, 2},
+        Input{1, 0, 0, 3}, Input{0, 0, 1, 4}, Input{0, 0, 4, 5},
+        Input{0, 0, 2, 6}}) {
+    AmxRig rig;
+    make_rig(rig);
+    amx_set_plugged(&rig.dev, 1);
+    amx_feed(&rig.dev, i.dx, i.dy, i.buttons);
+    EXPECT_EQ(select_row(rig, 9), 0xFF & ~(1 << i.low)) << "line " << i.low;
+  }
+}
+
 TEST(AmxMouse, OneMickeyPerDeselectReselectCycle) {
   AmxRig rig;
   make_rig(rig);
@@ -84,6 +104,28 @@ TEST(AmxMouse, OneMickeyPerDeselectReselectCycle) {
   amx_peek(&rig.dev, &r);
   EXPECT_EQ(r.mickeys_x, 0);
   EXPECT_EQ(r.mickeys_y, 0);
+}
+
+// Slow movement: one mickey per frame, fed while the program is already
+// scanning, must arrive as one pulse per mickey.
+TEST(AmxMouse, SlowMovementArrivesWhole) {
+  AmxRig rig;
+  make_rig(rig);
+  amx_set_plugged(&rig.dev, 1);
+  for (const int per_frame : {1, -1, 2, 3}) {
+    int reads = 0;
+    const int bit = per_frame > 0 ? 3 : 2;
+    select_row(rig, 9);
+    select_row(rig, 0);
+    for (int frame = 0; frame < 20; ++frame) {
+      amx_feed(&rig.dev, per_frame, 0, 0);
+      for (int scan = 0; scan < 6; ++scan) {
+        if ((select_row(rig, 9) & (1 << bit)) == 0) reads++;
+        select_row(rig, 0);
+      }
+    }
+    EXPECT_EQ(reads, 20 * std::abs(per_frame)) << per_frame << " per frame";
+  }
 }
 
 TEST(AmxMouse, ResetClearsMotionButKeepsThePlug) {

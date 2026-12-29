@@ -14,13 +14,15 @@ struct FakeFs {
   std::set<std::string> writable;
   std::vector<std::string> probed;
 
-  ConfigSavePreflight check(const std::string& path) {
+  ConfigSavePreflight check(const std::string& path,
+                            bool parents_created = false) {
     return config_save_preflight(
         path, [this](const std::string& p) { return existing.count(p) > 0; },
         [this](const std::string& p) {
           probed.push_back(p);
           return writable.count(p) > 0;
-        });
+        },
+        parents_created);
   }
 };
 }  // namespace
@@ -82,4 +84,31 @@ TEST(ConfigSavePreflight, MissingRelativeNameWithDirectoryChecksThatDirectory) {
   fs.writable = {"sub"};
   EXPECT_EQ(fs.check("sub/new.cfg"), ConfigSavePreflight::Ok);
   EXPECT_EQ(fs.probed, std::vector<std::string>{"sub"});
+}
+
+// A bundle config saved to the profile path for the first time: the save
+// creates ~/.config/koncepcja, so the nearest existing directory is probed.
+TEST(ConfigSavePreflight, CreatedParentsCheckTheNearestExistingDirectory) {
+  FakeFs fs;
+  fs.existing = {"/home/u"};
+  fs.writable = {"/home/u"};
+  EXPECT_EQ(fs.check("/home/u/.config/koncepcja/koncepcja.cfg", true),
+            ConfigSavePreflight::Ok);
+  EXPECT_EQ(fs.probed, std::vector<std::string>{"/home/u"});
+
+  FakeFs ro;
+  ro.existing = {"/home/u"};
+  EXPECT_EQ(ro.check("/home/u/.config/koncepcja/koncepcja.cfg", true),
+            ConfigSavePreflight::NotWritable);
+  EXPECT_EQ(ro.probed, std::vector<std::string>{"/home/u"});
+}
+
+// Without it, only the file's own directory counts, as before.
+TEST(ConfigSavePreflight, WithoutCreatedParentsOnlyTheDirectoryCounts) {
+  FakeFs fs;
+  fs.existing = {"/home/u"};
+  fs.writable = {"/home/u"};
+  EXPECT_EQ(fs.check("/home/u/.config/koncepcja/koncepcja.cfg"),
+            ConfigSavePreflight::NotWritable);
+  EXPECT_EQ(fs.probed, std::vector<std::string>{"/home/u/.config/koncepcja"});
 }

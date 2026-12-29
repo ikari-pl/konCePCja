@@ -18,7 +18,9 @@ resulting bytes are written directly into CPC memory at the addresses your sourc
 specifies. Assembly happens in two passes --- the first builds the symbol table
 and measures each instruction, the second emits the bytes --- so labels can be
 referenced before they are defined. Errors are reported with line numbers, and
-the symbol table from a successful assembly is available for inspection and for
+nothing is written to memory while there are any. A word alone on a line is a
+label; when nothing refers to it you get a warning, because a mistyped `exz`
+looks the same. The symbol table from a successful assembly is available for inspection and for
 the disassembler.
 
 #figure(image("../images/devtools-assembler.png", width: 80%), caption: [The assembler window with a short example assembled to #port[\&4000]: source on the left with syntax highlighting, and the toolbar to assemble, check, format, load, and save])
@@ -31,18 +33,21 @@ expression evaluator.
 #table(
   columns: (auto, 1fr), stroke: 0.4pt + rule-grey, inset: 5pt,
   [*Element*], [*Form*],
-  [Label], [`name:` at the start of a line; referenced by name],
+  [Label], [`name:` (or `name`, or `.name`) at the start of a line; referenced by name],
   [Origin], [`org <addr>` sets the assembly address],
-  [Define bytes], [`db` / `defb` --- one or more byte values or a string],
+  [Define bytes], [`db` / `defb` --- byte values and strings, separated by commas; `defm` and `text` mean the same],
   [Define words], [`dw` / `defw` --- 16-bit values],
   [Define space], [`ds` / `defs <n>` --- reserve n bytes],
-  [Constant], [`name equ <value>`],
+  [Constant], [`name equ <value>`, or `name defl <value>` for one that can change from line to line],
+  [Character], [`'A'` or `"A"` anywhere a number fits],
   [Comment], [`;` to end of line],
 )
 
 #idx("number prefixes")In expressions, #cmd[\&] (or #cmd[\#]) introduces a
 hexadecimal number and #cmd[%] a binary one; the usual arithmetic and bitwise
-operators are available.
+operators are available, `and`, `or`, `xor` and `mod` also as words. Operators
+apply from left to right. A value has to fit its operand: `ld a,300` and
+`ld a,(ix+200)` are errors.
 
 ```
         org   &4000
@@ -77,7 +82,7 @@ the results:
   [`asm text <source>`], [Set the source buffer],
   [`asm load <file>`], [Load source from a file],
   [`asm assemble`], [Assemble into memory],
-  [`asm errors`], [Read back any assembly errors],
+  [`asm errors`], [Read back any assembly errors and warnings],
   [`asm symbols`], [Read the resulting symbol table],
   [`asm source`], [Read the current source buffer],
 )

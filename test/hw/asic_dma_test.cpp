@@ -7,13 +7,17 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 
+#include "asic_debug.h"
 #include "hw/asic.h"
 #include "hw/board.h"
+#include "hw/gate_array.h"
 #include "hw/psg.h"
+#include "hw_views.h"
 
 namespace {
 
@@ -43,17 +47,20 @@ Device ram_device(Ram* s) {
 struct Hsync {
   int t;
   int period;
-  int lines_per_frame = 0;  // 0 = no wrap (frame_line grows monotonically)
-  int start = 0;            // where in the line HSYNC begins
+  int lines_per_frame = 0;       // 0 = no wrap (frame_line grows monotonically)
+  int start = 0;                 // where in the line HSYNC begins
+  const Device* asic = nullptr;  // for its raster interrupt's line
 };
 void hsync_tick(void* self, const Bus*, Bus* out) {
   Hsync* h = static_cast<Hsync*>(self);
   const int at = h->t % h->period;
   out->vid.hsync = at >= h->start && at < h->start + 4;
-  // Drive the frame scanline too, as the real CRTC does — the ASIC's PRI counts
-  // off VidBus.frame_line (one per scanline from frame top), not raw HSYNCs.
+  // Drive the frame scanline too, and say when it is the raster interrupt's, as
+  // the real CRTC does.
   const int lpf = h->lines_per_frame > 0 ? h->lines_per_frame : 1000000;
   out->vid.frame_line = static_cast<uint16_t>((h->t / h->period) % lpf);
+  const int pri = h->asic ? asic_vid_pri_line(h->asic) : 0;
+  out->vid.raster = pri != 0 && out->vid.frame_line == pri;
   h->t++;
 }
 size_t hsync_size(const void*) { return sizeof(Hsync); }
@@ -137,6 +144,7 @@ TEST(AsicDma, FetchesListWritesPsgAdvancesSource) {
   board_add(&board, pdev);
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
 
@@ -189,6 +197,7 @@ TEST(AsicDma, PauseDelaysTheNextFetch) {
   board_add(&board, pdev);
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
 
@@ -240,6 +249,7 @@ TEST(AsicDma, IntOpcodeRaisesIrqAndVectorsOnAck) {
   board_add(&board, pdev);
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
 
@@ -258,7 +268,17 @@ TEST(AsicDma, IntOpcodeRaisesIrqAndVectorsOnAck) {
 
   // DCSR (&6C0F) readback: channel 0 enable = bit 0, channel 0 INT flag =
   // bit 6.
+  // The debugger's dump prints the byte the bridge copies out of the page.
+  std::vector<byte> page(0x4000);
+  page[0x2C0F] = asic_page_peek(&adev, 0x2C0F);
+  byte* const saved_page = pbRegisterPage;
+  pbRegisterPage = page.data();
+  const std::string dump = asic_dump_interrupts();
+  pbRegisterPage = saved_page;
   const uint8_t dcsr = pgread(&board, 0x6C0F);
+  char want[16];
+  std::snprintf(want, sizeof(want), "dcsr: %02X", dcsr);
+  EXPECT_NE(dump.find(want), std::string::npos) << dump;
   EXPECT_EQ(dcsr & 0x01, 0x01) << "DCSR bit 0 = channel 0 enabled";
   EXPECT_EQ(dcsr & 0x40, 0x40)
       << "DCSR bit 6 = channel 0 interrupt flag (cpcwiki)";
@@ -284,6 +304,7 @@ TEST(AsicDma, PriRaisesIrqAtScanline) {
   board_add(&board, ram_device(&ram));
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
 
@@ -319,6 +340,7 @@ TEST(AsicDma, PriFiresAtExactLineNotBefore) {
   board_add(&board, ram_device(&ram));
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
   unlock(&board);
@@ -351,6 +373,7 @@ TEST(AsicDma, PriFiresAtTheLinesHsync) {
   board_init(&board);
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
   unlock(&board);
@@ -379,6 +402,7 @@ TEST(AsicDma, PriLineZeroDefersToGateArray) {
   board_add(&board, ram_device(&ram));
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
   unlock(&board);  // pri_line stays 0 (never written)
@@ -404,6 +428,7 @@ TEST(AsicDma, PriReArmsEachFrame) {
   board_add(&board, ram_device(&ram));
   board_add(&board, adev);
   board_add(&board, hsync_device(&hs));
+  hs.asic = &adev;
   board_reset(&board);
   asic_set_plugged(&adev, 1);
   unlock(&board);
@@ -452,6 +477,7 @@ struct DmaRig {
     board_add(&board, pdev);
     board_add(&board, adev);
     board_add(&board, hsync_device(&hs));
+    hs.asic = &adev;
     board_reset(&board);
     asic_set_plugged(&adev, 1);
     unlock(&board);
@@ -684,6 +710,45 @@ TEST(AsicAck, RasterFirstThenDmaOnTheNextAck) {
   }
 }
 
+// The Gate Array's 52-line interrupt is a raster source too: with a DMA
+// interrupt waiting beside it, the acknowledge serves the raster (vector | 6,
+// DCSR bit 7) and leaves the DMA one, so neither is lost.
+TEST(AsicAck, The52LineRequestIsServedBeforeADma) {
+  for (const bool fast : {false, true}) {
+    SCOPED_TRACE(fast ? "fast" : "per-cycle");
+    std::vector<uint8_t> gmem(ga_state_size());
+    Device gdev = ga_init(gmem.data());
+    DmaRig r;
+    ga_attach_asic(&gdev, &r.adev);
+    // The Gate Array before the ASIC, as on the machine's board.
+    board_init(&r.board);
+    board_add(&r.board, ram_device(&r.ram));
+    board_add(&r.board, gdev);
+    board_add(&r.board, r.pdev);
+    board_add(&r.board, r.adev);
+    r.put16(0x8000, kIntStop);
+    pgwrite(&r.board, 0x6805, 0x31);
+    r.start_ch0(0x8000);
+    // One HSYNC by hand runs the list; then the 52-line request.
+    r.board.bus.vid.hsync = true;
+    r.run(40);
+    ASSERT_TRUE(r.dma_int0());
+    ga_poke_counters(&gdev, 0, 0, 1);
+    auto acknowledge = [&]() -> uint8_t {
+      if (!fast) return ack(&r.board);
+      ga_batch_int_ack(&gdev);
+      return asic_batch_int_ack(&r.adev);
+    };
+    EXPECT_EQ(acknowledge(), 0x36) << "raster first";
+    EXPECT_EQ(asic_page_peek(&r.adev, 0x2C0F) & 0x80, 0x80);
+    EXPECT_TRUE(r.dma_int0()) << "the DMA source still waits";
+    r.board.bus = bus_resting();
+    r.run(2);
+    EXPECT_EQ(acknowledge(), 0x34) << "then DMA channel 0";
+    EXPECT_EQ(asic_page_peek(&r.adev, 0x2C0F) & 0x80, 0);
+  }
+}
+
 // The Z80's acknowledge holds m1+iorq for several master ticks: one source is
 // served, and every tick of the cycle drives the same vector.
 TEST(AsicAck, MultiTickAckCycleServesOneSource) {
@@ -721,7 +786,8 @@ void cpu_select_psg(DmaRig& r, Select how, uint8_t reg) {
     else
       asic_fast_io_write(&r.adev, port, val, -1);
   };
-  out(0xF400, reg);  // PPI port A = the register number
+  out(0xF700, 0x82);  // port A an output
+  out(0xF400, reg);   // PPI port A = the register number
   if (how == Select::kBusPortC || how == Select::kFastPortC) {
     out(0xF600, 0xC0);  // port C: BDIR = BC1 = 1, latch
     out(0xF600, 0x00);  // inactive
@@ -776,6 +842,10 @@ TEST(AsicReadBack, AsAGx4000) {
   pgwrite(&r.board, 0x6C0F, 0x05);
   for (uint16_t a = 0x6C00; a < 0x6C10; ++a) expect_read(a, 0x05);
   EXPECT_EQ(asic_page_peek(&r.adev, 0x2C01), 0x82);
+  // Where there is no register, what was written does not come back.
+  for (const uint16_t a : {0x5000, 0x5FFF, 0x6080, 0x63FF, 0x6440, 0x67FF,
+                           0x6810, 0x6BFF, 0x6C10, 0x7FFF})
+    check(a, {0xA5}, {0});
 }
 
 // After a DMA LOAD the AY bus's last cycle latches the CPU's register again,
@@ -821,11 +891,12 @@ TEST(AsicDmaPsg, LoadReLatchesTheCpuRegister) {
   }
 }
 
-// An 8255 mode set clears every output latch, port A included: a PSG latch
-// by bit-set right after it selects register 0, not the register port A
-// held before the mode set. The DMA's re-latch cycle replays that selection.
-TEST(AsicDmaPsg, ModeSetClearsPortABeforeTheReLatch) {
-  for (const bool bus : {true, false}) {
+// The Plus's PPI keeps port A over a mode set, and gives &FF there as an input
+// (Arnold V specs). The DMA's re-latch cycle replays what the PSG then latched.
+TEST(AsicDmaPsg, ModeSetLeavesPortAForTheReLatch) {
+  for (const int i : {0, 1, 2, 3}) {
+    const bool bus = (i & 1) == 0;
+    const bool input = (i & 2) != 0;
     SCOPED_TRACE(bus ? "bus" : "fast");
     const PsgRestoreGuard guard;
     asic_set_dma_psg_restore(1);
@@ -838,8 +909,8 @@ TEST(AsicDmaPsg, ModeSetClearsPortABeforeTheReLatch) {
       else
         asic_fast_io_write(&r.adev, port, val, -1);
     };
-    out(0xF400, 14);    // port A = 14
-    out(0xF700, 0x82);  // mode set: port A (and C) back to 0
+    out(0xF400, 14);  // port A = 14
+    out(0xF700, input ? 0x92 : 0x82);
     out(0xF700, 0x0F);  // bit-set BDIR
     out(0xF700, 0x0D);  // bit-set BC1: latch port A
     out(0xF700, 0x0C);
@@ -852,7 +923,7 @@ TEST(AsicDmaPsg, ModeSetClearsPortABeforeTheReLatch) {
       if (r.board.bus.ay.bdir && r.board.bus.ay.bc1)
         last_latch = r.board.bus.ay.da;
     }
-    EXPECT_EQ(last_latch, 0) << "the re-latch replays register 0, not 14";
+    EXPECT_EQ(last_latch, input ? 0xFF : 14);
   }
 }
 

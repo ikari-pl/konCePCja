@@ -2,7 +2,10 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <optional>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -12,12 +15,40 @@ class DataAreaManagerTest : public ::testing::Test {
   DataAreaManager mgr_;
 };
 
+// The text IPC marks and clears from its own thread while a window looks areas
+// up and draws what it found.
+TEST_F(DataAreaManagerTest, AreasFoundOutliveAChangeFromAnotherThread) {
+  mgr_.mark(0x1000, 0x10FF, DataType::BYTES, "a label too long to be inline");
+  std::atomic<bool> stop{false};
+  std::thread writer([&] {
+    while (!stop.load()) {
+      mgr_.mark(0x1000, 0x10FF, DataType::BYTES,
+                "a label too long to be inline");
+      mgr_.mark(0x2000, 0x20FF, DataType::TEXT, "another one, just as long");
+      mgr_.clear_all();
+    }
+  });
+  uint8_t const mem[8] = {};
+  for (int i = 0; i < 20000; i++) {
+    if (auto const a = mgr_.find(0x1005)) {
+      EXPECT_EQ("a label too long to be inline", a->label);
+      int covered = 0;
+      EXPECT_FALSE(
+          DataAreaManager::format_area(*a, 0x1005, mem, sizeof(mem), covered)
+              .empty());
+    }
+    EXPECT_LE(mgr_.list().size(), 2u);
+  }
+  stop.store(true);
+  writer.join();
+}
+
 // --- find() tests ---
 
 TEST_F(DataAreaManagerTest, FindReturnsAreaContainingAddress) {
   mgr_.mark(0x1000, 0x100F, DataType::BYTES, "table1");
-  const DataArea* a = mgr_.find(0x1005);
-  ASSERT_NE(a, nullptr);
+  std::optional<DataArea> a = mgr_.find(0x1005);
+  ASSERT_TRUE(a.has_value());
   EXPECT_EQ(a->start, 0x1000);
   EXPECT_EQ(a->end, 0x100F);
   EXPECT_EQ(a->type, DataType::BYTES);
@@ -26,16 +57,16 @@ TEST_F(DataAreaManagerTest, FindReturnsAreaContainingAddress) {
 
 TEST_F(DataAreaManagerTest, FindReturnsNullptrForAddressOutside) {
   mgr_.mark(0x1000, 0x100F, DataType::BYTES);
-  EXPECT_EQ(mgr_.find(0x0FFF), nullptr);
-  EXPECT_EQ(mgr_.find(0x1010), nullptr);
+  EXPECT_FALSE(mgr_.find(0x0FFF).has_value());
+  EXPECT_FALSE(mgr_.find(0x1010).has_value());
 }
 
 TEST_F(DataAreaManagerTest, FindAtBoundaries) {
   mgr_.mark(0x2000, 0x2003, DataType::WORDS);
-  EXPECT_NE(mgr_.find(0x2000), nullptr);
-  EXPECT_NE(mgr_.find(0x2003), nullptr);
-  EXPECT_EQ(mgr_.find(0x1FFF), nullptr);
-  EXPECT_EQ(mgr_.find(0x2004), nullptr);
+  EXPECT_TRUE(mgr_.find(0x2000).has_value());
+  EXPECT_TRUE(mgr_.find(0x2003).has_value());
+  EXPECT_FALSE(mgr_.find(0x1FFF).has_value());
+  EXPECT_FALSE(mgr_.find(0x2004).has_value());
 }
 
 // --- Overlapping regions ---
@@ -44,13 +75,13 @@ TEST_F(DataAreaManagerTest, OverlappingRegionOverwritesFirst) {
   mgr_.mark(0x1000, 0x100F, DataType::BYTES, "first");
   mgr_.mark(0x1008, 0x101F, DataType::WORDS, "second");
   // First area should have been removed due to overlap
-  const DataArea* a = mgr_.find(0x1000);
+  std::optional<DataArea> a = mgr_.find(0x1000);
   // Address 0x1000 is no longer covered (old area removed, new starts at
   // 0x1008)
-  EXPECT_EQ(a, nullptr);
+  EXPECT_FALSE(a.has_value());
   // Address 0x1010 should be in the new area
   a = mgr_.find(0x1010);
-  ASSERT_NE(a, nullptr);
+  ASSERT_TRUE(a.has_value());
   EXPECT_EQ(a->start, 0x1008);
   EXPECT_EQ(a->type, DataType::WORDS);
 }
@@ -61,8 +92,8 @@ TEST_F(DataAreaManagerTest, ClearRemovesSpecificArea) {
   mgr_.mark(0x1000, 0x100F, DataType::BYTES);
   mgr_.mark(0x2000, 0x200F, DataType::WORDS);
   mgr_.clear(0x1000);
-  EXPECT_EQ(mgr_.find(0x1005), nullptr);
-  EXPECT_NE(mgr_.find(0x2005), nullptr);
+  EXPECT_FALSE(mgr_.find(0x1005).has_value());
+  EXPECT_TRUE(mgr_.find(0x2005).has_value());
 }
 
 // --- clear_all() ---
@@ -72,9 +103,9 @@ TEST_F(DataAreaManagerTest, ClearAllRemovesEverything) {
   mgr_.mark(0x2000, 0x200F, DataType::WORDS);
   mgr_.mark(0x3000, 0x300F, DataType::TEXT);
   mgr_.clear_all();
-  EXPECT_EQ(mgr_.find(0x1005), nullptr);
-  EXPECT_EQ(mgr_.find(0x2005), nullptr);
-  EXPECT_EQ(mgr_.find(0x3005), nullptr);
+  EXPECT_FALSE(mgr_.find(0x1005).has_value());
+  EXPECT_FALSE(mgr_.find(0x2005).has_value());
+  EXPECT_FALSE(mgr_.find(0x3005).has_value());
 }
 
 // --- list() ---
@@ -155,7 +186,27 @@ TEST_F(DataAreaManagerTest, FormatAtReturnsEmptyForNonDataAddress) {
 }
 
 TEST_F(DataAreaManagerTest, FindReturnsNullptrWhenEmpty) {
-  EXPECT_EQ(mgr_.find(0x1234), nullptr);
+  EXPECT_FALSE(mgr_.find(0x1234).has_value());
+}
+
+TEST_F(DataAreaManagerTest, FormatAtWordsKeepsTheOddLastByte) {
+  mgr_.mark(0x4000, 0x4004, DataType::WORDS);
+  uint8_t mem[] = {1, 2, 3, 4, 5};
+  int consumed = 0;
+  EXPECT_EQ(mgr_.format_at(0x4000, mem, sizeof(mem), &consumed),
+            "dw $0201,$0403");
+  EXPECT_EQ(consumed, 4);
+  EXPECT_EQ(mgr_.format_at(0x4004, mem + 4, 1, &consumed), "db $05");
+  EXPECT_EQ(consumed, 1);
+  // The range asked for ends in the middle of a word.
+  EXPECT_EQ(mgr_.format_at(0x4000, mem, 1, &consumed), "db $01");
+  EXPECT_EQ(consumed, 1);
+}
+
+TEST_F(DataAreaManagerTest, FormatAtTextWritesAQuoteAsANumber) {
+  mgr_.mark(0x0000, 0x0002, DataType::TEXT);
+  uint8_t mem[] = {'"', 'A', '"'};
+  EXPECT_EQ(mgr_.format_at(0x0000, mem, sizeof(mem)), "db $22,\"A\",$22");
 }
 
 }  // namespace

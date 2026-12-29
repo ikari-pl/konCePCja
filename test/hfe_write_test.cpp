@@ -11,6 +11,7 @@
 #include "flux_encode_util.h"
 #include "hfe.h"
 #include "hw/flux.h"
+#include "hw/flux_synth.h"
 #include "ipf.h"
 #include "mfm_encode.h"
 
@@ -121,5 +122,44 @@ TEST(HfeWrite, DiskLevelNewDiscDecodesBackToDskSectors) {
       EXPECT_EQ(restored[track][sector].payload,
                 original[track][sector].payload)
           << "track " << track << " sector " << sector;
+  }
+}
+
+// An A2R capture is on 125 ns ticks, and a real drive is never exactly on
+// speed: neither may change how many bitcells an interval counts.
+TEST(HfeWrite, CleanTracksOfACoarseOrOffSpeedCaptureStayReadable) {
+  struct Capture {
+    double cell;  // ticks per bitcell
+    uint8_t resolution;
+  };
+  for (const Capture& capture :
+       {Capture{80.0, 0}, Capture{16.0, 4}, Capture{89.0, 0}}) {
+    const auto content = fluxsynth::amsdos_content(2);
+    std::vector<uint8_t> scp =
+        fluxsynth::scp_from_sectors(content, capture.cell);
+    scp[0x0B] = capture.resolution;
+    std::vector<uint8_t> dsk(256 * 1024);
+    const long dsk_len = flux_scp_to_dsk(scp.data(), scp.size(), dsk.data(),
+                                         dsk.size(), nullptr);
+    ASSERT_GT(dsk_len, 0);
+
+    std::vector<uint8_t> hfe;
+    std::vector<uint8_t> back;
+    ASSERT_EQ(hfe_from_disk(scp.data(), scp.size(), dsk.data(),
+                            static_cast<std::size_t>(dsk_len), nullptr, 0, hfe),
+              0);
+    ASSERT_EQ(hfe_to_scp(hfe.data(), hfe.size(), back), 0);
+    std::vector<uint8_t> payload(FLUX_TRACK_PAYLOAD);
+    for (uint8_t cyl = 0; cyl < 2; cyl++) {
+      FluxTrack track{};
+      ASSERT_EQ(flux_decode_track_rev(back.data(), back.size(), cyl, 0, &track,
+                                      payload.data(), payload.size()),
+                0);
+      ASSERT_EQ(track.count, 9) << capture.cell << " ticks per cell";
+      for (int i = 0; i < 9; i++)
+        EXPECT_EQ(std::memcmp(payload.data() + track.sec[i].off,
+                              content[cyl][i].data.data(), 512),
+                  0);
+    }
   }
 }

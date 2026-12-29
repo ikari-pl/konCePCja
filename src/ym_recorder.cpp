@@ -5,6 +5,8 @@
 #include <cstring>
 #include <string>
 
+#include "recording_file.h"
+
 namespace {
 
 bool write_be_u16(uint16_t val, FILE* f) {
@@ -33,17 +35,14 @@ std::string YmRecorder::start(const std::string& path) {
     return "already recording";
   }
 
-  // Verify the path is writable by opening it briefly
-  FILE* f = fopen(path.c_str(), "wb");
-  if (!f) {
+  file_ = out_.open(path);
+  if (!file_) {
     return std::string("cannot open file: ") + strerror(errno);
-  }
-  if (fclose(f) != 0) {
-    return std::string("cannot close file: ") + strerror(errno);
   }
 
   path_ = path;
   frames_.clear();
+  stored_shape_ = -1;
   recording_ = true;
   error_.clear();
   active_.store(true);
@@ -66,9 +65,15 @@ RecordingStopResult YmRecorder::stop_and_report() {
   uint32_t const count = static_cast<uint32_t>(frames_.size());
 
   errno = 0;
-  if (!write_ym5_file()) {
+  bool const written = write_ym5_file(file_);
+  file_ = nullptr;
+  if (written) {
+    error_ = out_.commit();
+  } else {
     error_ = std::string("cannot write: ") +
              (errno != 0 ? strerror(errno) : "I/O error");
+    std::string const kept = out_.keep();
+    if (!kept.empty()) error_ += "; " + kept;
   }
 
   r.was_recording = true;
@@ -80,13 +85,21 @@ RecordingStopResult YmRecorder::stop_and_report() {
   return r;
 }
 
-void YmRecorder::capture_frame(const uint8_t* regs) {
+void YmRecorder::capture_frame(const uint8_t* regs, bool shape_written) {
   std::scoped_lock const lock(mutex_);
   if (!recording_) return;
 
   std::array<uint8_t, 14> frame;
   for (int i = 0; i < NUM_REGISTERS; i++) {
     frame[i] = regs[i];
+  }
+  // A channel that follows the envelope needs its shape in the file, also
+  // when it was written before the recording began (or came with a snapshot).
+  bool const envelope_used = ((regs[8] | regs[9] | regs[10]) & 0x10) != 0;
+  if (shape_written || (envelope_used && regs[ENV_SHAPE] != stored_shape_)) {
+    stored_shape_ = regs[ENV_SHAPE];
+  } else {
+    frame[ENV_SHAPE] = SHAPE_NOT_WRITTEN;
   }
   frames_.push_back(frame);
 }
@@ -111,10 +124,8 @@ std::string YmRecorder::current_path() const {
   return path_;
 }
 
-bool YmRecorder::write_ym5_file() {
-  FILE* f = fopen(path_.c_str(), "wb");
-  if (!f) return false;
-
+// Writes the file and closes it.
+bool YmRecorder::write_ym5_file(FILE* f) const {
   bool ok = true;
   uint32_t const num_frames = static_cast<uint32_t>(frames_.size());
 
@@ -157,11 +168,12 @@ bool YmRecorder::write_ym5_file() {
   ok = ok && fputc(0, f) != EOF;
 
   // 13. Register data: interleaved format
-  // 14 blocks, each block is num_frames bytes (one byte per frame for that
+  // 16 blocks, each block is num_frames bytes (one byte per frame for that
   // register)
-  for (int reg = 0; reg < NUM_REGISTERS && ok; reg++) {
+  for (int reg = 0; reg < NUM_FILE_REGISTERS && ok; reg++) {
     for (uint32_t frame = 0; frame < num_frames && ok; frame++) {
-      ok = ok && (fputc(frames_[frame][reg], f) != EOF);
+      int const val = reg < NUM_REGISTERS ? frames_[frame][reg] : 0;
+      ok = ok && (fputc(val, f) != EOF);
     }
   }
 

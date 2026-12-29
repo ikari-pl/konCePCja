@@ -25,7 +25,7 @@ Device smartwatch_init(void* storage);
 void smartwatch_peek(const Device* dev, SmartwatchRegs* out);
 
 /* The host clock, in the DS1216's own register layout (8 BCD bytes:
- * hundredths, seconds, minutes, hours | 0x80 for 24h mode, day-of-week,
+ * hundredths, seconds, minutes, hours (bit 7 clear: 24h mode), day-of-week,
  * day, month, year). The FSM latches the CURRENT value on a pattern match
  * (spec §4); the host refreshes it whenever it likes. */
 void smartwatch_set_time(const Device* dev, const uint8_t bcd[8]);

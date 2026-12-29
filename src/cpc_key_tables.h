@@ -15,6 +15,9 @@ inline const std::map<std::string, CPC_KEYS>& cpc_key_names() {
       {"ESC", CPC_ESC},
       {"RETURN", CPC_RETURN},
       {"ENTER", CPC_RETURN},
+      // The keypad's own ENTER and full stop.
+      {"KP_ENTER", CPC_ENTER},
+      {"KP_DOT", CPC_FPERIOD},
       {"SPACE", CPC_SPACE},
       {"TAB", CPC_TAB},
       {"DEL", CPC_DEL},
@@ -106,7 +109,7 @@ inline const std::map<char, CPC_KEYS>& cpc_char_to_key() {
 // CTRL/CONTROL -> MOD_CPC_CTRL; SHIFT/LSHIFT/RSHIFT -> MOD_CPC_SHIFT. Case-
 // insensitive. The flags ride in the CPCScancode high byte, so OR-ing them
 // into a base key's scancode makes the matrix write set the modifier rows in
-// the same atomic ipc_apply_keypress call.
+// the same atomic applyKeypressDirect call.
 inline CPCScancode cpc_modifier_flag(const std::string& name) {
   std::string upper = name;
   for (auto& c : upper)

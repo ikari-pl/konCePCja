@@ -23,8 +23,9 @@ to start with both the AMX mouse and the Symbiface II board active:
 ./koncepcja -O input.amx_mouse=1 -O peripheral.symbiface=1 game.dsk
 ```
 
-The light gun (phaser) is toggled at runtime with its function key instead. Each
-section below names the I/O ports its device uses --- which the developer tools
+The light gun is different: #fkey[Shift+F7] steps through off, Magnum Phaser and
+Trojan Light Phazer while the emulator runs (the configuration key is
+#cfg-key[input.lightgun]). Each section below names the I/O ports its device uses --- which the developer tools
 (Chapter 7) can watch with an I/O breakpoint when you are debugging peripheral
 software.
 
@@ -32,14 +33,14 @@ software.
 
 #idx("Digiblaster")A simple 8-bit digital-to-analogue converter (DAC: it turns
 a number into a voltage) on the printer port. The DAC is linear: konCePCja
-centres the printer-port value on 128 and mixes it into the left channel, where
+centres the printer-port value on 128 and mixes it into both channels, where
 its full swing is as loud as one sound-chip channel at full volume. This
 reproduces sampled-audio playback software.
 
 == AmDrum (Cheetah)
 
 #idx("AmDrum")An 8-bit DAC drum machine on port #port[\&FFxx] (the uncontested
-I/O space where all upper address bits are high). It mixes into the left channel
+I/O space where all upper address bits are high). It mixes into both channels
 the same way as the Digiblaster.
 
 == Dobbertin SmartWatch
@@ -67,7 +68,9 @@ the buttons map onto the joystick fire lines. Enable it with
 - *PS/2 mouse* at #port[\&FD10] / #port[\&FD18], using a multiplexed FIFO
   protocol.
 
-Enable it with #cfg-key[peripheral.symbiface] `= 1`.
+Enable it with #cfg-key[peripheral.symbiface] `= 1`, or in Settings, General tab.
+The hard disc images are named by #cfg-key[peripheral.ide_master] and
+#cfg-key[peripheral.ide_slave] in the configuration file.
 
 == M4 Board
 

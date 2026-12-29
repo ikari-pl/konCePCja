@@ -256,7 +256,7 @@ and adapt them — many can be carried over unchanged.
 | `#port[hex]` | I/O port address in amstrad-red monospace |
 | `#reg[name]` | Z80 register name (e.g. `AF`, `HL`) in monospace |
 | `#fkey[Fn]` | Function key reference: `[F5]`, `[Shift+F3]` |
-| `#menu-path[File > Load]` | GUI menu navigation path |
+| `#menu-path[Media > Load Tape...]` | GUI menu navigation path |
 
 ---
 

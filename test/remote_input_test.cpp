@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -41,34 +42,33 @@ std::vector<std::pair<std::uint16_t, bool>> typed_by(AutoTypeQueue& q) {
 
 }  // namespace
 
-// Every scancode the CPC scans, with and without its modifier flags, pressed
-// or released (keeping the modifiers or not), from matrices with nothing,
-// the modifiers, or a scatter of keys down: the lines sent leave the matrix
-// as applyKeypressDirect() leaves it.
-TEST(RemoteInput, KeyLinesWriteWhatApplyKeypressDirectWrites) {
+// Every line the CPC scans, pressed or released, with every state of SHIFT and
+// CONTROL or neither touched, from matrices with nothing, the modifiers, or a
+// scatter of keys down: the lines sent leave the matrix as applyKeyLines()
+// leaves it.
+TEST(RemoteInput, KeyLinesWriteWhatApplyKeyLinesWrites) {
   std::array<std::array<byte, 10>, 3> const starts = {{
       {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
       {0xFF, 0xFF, 0x5F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
       {0x7E, 0xBD, 0x00, 0xDB, 0xE7, 0xFF, 0x3C, 0xA5, 0x5A, 0xF0},
   }};
-  CPCScancode const flags[] = {0, MOD_CPC_SHIFT, MOD_CPC_CTRL,
-                               MOD_CPC_SHIFT | MOD_CPC_CTRL};
+  std::optional<CPCScancode> const states[] = {std::nullopt, 0, MOD_CPC_SHIFT,
+                                               MOD_CPC_CTRL,
+                                               MOD_CPC_SHIFT | MOD_CPC_CTRL};
   int checked = 0;
   for (const auto& start : starts) {
     for (int line = 0; line < 0xA0; ++line) {
       if ((line & 0x0F) > 7) continue;  // not a line of the matrix
-      for (CPCScancode const flag : flags) {
-        for (int mode = 0; mode < 3; ++mode) {
-          bool const pressed = mode == 0;
-          bool const release_modifiers = mode == 2;
-          CPCScancode const key = static_cast<CPCScancode>(line) | flag;
+      auto const key = static_cast<CPCScancode>(line);
+      for (std::optional<CPCScancode> const& modifiers : states) {
+        for (bool const pressed : {true, false}) {
           Matrix local;
           Matrix remote_side;
           fill(local, start);
           fill(remote_side, start);
-          applyKeypressDirect(key, local.data(), pressed, release_modifiers);
+          applyKeyLines(key, local.data(), pressed, modifiers);
           for (const kcpc::KeyRequest& k :
-               remote::key_lines(key, pressed, release_modifiers)) {
+               remote::key_lines_with(key, pressed, modifiers)) {
             auto const mask = static_cast<byte>(1U << k.bit);
             if (k.down != 0) {
               remote_side[k.row].fetch_and(static_cast<byte>(~mask));
@@ -79,19 +79,20 @@ TEST(RemoteInput, KeyLinesWriteWhatApplyKeypressDirectWrites) {
           for (int row = 0; row < 10; ++row) {
             ASSERT_EQ(remote_side[row].load(), local[row].load())
                 << "key 0x" << std::hex << key << " pressed " << pressed
-                << " release_modifiers " << release_modifiers << " row " << row;
+                << " modifiers " << modifiers.value_or(0xFFFF) << " row "
+                << row;
           }
           ++checked;
         }
       }
     }
   }
-  EXPECT_EQ(checked, 3 * 80 * 4 * 3);
+  EXPECT_EQ(checked, 3 * 80 * 5 * 2);
 }
 
 TEST(RemoteInput, AnUnmappedKeySendsNothing) {
-  EXPECT_TRUE(remote::key_lines(0xFF, true, true).empty());
-  EXPECT_TRUE(remote::key_lines(0xFF | MOD_CPC_SHIFT, false, true).empty());
+  EXPECT_TRUE(remote::key_lines_with(0xFF, true, 0).empty());
+  EXPECT_TRUE(remote::key_lines_with(0xFF | MOD_CPC_SHIFT, false, 0).empty());
 }
 
 TEST(RemoteInput, LegacyTextBecomesTokens) {

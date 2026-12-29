@@ -27,6 +27,8 @@ class TelnetConsole {
 
  private:
   void run();
+  // Empties the output ring, translated for a terminal (server thread).
+  std::string take_output();
 
   std::atomic<bool> running{false};
   std::atomic<int> actual_port{0};

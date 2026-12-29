@@ -1218,6 +1218,35 @@ TEST(KcpcCodec, MediaRequestsHaveTheLayoutOfSection12) {
   EXPECT_EQ(control.block, 0x01020304U);
 }
 
+// A core from before the flags and the path answers with the generation alone.
+TEST(KcpcCodec, AnEjectReplyIsReadInItsOldAndItsFullForm) {
+  Writer w;
+  kcpc::write_media_ejected(
+      w, kcpc::MediaEjected{0x0102030405060708ULL, kcpc::kMediaEjectUnsaved,
+                            "/d/a-2.dsk"});
+  const std::vector<std::uint8_t>& b = w.data();
+  ASSERT_EQ(b.size(), 8U + 4U + 2U + 10U);
+  Reader r(b);
+  kcpc::MediaEjected full;
+  ASSERT_TRUE(kcpc::read_media_ejected(r, full));
+  EXPECT_EQ(full.generation, 0x0102030405060708ULL);
+  EXPECT_EQ(full.flags, kcpc::kMediaEjectUnsaved);
+  EXPECT_EQ(full.saved_as, "/d/a-2.dsk");
+
+  kcpc::MediaEjected old = full;  // what it held must not show through
+  Reader alone(b.data(), 8);
+  ASSERT_TRUE(kcpc::read_media_ejected(alone, old));
+  EXPECT_EQ(old.generation, 0x0102030405060708ULL);
+  EXPECT_EQ(old.flags, 0);
+  EXPECT_EQ(old.saved_as, "");
+
+  for (std::size_t size = 0; size < b.size(); ++size) {
+    if (size == 8) continue;
+    Reader cut(b.data(), size);
+    EXPECT_FALSE(kcpc::read_media_ejected(cut, old)) << size;
+  }
+}
+
 TEST(KcpcCodec, MediaInfoEndsWithTheDeckForTheTapeSlotOnly) {
   kcpc::MediaInfo drive;
   drive.slot = 0;

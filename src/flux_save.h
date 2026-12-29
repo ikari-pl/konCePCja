@@ -27,7 +27,7 @@ struct Device;  // hw/device.h — the live FDC handle
 enum class SaveFormat : std::uint8_t { Dsk, Scp, Hfe };
 
 // What a drive's live medium can be saved as. A sector-backed disc offers .dsk
-// only; a flux-backed drive-A disc additionally offers .scp / .hfe (the flux
+// only; a flux-backed disc additionally offers .scp / .hfe (the flux
 // container preserves the weak/protection bits of tracks the CPC never wrote).
 struct FluxSaveCaps {
   bool present = false;  // a disc is in the drive at all
@@ -52,8 +52,7 @@ std::vector<uint8_t> flux_save_bytes_from_medium(
     std::string& err);
 
 // Read the live medium of drive `unit` off a live FDC Device (unit 0 = A,
-// 1 = B) and delegate to flux_save_bytes_from_medium. Flux is drive-A-only, so
-// unit 1 always resolves to the sector path.
+// 1 = B) and delegate to flux_save_bytes_from_medium.
 std::vector<uint8_t> flux_save_bytes_dev(const Device* fdc, std::uint8_t unit,
                                          SaveFormat fmt, std::string& err);
 
@@ -73,9 +72,17 @@ bool flux_write_file(const std::vector<uint8_t>& bytes, const std::string& path,
 std::vector<uint8_t> flux_save_bytes(int unit, SaveFormat fmt,
                                      std::string& err);
 
-// Save drive `unit` to `path` as `fmt`. Returns true on success.
+// Write a copy of drive `unit`'s disc to `path` as `fmt`: the disc keeps the
+// file it has, or has none. The caller holds the machine still. Returns true on
+// success.
 bool flux_save_to_file(int unit, SaveFormat fmt, const std::string& path,
                        std::string& err);
+
+// The user's Save As: also makes `path` the file of a disc that had none. It
+// holds the machine itself, and only to read the disc and to name its file, so
+// a slow folder does not stop the emulation. The caller holds no lease.
+bool flux_save_as(int unit, SaveFormat fmt, const std::string& path,
+                  std::string& err);
 
 // The save capabilities of drive `unit`'s live medium (for menu/filter gating).
 FluxSaveCaps flux_save_caps(int unit);

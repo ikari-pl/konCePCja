@@ -9,6 +9,9 @@
 
 #include "drive_sounds.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <string>
 
 #include "gtest/gtest.h"
@@ -141,4 +144,52 @@ TEST(DriveSounds, RegenerateHonoursLengthsAndMask) {
   EXPECT_EQ(g_drive_sounds.seek_samples.size(),
             static_cast<size_t>(50.0f * kGenRate / 1000.0));
   EXPECT_EQ(g_drive_sounds.motor_samples.size(), motor_before);
+}
+
+// Turning the sounds off silences a running motor or tape at once, and a motor
+// that stops meanwhile stays silent when they come back.
+TEST(DriveSounds, TheSwitchesSilenceWhatIsPlaying) {
+  const bool saved_disk = g_drive_sounds.disk_enabled;
+  const bool saved_tape = g_drive_sounds.tape_enabled;
+  drive_sounds_init(kGenRate);
+  const auto audible = [] {
+    int peak = 0;
+    for (int i = 0; i < 4410; ++i)
+      peak = std::max(peak, std::abs(int{drive_sounds_next_sample()}));
+    return peak > 0;
+  };
+  g_drive_sounds.disk_enabled = g_drive_sounds.tape_enabled = true;
+  drive_sounds_motor(true);
+  EXPECT_TRUE(audible());
+  g_drive_sounds.disk_enabled = false;
+  EXPECT_FALSE(audible());
+  g_drive_sounds.disk_enabled = true;
+  EXPECT_TRUE(audible()) << "the motor still turns";
+  g_drive_sounds.disk_enabled = false;
+  drive_sounds_motor(false);
+  g_drive_sounds.disk_enabled = true;
+  EXPECT_FALSE(audible()) << "the motor stopped meanwhile";
+
+  drive_sounds_tape(true);
+  EXPECT_TRUE(audible());
+  g_drive_sounds.tape_enabled = false;
+  drive_sounds_tape(false);
+  g_drive_sounds.tape_enabled = true;
+  EXPECT_FALSE(audible()) << "the tape stopped meanwhile";
+
+  g_drive_sounds.disk_enabled = saved_disk;
+  g_drive_sounds.tape_enabled = saved_tape;
+}
+
+TEST(DriveSoundParams, ResetGivesTheShippedTuning) {
+  set_distinctive(g_drive_sounds.params);
+  g_drive_sounds.volume = 7;
+  g_drive_sounds.pan_left = 0.1f;
+  drive_sounds_reset_tuning();
+  std::string const after_reset = drive_sounds_params_to_string();
+
+  g_drive_sounds.params = DriveSoundParams{};
+  g_drive_sounds.volume = DriveSounds{}.volume;
+  g_drive_sounds.pan_left = DriveSounds{}.pan_left;
+  EXPECT_EQ(drive_sounds_params_to_string(), after_reset);
 }

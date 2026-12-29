@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>konCePCja</title>
+    <link>https://koncepcja.link/</link>
+    <description>konCePCja releases</description>
+    <language>en</language>
+    <item>
+      <title>konCePCja 6.10.0</title>
+      <link>https://github.com/ikari-pl/konCePCja/releases/tag/v6.10.0</link>
+      <sparkle:version>6.10.0</sparkle:version>
+      <sparkle:shortVersionString>6.10.0</sparkle:shortVersionString>
+      <sparkle:releaseNotesLink>https://github.com/ikari-pl/konCePCja/releases/tag/v6.10.0</sparkle:releaseNotesLink>
+      <pubDate>Sun, 20 Dec 2026 18:30:05 +0000</pubDate>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <enclosure url="https://github.com/ikari-pl/konCePCja/releases/download/v6.10.0/konCePCja.dmg" type="application/octet-stream" sparkle:os="macos" sparkle:edSignature="BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBA==" length="24681357"/>
+    </item>
+    <item>
+      <title>konCePCja 6.9.0</title>
+      <link>https://github.com/ikari-pl/konCePCja/releases/tag/v6.9.0</link>
+      <sparkle:version>6.9.0</sparkle:version>
+      <sparkle:shortVersionString>6.9.0</sparkle:shortVersionString>
+      <sparkle:releaseNotesLink>https://github.com/ikari-pl/konCePCja/releases/tag/v6.9.0</sparkle:releaseNotesLink>
+      <pubDate>Tue, 01 Dec 2026 07:15:00 +0000</pubDate>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <enclosure url="https://github.com/ikari-pl/konCePCja/releases/download/v6.9.0/konCePCja.dmg" type="application/octet-stream" sparkle:os="macos" sparkle:edSignature="BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQ==" length="24000123"/>
+    </item>
+  </channel>
+</rss>

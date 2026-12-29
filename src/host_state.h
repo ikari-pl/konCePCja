@@ -44,16 +44,17 @@ void host_tape_push_wave(byte level);
 void host_tape_push_decoded(byte bit);
 void host_tape_clear_decoded();
 
-// The status-bar values the frame runner refreshes once per completed frame,
-// before it signals the frame ready, so the render thread sees them after
-// wait_ready() returns.
+// The status-bar values the frame runner refreshes once per completed frame.
 struct HostStatusView {
   bool drive_a_led = false;
   bool drive_b_led = false;
   std::string fps_text;  // "50FPS 100%", empty when CPC.scr_fps is off
 };
 
-extern HostStatusView g_host_status;
+// A copy, and its replacement, under a lock: the render thread draws while the
+// next frame is already running. Safe from any thread.
+HostStatusView host_status();
+void host_status_publish(const HostStatusView& status);
 
 // One sample of the frame/audio telemetry the frame runner publishes once a
 // second.  The IPC 'metrics' command and the --debug bar report it.

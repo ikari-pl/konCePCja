@@ -17,12 +17,20 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
+#include "koncepcja.h"
 #include "m4board.h"
+#include "subcycle/machine.h"
+#include "subcycle_bridge.h"
+#include "test_bridge_rom.h"
+
+extern byte* memmap_ROM[];
 
 namespace {
 
@@ -156,4 +164,49 @@ TEST(M4RomFitting, TheHostLoaderHasOnlyOneRomSearch) {
   EXPECT_EQ(offenders, 0)
       << "a second M4 ROM lookup has appeared outside m4board_find_rom(): "
       << first;
+}
+
+// With the M4 switched off, the ROM in its slot is the user's: the ROMs tab
+// must not take it for the board's own.
+TEST(M4RomFitting, AMachineBuiltWithoutTheM4HasNoRomOfIts) {
+  const bool saved_enabled = g_m4board.enabled;
+  const bool saved_loaded = g_m4board.rom_auto_loaded;
+  g_m4board.enabled = false;
+  g_m4board.rom_auto_loaded = true;  // the machine before this one had it
+  std::vector<byte*> roms(256, nullptr);
+  m4board_load_rom(roms.data(), "/nonexistent/roms", "/nonexistent/resources");
+  EXPECT_FALSE(g_m4board.rom_auto_loaded);
+  g_m4board.enabled = saved_enabled;
+  g_m4board.rom_auto_loaded = saved_loaded;
+}
+
+// |M4ROMOFF takes the M4's ROM out at the reset it asks for. A ROM fitted in
+// the free slot after that stays through the next resets.
+TEST(M4RomFitting, ARomFittedAfterM4RomOffSurvivesAReset) {
+  std::vector<byte> m4(0x4000, 0x11);
+  const std::vector<byte> other(0x4000, 0x22);
+  const int slot = g_m4board.rom_slot;
+  byte* const saved_rom = memmap_ROM[slot];
+  const bool saved_enabled = g_m4board.enabled;
+  g_m4board.enabled = true;
+  memmap_ROM[slot] = m4.data();
+  {
+    TestBridgeRom const rom({0x18, 0xFE});  // JR $
+    EXPECT_TRUE(rom.started());
+    if (rom.started()) {
+      const auto fitted = [slot] {
+        return subcycle_bridge_machine()->upper_rom(static_cast<uint8_t>(slot));
+      };
+      EXPECT_EQ(fitted(), m4.data());
+      g_m4board.rom_off = true;
+      subcycle_bridge_reset();
+      EXPECT_NE(fitted(), m4.data());
+      subcycle_bridge_attach_rom_slot(slot, other.data());
+      subcycle_bridge_reset();
+      EXPECT_EQ(fitted(), other.data());
+    }
+  }
+  g_m4board.rom_off = false;
+  g_m4board.enabled = saved_enabled;
+  memmap_ROM[slot] = saved_rom;
 }

@@ -7,7 +7,7 @@
 #include <cstring>
 #include <utility>
 
-#include "hw/flux.h"     // flux_scp_probe
+#include "hw/flux.h"     // flux_scp_info, flux_track_bits
 #include "mfm_encode.h"  // mfm_tracks_from_dsk
 
 namespace {
@@ -17,7 +17,6 @@ constexpr std::size_t kBlockSize = 512;
 constexpr std::size_t kSideChunk = 256;  // side-0 bytes per 512-B block
 constexpr uint16_t kCpcBitRate = 250;    // kbit/s -> 2 us cells (80 ticks)
 constexpr int kMaxCyls = 84;             // side-0 SCP slot space
-constexpr uint32_t kTicksPerCell = 80;   // 25 ns SCP ticks per 2 us bitcell
 
 void put16le(std::vector<uint8_t>& out, std::size_t offset, uint16_t value) {
   out[offset] = static_cast<uint8_t>(value & 0xFF);
@@ -66,91 +65,18 @@ std::vector<uint8_t> interleave(const std::vector<uint8_t>& side0) {
 
 // ---- source-SCP reconstruction (clean tracks on the disk-level path) --------
 
-uint32_t rd32le(const uint8_t* base) {
-  return static_cast<uint32_t>(base[0]) |
-         (static_cast<uint32_t>(base[1]) << 8) |
-         (static_cast<uint32_t>(base[2]) << 16) |
-         (static_cast<uint32_t>(base[3]) << 24);
-}
-uint32_t rd16be(const uint8_t* base) {
-  return (static_cast<uint32_t>(base[0]) << 8) | base[1];
-}
-
-constexpr std::size_t kScpTlutOff = 0x10;
-constexpr std::size_t kScpTlutSlots = 168;
-constexpr std::size_t kScpTlutEnd = kScpTlutOff + (4 * kScpTlutSlots);
-
-std::size_t tlut_byte(std::size_t slot) { return kScpTlutOff + (4u * slot); }
-
-struct ScpReader {
-  const uint8_t* base = nullptr;
-  std::size_t len = 0;
-  bool legacy = false;
-  int cyls = 0;
-
-  uint32_t track_offset(int cyl) const {
-    const std::size_t slot = static_cast<std::size_t>(legacy ? cyl : cyl * 2);
-    if (slot >= kScpTlutSlots) return 0;
-    return rd32le(base + tlut_byte(slot));
-  }
-};
-
-bool read_scp(const uint8_t* scp, std::size_t len, ScpReader& reader) {
-  if (scp == nullptr || len < kScpTlutEnd || std::memcmp(scp, "SCP", 3) != 0)
-    return false;
-  if (scp[0x05] == 0 || scp[0x0A] == 2) return false;
-  reader.base = scp;
-  reader.len = len;
-  reader.legacy = false;
-  if (scp[0x0A] != 0)
-    for (std::size_t slot = 1; slot < kScpTlutSlots; slot += 2)
-      if (rd32le(scp + tlut_byte(slot)) != 0) {
-        reader.legacy = true;
-        break;
-      }
-  reader.cyls = 0;
-  for (int cyl = 0; cyl < kMaxCyls; cyl++)
-    if (reader.track_offset(cyl) != 0) reader.cyls = cyl + 1;
-  return reader.cyls > 0;
-}
-
-// Rebuild revolution 0's bitcells from a clean track's flux. The flux was
-// emitted at exactly gap*80 ticks per cell (scp_from_mfm_tracks), so rounding
-// each interval to the nearest whole cell recovers the original bitcells; the
-// tail is padded to a byte boundary (HFE stores whole bytes only).
-t_mfm_rev reconstruct_rev(const ScpReader& reader, uint32_t toff) {
+// Revolution 0's bitcells of a clean track, with the clock recovery the drive
+// reads it through; the tail is padded to a byte boundary (HFE stores whole
+// bytes only).
+t_mfm_rev reconstruct_rev(const uint8_t* scp, std::size_t len, int cyl) {
   t_mfm_rev rev;
-  const std::size_t entry = static_cast<std::size_t>(toff) + 4;
-  if (entry + 12 > reader.len) return rev;
-  const uint32_t words = rd32le(reader.base + entry + 4);
-  const uint32_t data_off = rd32le(reader.base + entry + 8);
-  const std::size_t start = static_cast<std::size_t>(toff) + data_off;
-  if (start + (static_cast<std::size_t>(words) * 2u) > reader.len) return rev;
-
-  uint32_t bit_count = 0;
-  uint32_t carry = 0;
-  auto emit = [&](int value) {
-    if ((bit_count >> 3) >= rev.bits.size()) rev.bits.push_back(0);
-    if (value)
-      rev.bits[bit_count >> 3] |=
-          static_cast<uint8_t>(0x80u >> (bit_count & 7));
-    bit_count++;
-  };
-  for (uint32_t i = 0; i < words; i++) {
-    const uint32_t word = rd16be(reader.base + start + (2u * i));
-    if (word == 0) {  // overflow run
-      carry += 0x10000u;
-      continue;
-    }
-    const uint32_t interval = carry + word;
-    carry = 0;
-    uint32_t cells = (interval + (kTicksPerCell / 2)) / kTicksPerCell;
-    if (cells == 0) cells = 1;
-    for (uint32_t j = 1; j < cells; j++) emit(0);
-    emit(1);
-  }
-  while ((bit_count & 7) != 0) emit(0);  // pad to a whole byte
-  rev.nbits = bit_count;
+  rev.bits.resize(FLUX_TRACK_BITS);
+  std::size_t nbits = 0;
+  if (flux_track_bits(scp, len, static_cast<uint8_t>(cyl), 0, rev.bits.data(),
+                      rev.bits.size(), &nbits) != 0)
+    nbits = 0;
+  rev.bits.resize((nbits + 7) / 8);
+  rev.nbits = static_cast<uint32_t>(rev.bits.size() * 8);
   return rev;
 }
 
@@ -217,17 +143,13 @@ int hfe_from_disk(const uint8_t* orig_scp, std::size_t orig_len,
                   const bool* track_dirty, int ntracks,
                   std::vector<uint8_t>& out) {
   out.clear();
-  const bool have_orig =
-      orig_scp != nullptr && orig_len > 0 && flux_scp_probe(orig_scp, orig_len);
+  FluxScpInfo orig{};
+  const bool have_orig = flux_scp_info(orig_scp, orig_len, &orig) != 0;
   const std::vector<t_mfm_track> synth = mfm_tracks_from_dsk(dsk, dsk_len);
 
   if (!have_orig) return hfe_from_mfm_tracks(synth, out);
 
-  ScpReader reader;
-  if (!read_scp(orig_scp, orig_len, reader))
-    return hfe_from_mfm_tracks(synth, out);
-
-  int total = std::max(reader.cyls, ntracks);
+  int total = std::max(orig.cyls, ntracks);
   total = std::max(total, static_cast<int>(synth.size()));
   total = std::min(total, kMaxCyls);
 
@@ -244,9 +166,9 @@ int hfe_from_disk(const uint8_t* orig_scp, std::size_t orig_len,
       continue;  // else erased
     }
 
-    const uint32_t toff = reader.track_offset(cyl);
-    if (toff != 0) {  // clean and present in the original capture
-      t_mfm_rev rev = reconstruct_rev(reader, toff);
+    if (flux_scp_track_offset(orig_scp, &orig, cyl) !=
+        0) {  // clean and present in the original capture
+      t_mfm_rev rev = reconstruct_rev(orig_scp, orig_len, cyl);
       if (rev.nbits != 0) slot.push_back(std::move(rev));
     } else if (has_synth) {  // clean but only the DSK has it
       slot = synth[static_cast<std::size_t>(cyl)];

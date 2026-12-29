@@ -38,11 +38,12 @@ copy protection, raster tricks) behaves as it does on a real machine.
 2. **Start it.** You get a CPC 6128 at its `Ready` prompt, as if you had just
    switched one on.
 3. **Load something.** Drag a disc image onto the window, press
-   **Cmd+O** (macOS) or **Ctrl+O** (Linux, Windows), or press **F1** for the
-   menu. From a terminal, `koncepcja game.dsk` does the same.
+   **Cmd+O** (macOS) or **Ctrl+O** (Linux, Windows), or press **F1** and
+   pick one of the Load buttons. From a terminal, `koncepcja game.dsk` does the same.
 4. **Run it.** Type `cat` to list what is on the disc and `run"name` to start
    a program, exactly as on the real thing. Cartridges and snapshots start on
-   their own.
+   their own. A cartridge needs a 6128 Plus: named on the command line it
+   starts one for that run, otherwise pick the model in the Settings first.
 
 A few keys worth knowing:
 
@@ -51,13 +52,14 @@ A few keys worth knowing:
 | F1 | Menu (pauses the CPC) |
 | F2 | Fullscreen |
 | F3 | Screenshot |
-| F5 | Reset the CPC |
+| F5 | Reset the CPC (run / pause while a DevTools window has the keyboard) |
 | F9 | Speed limiter on/off (off = as fast as your computer allows) |
 | F12 | DevTools: the debugger |
 | Cmd+K / Ctrl+K | Command palette: type the name of anything to find it |
 | F10 | Quit |
 
-New to the CPC itself? The
+The [konCePCja manual](https://koncepcja.link/koncepcja_manual.html) explains
+the windows, the settings and the scripting in full. New to the CPC itself? The
 [CPCWiki User Manual](https://www.cpcwiki.eu/index.php/User_Manual) covers the
 machine and its BASIC.
 
@@ -112,7 +114,7 @@ machine and its BASIC.
 | Discs, as magnetic flux | IPF, SCP, HFE, KryoFlux STREAM, A2R |
 | Tapes | CDT, VOC |
 | Cartridges | CPR |
-| Snapshots | SNA (versions 1 to 3, the Plus chunk included) |
+| Snapshots | SNA (versions 1 to 3, the Plus and packed memory chunks included) |
 | Archives | ZIP containing any of the above |
 
 A *flux image* records the magnetic signal on the disc surface instead of the
@@ -195,8 +197,9 @@ the same result every time.
 
 ## Scripting and remote control
 
-Everything the windows can do is also available over a network connection on
-your own computer, so a script can do it too. That is how the project tests
+Almost everything the windows can do is also available over a network
+connection on your own computer, so a script can do it too (the Drive Sound
+Lab’s controls are an exception). That is how the project tests
 itself, and it is what makes konCePCja useful in a build pipeline: assemble
 your program, load it, run it to a breakpoint, compare a screenshot.
 
@@ -221,10 +224,15 @@ your program, load it, run it to a breakpoint, compare a screenshot.
 For example, type in and run a BASIC program from a shell:
 
 ```bash
-echo 'input type "10 print \"hello\"~RETURN~"' | nc -w 2 localhost 6543
-echo 'autotype "run~RETURN~"'                  | nc -w 2 localhost 6543
-echo 'screenshot /tmp/hello.png'               | nc -w 2 localhost 6543
+echo 'wait vbl 150'                          | nc -w 10 localhost 6543
+echo 'input type 10 print "hello"~RETURN~'   | nc -w 2 localhost 6543
+echo 'autotype run~RETURN~'                  | nc -w 2 localhost 6543
+echo 'step frame 300'                        | nc -w 20 localhost 6543
+echo 'screenshot /tmp/hello.png'             | nc -w 2 localhost 6543
 ```
+
+`wait vbl` gives the CPC time to start and `step frame` the time to type and run
+the program; both leave it paused, and `run` sets it going again.
 
 If 6543 is already taken, konCePCja picks the next free port and prints the
 ones it chose when it starts.
@@ -263,7 +271,7 @@ Python one (`test/integrated/kcpc/`); the specification is in
     that maps keys by where they sit, not what is printed on them; and
     press-a-key rebinding
   * **Picture** — scanlines, CRT-style shaders, and a fallback renderer for
-    computers without OpenGL
+    computers whose graphics card cannot be used
   * **Configuration profiles** — named sets of settings you can switch between
 
 ## Installation
@@ -273,7 +281,10 @@ All downloads are on the
 
 ### macOS
 
-Download `konCePCja.dmg`, open it and drag konCePCja to Applications.
+Download `konCePCja.dmg`, open it and drag konCePCja to Applications. It
+needs a Mac with Apple Silicon (M1 or newer) and macOS 13 (Ventura) or newer.
+There is no download for Intel Macs; [INSTALL.md](INSTALL.md) says how to build
+from source.
 
 ### Windows
 
@@ -285,6 +296,16 @@ Download the zip for your computer, unpack it anywhere and double-click
 | `koncepcja-windows-x64.zip` | Most PCs (64-bit Intel or AMD) |
 | `koncepcja-windows-ARM64.zip` | ARM PCs (Snapdragon and similar) |
 | `koncepcja-windows-Win32.zip` | 32-bit Windows |
+
+You need Windows 10 or later: nothing older is tested. Files and folders whose
+names have letters outside plain English (`Żółw.dsk`, `C:\Users\José`) need
+Windows 10 version 1903 or newer.
+
+Your settings are kept in `%APPDATA%\konCePCja\koncepcja.cfg`, so unpacking a
+new version over the old one does not reset them. Settings an older version
+saved next to `koncepcja.exe` are read and copied there. To keep the settings
+with the program instead (on a USB stick), start it with
+`koncepcja.exe -c koncepcja.cfg`.
 
 ### Linux
 

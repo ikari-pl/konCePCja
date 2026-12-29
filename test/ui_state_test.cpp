@@ -29,6 +29,8 @@ class UIStateTest : public ::testing::Test {
     // Reset all UI state to defaults
     imgui_state = ImGuiUIState{};
     CPC.paused = false;
+    // Suites that load a tape leave its blocks here, and may run first.
+    g_host_tape = HostTapeView{};
   }
   // imgui_state is a process-wide global that production code READS: while
   // show_options is set, ipc_mru_apply_staged() applies nothing, because the
@@ -154,17 +156,6 @@ TEST_F(UIStateTest, VirtualKeyboardCapsLockIsSticky) {
   EXPECT_TRUE(imgui_state.vkeyboard_caps_lock);
   imgui_state.vkeyboard_caps_lock = false;
   EXPECT_FALSE(imgui_state.vkeyboard_caps_lock);
-}
-
-// ─── Memory tool ──────────────────────────────────
-
-TEST_F(UIStateTest, MemoryToolStartsClosed) {
-  EXPECT_FALSE(imgui_state.show_memory_tool);
-}
-
-TEST_F(UIStateTest, OpeningMemoryToolSetsFlag) {
-  imgui_state.show_memory_tool = true;
-  EXPECT_TRUE(imgui_state.show_memory_tool);
 }
 
 // ─── About dialog ─────────────────────────────────
@@ -308,11 +299,6 @@ TEST_F(UIStateTest, LayoutDropdownToggle) {
 
 // ─── File dialog state ───────────────────────────
 
-TEST_F(UIStateTest, FileDialogStartsNone) {
-  EXPECT_EQ(imgui_state.pending_dialog, FileDialogAction::None);
-  EXPECT_TRUE(imgui_state.pending_dialog_result.empty());
-}
-
 TEST_F(UIStateTest, FileDialogActionsAreDistinct) {
   // Verify all file dialog actions have unique values
   EXPECT_NE(static_cast<int>(FileDialogAction::LoadDiskA),
@@ -326,19 +312,8 @@ TEST_F(UIStateTest, FileDialogActionsAreDistinct) {
 // ─── Drive LEDs ──────────────────────────────────
 
 TEST_F(UIStateTest, DriveLEDsStartOff) {
-  EXPECT_FALSE(g_host_status.drive_a_led);
-  EXPECT_FALSE(g_host_status.drive_b_led);
-}
-
-// ─── Memory tool defaults ────────────────────────
-
-TEST_F(UIStateTest, MemoryToolDefaultBytesPerLine) {
-  EXPECT_EQ(imgui_state.mem_bytes_per_line, 16);
-}
-
-TEST_F(UIStateTest, MemoryToolDefaultFilterOff) {
-  EXPECT_EQ(imgui_state.mem_filter_value, -1);
-  EXPECT_EQ(imgui_state.mem_display_value, -1);
+  EXPECT_FALSE(host_status().drive_a_led);
+  EXPECT_FALSE(host_status().drive_b_led);
 }
 
 // ─── Tape state ──────────────────────────────────
@@ -378,7 +353,6 @@ TEST_F(UIStateTest, AllDialogsCanBeClosed) {
   imgui_state.show_about = true;
   imgui_state.show_quit_confirm = true;
   imgui_state.show_devtools = true;
-  imgui_state.show_memory_tool = true;
   imgui_state.show_vkeyboard = true;
 
   imgui_state.show_menu = false;
@@ -386,7 +360,6 @@ TEST_F(UIStateTest, AllDialogsCanBeClosed) {
   imgui_state.show_about = false;
   imgui_state.show_quit_confirm = false;
   imgui_state.show_devtools = false;
-  imgui_state.show_memory_tool = false;
   imgui_state.show_vkeyboard = false;
 
   EXPECT_FALSE(imgui_state.show_menu);
@@ -394,7 +367,6 @@ TEST_F(UIStateTest, AllDialogsCanBeClosed) {
   EXPECT_FALSE(imgui_state.show_about);
   EXPECT_FALSE(imgui_state.show_quit_confirm);
   EXPECT_FALSE(imgui_state.show_devtools);
-  EXPECT_FALSE(imgui_state.show_memory_tool);
   EXPECT_FALSE(imgui_state.show_vkeyboard);
 }
 

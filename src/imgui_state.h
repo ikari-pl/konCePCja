@@ -7,26 +7,21 @@
 // it (show_devtools, …) that the host loop acts on.  Telemetry the core
 // produces lives in host_state.h instead (beads-cv2.5).
 //
-// Today the struct lived in `imgui_ui.h` next to function declarations
-// that pull ImGui types into every translation unit that includes the
-// header.  For the headless build target (P1.5.2) the core TUs need
-// the *struct* but must not see UI function declarations, otherwise
-// linker tries to resolve them in builds where imgui_ui.cpp is excluded.
-//
-// This header is the headless-safe extraction: just the POD-ish state +
-// the extern.  No ImGui includes.  `imgui_ui.h` now `#include`s this
-// header for backward compatibility, so modern-UI translation units keep
-// compiling unchanged.
+// The UI-free build (KONCPC_MODERN_UI=0) has this struct but no
+// imgui_ui.cpp, so this header holds the state alone: no ImGui include and
+// no UI function. `imgui_ui.h` includes it.
 //
 // Definition of the singleton `imgui_state` lives in `imgui_state.cpp`,
 // which is unconditionally compiled into `koncepcja_lib` (both MODERN_UI
 // ON and OFF), so the symbol is always resolvable.
 
+#include <bitset>
 #include <cstdint>
 #include <deque>
 #include <string>
 #include <vector>
 
+#include "host_present.h"
 #include "koncepcja.h"
 
 enum class FileDialogAction : std::uint8_t {
@@ -43,9 +38,6 @@ enum class FileDialogAction : std::uint8_t {
   LoadTape,
   LoadCartridge,
   LoadROM,
-  LoadDiskA_LED,
-  LoadDiskB_LED,
-  LoadTape_LED,
   SelectM4SDFolder,
   SavePlotterSVG
 };
@@ -55,7 +47,6 @@ struct ImGuiUIState {
   bool show_menu = false;
   bool show_options = false;
   bool show_devtools = false;
-  bool show_memory_tool = false;
   bool show_vkeyboard = false;
   bool show_vjoystick = false;
   bool show_about = false;
@@ -73,34 +64,31 @@ struct ImGuiUIState {
 
   // The top bar's FPS text and drive LEDs, the frame/audio telemetry and the
   // tape scope rings are produced by the emulation side: they live in
-  // host_state.h (g_host_status, host_frame_metrics(), g_host_tape).
+  // host_state.h (host_status(), host_frame_metrics(), g_host_tape).
 
   // Options dialog state
   t_CPC old_cpc_settings;
+  // The same for two values that live outside t_CPC.
+  unsigned char options_old_crtc_type = 0;
+  bool options_old_m4_enabled = false;
+  // The M4's folder and ROM slot as edited: the board gets them on Apply or
+  // Save, with the restart they need.
+  std::string options_m4_sd_path;
+  int options_m4_rom_slot = 0;
+  // ROM slots changed since Settings opened; the change is live already.
+  std::bitset<MAX_ROM_SLOTS> options_rom_changed;
   int fullscreen_request = -1;  // desired scr_window, applied after ImGui frame
 
-  // Memory tool input buffers
-  char mem_poke_addr[8] = "";
-  char mem_poke_val[8] = "";
-  char mem_display_addr[8] = "";
-  char mem_filter_val[8] = "";
-  int mem_bytes_per_line = 16;
-  int mem_display_value = -1;
-  int mem_filter_value = -1;
-
   // Eject confirmation
+  bool show_shortcuts = false;        // Help > Keyboard Shortcuts asked
   int eject_confirm_drive = -1;       // -1=none, 0=A, 1=B
-  bool confirm_m4_rebuild = false;    // M4 SD folder picked; rebuild pending
-  bool confirm_reset = false;         // Reset asked while a disk was dirty
   bool confirm_clear_recent = false;  // Clear Recent asked, awaiting an answer
   bool eject_confirm_tape = false;
 
   // The tape block index moved to g_host_tape (host_state.h): the IPC
   // 'tape seek' reads it too, and that is not UI state.
 
-  // File dialog async state
-  FileDialogAction pending_dialog = FileDialogAction::None;
-  std::string pending_dialog_result;
+  // The ROM slot an open ROM file dialog is for.
   int pending_rom_slot = -1;
 
   // Tape scope: which ring (g_host_tape) the top bar draws.
@@ -126,6 +114,10 @@ struct ImGuiUIState {
   bool cpc_screen_focused =
       false;  // true when CPC Screen tab is the focused window
   bool request_cpc_screen_focus = false;  // set by event loop on app focus gain
+  // Where the CPC Screen window drew the picture last, and whether the pointer
+  // was on it with nothing in front. For the light gun.
+  HostPicture docked_picture;
+  bool docked_picture_hovered = false;
 
   // Layout dropdown (topbar)
   bool show_layout_dropdown = false;

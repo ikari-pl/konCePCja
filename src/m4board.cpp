@@ -1,25 +1,30 @@
 #include "m4board.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <initializer_list>
 #include <string>
+#include <system_error>
 
 #include "disk_file_editor.h"
+#include "hw/m4.h"
 #include "hw_views.h"
 #include "koncepcja.h"
 #include "log.h"
+#include "m4_net_job.h"
 #include "m4board_http.h"
+#include "stringutils.h"
 #include "z80_view.h"
 
 // Upper-ROM bank table owned by the memory subsystem (kon_cpc_ja.cpp).
 // Declared once at file scope so every M4 command handler can index it.
 extern byte* memmap_ROM[];
 extern t_CPC CPC;
-extern dword dwMF2Flags;
 #ifdef _WIN32
 /* clang-format off */
 #include <winsock2.h>
@@ -37,11 +42,10 @@ extern dword dwMF2Flags;
 #include <ifaddrs.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#endif
-#ifdef HAS_LIBCURL
-#include <curl/curl.h>
 #endif
 
 // Forward declarations from slotshandler.cpp
@@ -49,6 +53,14 @@ int dsk_load(const std::string& filename, t_drive* drive);
 void dsk_eject(t_drive* drive);
 
 M4Board g_m4board;
+
+namespace {
+std::atomic<bool> g_reset_wanted{false};  // set by C_M4OFF, taken by the host
+m4net::Job g_transfer;                    // the download the CPU waits for
+std::string g_transfer_name;
+bool g_transfer_to_memory = false;
+m4net::Job g_lookup;  // C_NETHOSTIP's, answered in socket record 0
+}  // namespace
 
 // M4 command codes (from m4cmds.i)
 static constexpr uint16_t C_OPEN = 0x4301;
@@ -104,6 +116,12 @@ static constexpr uint16_t C_ROMCP = 0x43FC;
 static constexpr uint16_t C_ROMWRITE = 0x43FD;
 static constexpr uint16_t C_CONFIG = 0x43FE;
 
+// The Device serves the whole answer, so it must be as large as our buffer.
+static_assert(M4Board::RESPONSE_SIZE == M4_RESPONSE_SIZE);
+
+// Where the response window (&E800) lies in the ROM image.
+static constexpr size_t kResponseInRom = 0x2800;
+
 // Response status codes
 static constexpr uint8_t M4_OK = 0x00;
 static constexpr uint8_t M4_ERROR = 0xFF;
@@ -128,36 +146,103 @@ static bool ensure_winsock_init() {
 
 // ── Path Safety ─────────────────────────────────
 
-namespace {
-std::string resolve_path(const std::string& rel_path) {
-  // Build full path from SD root + current dir + relative path
-  std::string const base = g_m4board.sd_root_path;
-  if (base.empty()) return "";
-
-  std::string full;
-  if (!rel_path.empty() && rel_path[0] == '/') {
-    full = base + rel_path;
-  } else {
-    full = base + g_m4board.current_dir;
-    if (full.back() != '/') full += '/';
-    full += rel_path;
-  }
-
-  // Resolve and verify it's within sd_root_path (component-aware check)
+std::string m4_host_name(const std::filesystem::path& path) {
   try {
-    auto canonical = std::filesystem::weakly_canonical(full);
-    auto root_canonical = std::filesystem::weakly_canonical(base);
-    auto rel = canonical.lexically_normal().lexically_relative(
-        root_canonical.lexically_normal());
-    if (rel.empty() || (!rel.empty() && *rel.begin() == "..")) {
-      LOG_ERROR("M4: path traversal blocked: " << full);
-      return "";
-    }
-    return canonical.string();
-  } catch (const std::filesystem::filesystem_error& e) {
-    LOG_ERROR("M4: " << e.what());
+    return path.filename().string();
+  } catch (const std::system_error&) {
     return "";
   }
+}
+
+namespace {
+// Whether `path` is `root` or below it (compared by component).
+bool is_inside(const std::filesystem::path& path,
+               const std::filesystem::path& root) {
+  auto const rel =
+      path.lexically_normal().lexically_relative(root.lexically_normal());
+  return !rel.empty() && *rel.begin() != "..";
+}
+
+// The card is FAT, where case does not matter, but the host's file system may
+// tell names apart by it: spell every component below `root` as the disc does.
+std::filesystem::path match_case(const std::filesystem::path& path,
+                                 const std::filesystem::path& root) {
+  std::filesystem::path out = root;
+  for (const auto& part :
+       path.lexically_normal().lexically_relative(root.lexically_normal())) {
+    if (part.empty() || part == ".") continue;
+    std::error_code ec;
+    std::filesystem::path found = out / part;
+    if (!std::filesystem::exists(found, ec)) {
+      std::string const wanted = stringutils::upper(part.string());
+      for (std::filesystem::directory_iterator it(out, ec), end;
+           !ec && it != end; it.increment(ec)) {
+        if (stringutils::upper(m4_host_name(it->path())) == wanted) {
+          found = it->path();
+          break;
+        }
+      }
+    }
+    out = std::move(found);
+  }
+  return out;
+}
+
+// `path` without its leading slashes, or nothing when it names a drive, a
+// share or an absolute host path, which would replace the SD folder it is
+// appended to. One rule on every system: the card's FAT allows neither ':' nor
+// a backslash in a name either. A zero byte would end the name for the host's
+// file calls, but not for the checks here.
+std::optional<std::string> below_sd_root(const std::string& path) {
+  if (path.find('\0') != std::string::npos) return std::nullopt;
+  size_t const first = path.find_first_not_of('/');
+  if (first == std::string::npos) return "";
+  std::string rel = path.substr(first);
+  bool const drive = rel.size() >= 2 && rel[1] == ':' &&
+                     std::isalpha(static_cast<unsigned char>(rel[0])) != 0;
+  if (drive || rel[0] == '\\' || std::filesystem::path(rel).has_root_path())
+    return std::nullopt;
+  return rel;
+}
+}  // namespace
+
+std::optional<M4SdPath> m4_sd_resolve(const std::string& path,
+                                      const std::string& dir) {
+  std::string const base = g_m4board.sd_root_path;
+  if (base.empty()) return std::nullopt;
+  std::optional<std::string> const rel_path = below_sd_root(path);
+  std::optional<std::string> const rel_dir =
+      below_sd_root(!path.empty() && path[0] == '/' ? "/" : dir);
+  if (!rel_path || !rel_dir) return std::nullopt;
+
+  auto const root = std::filesystem::weakly_canonical(base).lexically_normal();
+  auto host = std::filesystem::weakly_canonical(root / *rel_dir / *rel_path)
+                  .lexically_normal();
+  if (!is_inside(host, root)) return std::nullopt;
+  // Again after the case is settled: the name found can be a link.
+  host = std::filesystem::weakly_canonical(match_case(host, root))
+             .lexically_normal();
+  if (!is_inside(host, root)) return std::nullopt;
+  auto const rel = host.lexically_relative(root);
+  std::string sd = "/";
+  if (rel != ".") sd += rel.generic_string();
+  while (sd.size() > 1 && sd.back() == '/') sd.pop_back();
+  return M4SdPath{std::move(host), std::move(sd)};
+}
+
+namespace {
+// m4_sd_resolve() from the current directory, for the command handlers; ""
+// when the path is refused.
+std::string resolve_path(const std::string& rel_path) {
+  if (g_m4board.sd_root_path.empty()) return "";
+  try {
+    if (auto const found = m4_sd_resolve(rel_path, g_m4board.current_dir))
+      return found->host.string();
+    LOG_ERROR("M4: path outside the SD folder refused: " << rel_path);
+  } catch (const std::system_error& e) {  // on Windows also: name not UTF-8
+    LOG_ERROR("M4: " << e.what());
+  }
+  return "";
 }
 }  // namespace
 
@@ -171,19 +256,79 @@ std::string extract_string(const std::vector<uint8_t>& buf, size_t offset) {
 }
 }  // namespace
 
+namespace {
+// Case-insensitive match of `name` against a pattern with * and ?.
+bool wildcard_match(const std::string& pattern, const std::string& name) {
+  std::string const p = stringutils::upper(pattern);
+  std::string const n = stringutils::upper(name);
+  size_t pi = 0;
+  size_t ni = 0;
+  size_t star = std::string::npos;  // last * seen, and where it matched up to
+  size_t star_n = 0;
+  while (ni < n.size()) {
+    if (pi < p.size() && p[pi] == '*') {
+      star = pi++;
+      star_n = ni;
+    } else if (pi < p.size() && (p[pi] == '?' || p[pi] == n[ni])) {
+      pi++;
+      ni++;
+    } else if (star != std::string::npos) {
+      pi = star + 1;
+      ni = ++star_n;
+    } else {
+      return false;
+    }
+  }
+  while (pi < p.size() && p[pi] == '*') pi++;
+  return pi == p.size();
+}
+
+// "games/*.dsk" as the folder "games/" and the pattern "*.dsk".
+void split_pattern(const std::string& arg, std::string& folder,
+                   std::string& pattern) {
+  size_t const slash = arg.rfind('/');
+  size_t const leaf = slash == std::string::npos ? 0 : slash + 1;
+  folder = arg.substr(0, leaf);
+  pattern = arg.substr(leaf);
+}
+
+bool has_wildcard(const std::string& s) {
+  return s.find_first_of("*?") != std::string::npos;
+}
+}  // namespace
+
 // ── Response Helpers ────────────────────────────
 // Real M4 firmware response format: [status, len_lo, len_hi, data...]
 // The ROM reads command-specific data from rom_response+3 (offset 3).
 // For simple success: response[3] = 0. For errors: response[3] = 0xFF.
 
 namespace {
-void respond_ok() {
+// The header for an answer whose `size` bytes are already at response[3].
+void respond_data(size_t size) {
   g_m4board.response[0] = M4_OK;
   g_m4board.response[1] = 0;
   g_m4board.response[2] = 0;
-  g_m4board.response[3] = 0;  // command-level success
-  g_m4board.response_len = 4;
+  g_m4board.response_len = static_cast<int>(3 + size);
 }
+
+void respond_bytes(std::initializer_list<uint8_t> bytes) {
+  std::copy(bytes.begin(), bytes.end(), g_m4board.response + 3);
+  respond_data(bytes.size());
+}
+
+// A string the ROM prints, cut to fit, then the bytes that follow its zero.
+void respond_text(const std::string& text,
+                  std::initializer_list<uint8_t> after = {}) {
+  size_t const len =
+      std::min(text.size(), M4Board::RESPONSE_SIZE - 4 - after.size());
+  uint8_t* const at = g_m4board.response + 3;
+  memcpy(at, text.data(), len);
+  at[len] = 0;
+  std::copy(after.begin(), after.end(), at + len + 1);
+  respond_data(len + 1 + after.size());
+}
+
+void respond_ok() { respond_bytes({0}); }  // command-level success
 }  // namespace
 
 namespace {
@@ -202,6 +347,37 @@ void respond_error(const char* msg = nullptr) {
   } else {
     g_m4board.response_len = 4;
   }
+}
+}  // namespace
+
+// What the CPC shows when the host refuses. The host's own text is long and
+// names the folder on this computer: that goes to the log.
+namespace {
+void respond_host_error(const std::error_code& ec) {
+  struct Text {
+    std::errc code;
+    const char* text;
+  };
+  static constexpr Text kTexts[] = {
+      {std::errc::no_such_file_or_directory, "File not found"},
+      {std::errc::file_exists, "File exists"},
+      {std::errc::directory_not_empty, "Folder not empty"},
+      {std::errc::not_a_directory, "Not a directory"},
+      {std::errc::is_a_directory, "Is a directory"},
+      {std::errc::no_space_on_device, "Disc full"},
+      {std::errc::read_only_file_system, "Read only"},
+      {std::errc::permission_denied, "Access denied"},
+      {std::errc::operation_not_permitted, "Access denied"},
+      {std::errc::filename_too_long, "Name too long"},
+      {std::errc::illegal_byte_sequence, "Invalid path"},
+  };
+  for (const Text& known : kTexts) {
+    if (ec == known.code) {
+      respond_error(known.text);
+      return;
+    }
+  }
+  respond_error("Disc error");
 }
 }  // namespace
 
@@ -264,97 +440,85 @@ bool in_container() {
 // ── Command Handlers ────────────────────────────
 
 namespace {
-void cmd_version() {
-  const char* ver = "M4 konCePCja v1.0";
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  size_t const len = strlen(ver);
-  memcpy(g_m4board.response + 3, ver, len);
-  g_m4board.response[3 + len] = 0;
-  g_m4board.response_len = static_cast<int>(4 + len);
-}
+void cmd_version() { respond_text("M4 konCePCja v1.0"); }
 }  // namespace
 
-namespace {
-void cmd_cd() {
-  std::string const path = extract_string(g_m4board.cmd_buf, 3);
-
+M4CdResult m4board_change_dir(const std::string& path, std::string& error) {
   // cd "/" — go to root, exit any container
   if (path == "/") {
     if (in_container()) container_exit();
     g_m4board.current_dir = "/";
-    respond_ok();
-    return;
+    return M4CdResult::Ok;
   }
-
-  // cd ".." from inside a container — exit the container
-  if ((path == ".." || path == "../") && in_container()) {
-    container_exit();
-    respond_ok();
-    return;
-  }
-
-  // Can't navigate further inside a container (no subdirectories in DSK)
   if (in_container()) {
-    respond_error("Not a directory");
-    return;
+    // No subdirectories in a DSK: ".." is the only other way.
+    if (path != ".." && path != "../") return M4CdResult::InImage;
+    container_exit();
+    return M4CdResult::Ok;
   }
-
-  std::string const resolved = resolve_path(path);
-  if (resolved.empty()) {
-    respond_error("Invalid path");
-    return;
-  }
+  if (g_m4board.sd_root_path.empty()) return M4CdResult::NoSdPath;
 
   try {
-    if (std::filesystem::is_directory(resolved)) {
-      auto root_canonical =
-          std::filesystem::weakly_canonical(g_m4board.sd_root_path);
-      auto rel =
-          std::filesystem::path(resolved).lexically_normal().lexically_relative(
-              root_canonical.lexically_normal());
-      std::string rel_str;
-      if (rel == ".") {
-        rel_str = "/";
-      } else {
-        rel_str = "/" + rel.generic_string();
-        if (rel_str.back() != '/') rel_str += '/';
-      }
-      g_m4board.current_dir = rel_str;
-      respond_ok();
-    } else {
-      // Check if it's a DSK file — enter as container
-      //
-      // clang-tidy FP — variable is mutated
-      // (out-param/compound-assign/loop/reference)
-      // NOLINTNEXTLINE(misc-const-correctness,performance-unnecessary-copy-initialization)
-      std::string lower = path;
-      for (auto& c : lower)
-        c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-      if (lower.size() >= 4 && lower.substr(lower.size() - 4) == ".dsk") {
-        if (container_enter_dsk(resolved, g_m4board.current_dir)) {
-          respond_ok();
-        } else {
-          respond_error("Cannot open DSK");
-        }
-      } else {
-        respond_error("Not a directory");
-      }
+    auto const target = m4_sd_resolve(path, g_m4board.current_dir);
+    if (!target) {
+      LOG_ERROR("M4: path outside the SD folder refused: " << path);
+      return M4CdResult::Outside;
     }
-  } catch (const std::filesystem::filesystem_error& e) {
+    if (std::filesystem::is_directory(target->host)) {
+      g_m4board.current_dir = target->sd_dir();
+      return M4CdResult::Ok;
+    }
+    std::string ext = target->host.extension().string();
+    for (auto& c : ext)
+      c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (ext != ".dsk") return M4CdResult::NotADirectory;
+    return container_enter_dsk(target->host.string(), g_m4board.current_dir)
+               ? M4CdResult::Ok
+               : M4CdResult::BadImage;
+  } catch (const std::system_error& e) {  // on Windows also: name not UTF-8
     LOG_ERROR("M4: " << e.what());
-    respond_error(e.what());
+    error = e.what();
+    return M4CdResult::HostError;
+  }
+}
+
+namespace {
+void cmd_cd() {
+  std::string error;
+  switch (m4board_change_dir(extract_string(g_m4board.cmd_buf, 3), error)) {
+    case M4CdResult::Ok:
+      respond_ok();
+      break;
+    case M4CdResult::NoSdPath:
+    case M4CdResult::Outside:
+      respond_error("Invalid path");
+      break;
+    case M4CdResult::NotADirectory:
+    case M4CdResult::InImage:
+      respond_error("Not a directory");
+      break;
+    case M4CdResult::BadImage:
+      respond_error("Cannot open DSK");
+      break;
+    case M4CdResult::HostError:
+      respond_error("Disc error");  // the log has the host's words
+      break;
   }
 }
 }  // namespace
 
 // Populate the directory entry cache (called by C_DIRSETARGS or on first
-// C_READDIR)
+// C_READDIR). `arg` is |DIR's: a folder, a pattern, both ("games/*.dsk") or
+// nothing for all of the current directory.
 namespace {
-void dir_populate() {
+void dir_populate(const std::string& arg) {
   g_m4board.dir_entries.clear();
   g_m4board.dir_index = 0;
+  g_m4board.dir_ready = true;
+
+  std::string folder;
+  std::string pattern;
+  split_pattern(arg, folder, pattern);
 
   // Inside a DSK container — list CP/M directory entries
   if (in_container() && g_m4board.container_drive) {
@@ -368,25 +532,33 @@ void dir_populate() {
       return;
     }
     for (const auto& f : files) {
-      g_m4board.dir_entries.push_back({f.display_name, false, f.size_bytes});
+      if (pattern.empty() || wildcard_match(pattern, f.display_name))
+        g_m4board.dir_entries.push_back({f.display_name, false, f.size_bytes});
     }
     return;
   }
 
-  std::string const resolved = resolve_path(g_m4board.current_dir);
+  std::string resolved = resolve_path(folder);
+  std::error_code ec;
+  if (!pattern.empty() && !has_wildcard(pattern)) {
+    std::string const whole = resolve_path(arg);
+    if (!whole.empty() && std::filesystem::is_directory(whole, ec)) {
+      resolved = whole;
+      pattern.clear();
+    }
+  }
   if (resolved.empty()) return;
 
   try {
     for (auto& entry : std::filesystem::directory_iterator(resolved)) {
-      std::string name = entry.path().filename().string();
+      std::string const name = m4_host_name(entry.path());
       if (name.empty() || name[0] == '.') continue;  // skip dotfiles
-      bool const is_dir = entry.is_directory();
+      if (!pattern.empty() && !wildcard_match(pattern, name)) continue;
+      bool const is_dir = entry.is_directory(ec);
       uint32_t fsize = 0;
       if (!is_dir) {
-        try {
-          fsize = static_cast<uint32_t>(entry.file_size());
-        } catch (const std::filesystem::filesystem_error&) {
-        }
+        auto const bytes = entry.file_size(ec);
+        if (!ec) fsize = static_cast<uint32_t>(bytes);
       }
       g_m4board.dir_entries.push_back({name, is_dir, fsize});
     }
@@ -429,12 +601,37 @@ void format_amsdos_83(const std::string& name, bool is_dir, char out[12]) {
 }
 }  // namespace
 
+// The 5 character size of a listing: " 123B", " 100K", "  15M", "   2G" or
+// "<DIR>".
+namespace {
+std::string size_text(const M4Board::DirEntry& entry) {
+  if (entry.is_dir) return "<DIR>";
+  constexpr uint32_t kKilo = 1024;
+  constexpr uint32_t kMega = kKilo * 1024;
+  constexpr uint32_t kGiga = kMega * 1024;
+  uint32_t unit = 1;
+  char letter = 'B';
+  if (entry.size >= kGiga) {
+    unit = kGiga;
+    letter = 'G';
+  } else if (entry.size >= kMega) {
+    unit = kMega;
+    letter = 'M';
+  } else if (entry.size >= kKilo) {
+    unit = kKilo;
+    letter = 'K';
+  }
+  char text[16];
+  snprintf(text, sizeof(text), "%4u%c",
+           (entry.size / unit) + (entry.size % unit != 0 ? 1 : 0), letter);
+  return text;
+}
+}  // namespace
+
 namespace {
 void cmd_readdir() {
   // If no entries cached yet (e.g. C_DIRSETARGS wasn't called), populate now
-  if (g_m4board.dir_entries.empty() && g_m4board.dir_index == 0) {
-    dir_populate();
-  }
+  if (!g_m4board.dir_ready) dir_populate("");
 
   // Check if directory listing is exhausted
   if (g_m4board.dir_index >= g_m4board.dir_entries.size()) {
@@ -456,17 +653,25 @@ void cmd_readdir() {
   g_m4board.response[2] = 0;
 
   if (ls_mode) {
-    // LS format: rom_response[3+] = null-terminated string
-    // Directories prefixed with '>'
+    // LS format: rom_response[3+] = null-terminated string, then for a file a
+    // second one, its size. Directories prefixed with '>'
+    // The extra byte is the longest name to answer with (0 = no limit).
     int pos = 3;
     if (entry.is_dir) {
       g_m4board.response[pos++] = '>';
     }
-    int const max_name = M4Board::RESPONSE_SIZE - pos - 1;
+    int max_name = M4Board::RESPONSE_SIZE - pos - 8;  // room for the size
+    if (g_m4board.cmd_buf[3] != 0)
+      max_name = std::min<int>(max_name, g_m4board.cmd_buf[3]);
     int const len = std::min(static_cast<int>(entry.name.size()), max_name);
     memcpy(g_m4board.response + pos, entry.name.c_str(), len);
     pos += len;
     g_m4board.response[pos++] = 0;
+    if (!entry.is_dir) {
+      std::string const size = size_text(entry);
+      memcpy(g_m4board.response + pos, size.c_str(), size.size() + 1);
+      pos += static_cast<int>(size.size()) + 1;
+    }
     g_m4board.response_len = pos;
   } else {
     // CAT format: rom_response[3+] = AMSDOS 8.3 directory entry (20 bytes)
@@ -482,24 +687,7 @@ void cmd_readdir() {
     memcpy(g_m4board.response + pos, name83, 12);  // FILENAME.EXT
     pos += 12;
 
-    // ASCII size field (5 chars): "1234B", " 100K", "  15M", "   2G", or
-    // "<DIR>"
-    char sizebuf[12];
-    if (entry.is_dir) {
-      memcpy(sizebuf, "<DIR>", 5);
-    } else if (entry.size < 1024) {
-      snprintf(sizebuf, sizeof(sizebuf), "%4uB", entry.size);
-    } else if (entry.size < 1024 * 1024) {
-      snprintf(sizebuf, sizeof(sizebuf), "%4uK", (entry.size + 1023) / 1024);
-    } else if (entry.size < 1024u * 1024 * 1024) {
-      snprintf(sizebuf, sizeof(sizebuf), "%4uM",
-               (entry.size + (1024 * 1024) - 1) / (1024 * 1024));
-    } else {
-      snprintf(
-          sizebuf, sizeof(sizebuf), "%4uG",
-          (entry.size + (1024u * 1024 * 1024) - 1) / (1024u * 1024 * 1024));
-    }
-    memcpy(g_m4board.response + pos, sizebuf, 5);
+    memcpy(g_m4board.response + pos, size_text(entry).c_str(), 5);
     pos += 5;
     g_m4board.response[pos++] = 0;  // null terminator
 
@@ -514,49 +702,30 @@ void cmd_readdir() {
 }
 }  // namespace
 
-// Try to open a file, searching case-insensitively and with CPC extensions.
-// CPC convention: RUN"TEST means search for TEST, TEST.BAS, TEST.BIN, etc.
+// The names to try for `filename`: itself and, without an extension, the ones
+// the CPC convention adds (RUN"TEST finds TEST.BAS or TEST.BIN).
 namespace {
-FILE* try_open_cpc(const std::string& dir_path, const std::string& filename) {
-  // Build list of names to try: exact, with extensions
-  std::vector<std::string> candidates = {filename};
-  // If no extension in the requested name, try common CPC extensions
-  if (filename.find('.') == std::string::npos) {
-    for (const char* ext : {".BAS", ".BIN", ".", ""}) {
-      candidates.push_back(filename + ext);
-    }
+std::vector<std::string> cpc_candidates(const std::string& filename) {
+  std::vector<std::string> names = {filename};
+  size_t const slash = filename.rfind('/');
+  if (filename.find('.', slash == std::string::npos ? 0 : slash) ==
+      std::string::npos) {
+    for (const char* ext : {".BAS", ".BIN", "."})
+      names.push_back(filename + ext);
   }
+  return names;
+}
 
-  // Scan directory for case-insensitive match against each candidate
-  try {
-    for (const auto& entry : std::filesystem::directory_iterator(dir_path)) {
-      std::string const entry_name = entry.path().filename().string();
-      std::string entry_upper = entry_name;
-      for (auto& c : entry_upper)
-        c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
-
-      for (const auto& cand : candidates) {
-        std::string cand_upper = cand;
-        for (auto& c : cand_upper)
-          c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
-        if (entry_upper == cand_upper) {
-          // one-shot path construction; operator+= would not improve this
-          // initializer.
-          // NOLINTNEXTLINE(performance-inefficient-string-concatenation)
-          std::string const full = dir_path + "/" + entry_name;
-          FILE* fp = fopen(full.c_str(), "r+b");
-          if (!fp) fp = fopen(full.c_str(), "rb");
-          if (fp) {
-            LOG_DEBUG("M4: C_OPEN matched '" << entry_name << "' for '"
-                                             << filename << "'");
-            return fp;
-          }
-        }
-      }
-    }
-  } catch (const std::filesystem::filesystem_error&) {
+// The host path of the existing file `filename` means, or "".
+std::string find_cpc_file(const std::string& filename) {
+  for (const auto& name : cpc_candidates(filename)) {
+    std::string path = resolve_path(name);
+    std::error_code ec;
+    if (!path.empty() && std::filesystem::exists(path, ec) &&
+        !std::filesystem::is_directory(path, ec))
+      return path;
   }
-  return nullptr;
+  return "";
 }
 }  // namespace
 
@@ -570,11 +739,9 @@ FILE* portable_tmpfile() {
   char tmpname[MAX_PATH];
   if (GetTempPathA(MAX_PATH, tmppath) == 0) return nullptr;
   if (GetTempFileNameA(tmppath, "m4b", 0, tmpname) == 0) return nullptr;
-  // GetTempFileNameA creates the file; reopen in w+b mode.
-  // FILE_FLAG_DELETE_ON_CLOSE would be ideal but fopen doesn't support it
-  // on all CRTs. We accept the leak of tiny temp files — they're in %TEMP%
-  // which the OS cleans periodically.
-  return fopen(tmpname, "w+b");
+  // GetTempFileNameA created the file. T: keep it in memory if possible.
+  // D: delete it when it is closed, as tmpfile() does.
+  return fopen(tmpname, "w+bTD");
 #else
   return tmpfile();
 #endif
@@ -591,24 +758,13 @@ FILE* container_open_file(const std::string& filename) {
   auto data = disk_read_file(g_m4board.container_drive, filename, err);
   if (!err.empty()) {
     // Case-insensitive retry with CPC extensions
-    std::vector<std::string> candidates = {filename};
-    if (filename.find('.') == std::string::npos) {
-      for (const char* ext : {".BAS", ".BIN", ".", ""})
-        candidates.push_back(filename + ext);
-    }
     // Get file list and match case-insensitively
     auto files = disk_list_files(g_m4board.container_drive, err);
     if (files.empty()) return nullptr;
     err.clear();  // listing succeeded — clear for disk_read_file below
-    for (const auto& cand : candidates) {
-      std::string cand_upper = cand;
-      for (auto& c : cand_upper)
-        c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+    for (const auto& cand : cpc_candidates(filename)) {
       for (const auto& f : files) {
-        std::string disp_upper = f.display_name;
-        for (auto& c : disp_upper)
-          c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
-        if (disp_upper == cand_upper) {
+        if (stringutils::upper(f.display_name) == stringutils::upper(cand)) {
           data = disk_read_file(g_m4board.container_drive, f.display_name, err);
           if (err.empty()) goto found;
         }
@@ -621,128 +777,139 @@ found:
   FILE* fp = portable_tmpfile();
   if (!fp) return nullptr;
   if (!data.empty()) {
-    fwrite(data.data(), 1, data.size(), fp);
-    fflush(fp);
+    if (fwrite(data.data(), 1, data.size(), fp) != data.size() ||
+        fflush(fp) != 0) {
+      fclose(fp);
+      return nullptr;
+    }
     rewind(fp);
   }
   return fp;
 }
 }  // namespace
 
+// C_OPEN's mode byte: FatFs access flags, and the M4's own top bit.
 namespace {
+constexpr uint8_t kFaWrite = 0x02;
+constexpr uint8_t kFaCreateNew = 0x04;
+constexpr uint8_t kFaCreateAlways = 0x08;
+constexpr uint8_t kFaOpenAlways = 0x10;
+constexpr uint8_t kFaOpenAppend = 0x30;
+constexpr uint8_t kFaRealMode = 0x80;
+constexpr uint8_t kFaCreate = kFaCreateNew | kFaCreateAlways | kFaOpenAlways;
+
+// The descriptor for a new file. Without kFaRealMode there are two, as in
+// AMSDOS: 1 to read, 2 to write, and an open takes the place of the last one.
+// Real mode has ten more; -1 when they are all in use.
+int take_handle(uint8_t mode) {
+  if (mode & kFaRealMode) {
+    for (int i = M4Board::FIRST_REAL_FILE; i < M4Board::MAX_FILES; i++)
+      if (!g_m4board.open_files[i]) return i;
+    return -1;
+  }
+  int const handle = (mode & kFaWrite) ? 2 : 1;
+  if (g_m4board.open_files[handle]) {
+    fclose(g_m4board.open_files[handle]);
+    g_m4board.open_files[handle] = nullptr;
+  }
+  return handle;
+}
+
+// Open `name` on the card. nullptr with the FatFs error in `error`.
+FILE* open_card_file(const std::string& name, uint8_t mode, uint8_t& error) {
+  std::string path = resolve_path(name);
+  if (path.empty()) {
+    error = 6;  // FR_INVALID_NAME
+    return nullptr;
+  }
+  std::error_code ec;
+  if ((mode & kFaCreate) == 0) {
+    // Real mode takes the name as it is; the CPC's own LOAD and RUN may leave
+    // the extension out.
+    if ((mode & kFaRealMode) == 0) path = find_cpc_file(name);
+    if (path.empty() || !std::filesystem::exists(path, ec)) {
+      error = 4;  // FR_NO_FILE
+      return nullptr;
+    }
+  }
+  bool const exists = std::filesystem::exists(path, ec);
+  if (exists && std::filesystem::is_directory(path, ec)) {
+    error = (mode & kFaCreate) ? 7 : 4;  // FR_DENIED, FR_NO_FILE
+    return nullptr;
+  }
+  if (exists && (mode & kFaCreateNew)) {
+    error = 8;  // FR_EXIST
+    return nullptr;
+  }
+  if (!exists && !std::filesystem::is_directory(
+                     std::filesystem::path(path).parent_path(), ec)) {
+    error = 5;  // FR_NO_PATH
+    return nullptr;
+  }
+  const char* how = (mode & kFaWrite) ? "r+b" : "rb";
+  if (!exists || (mode & kFaCreateAlways)) how = "w+b";
+  FILE* fp = fopen(path.c_str(), how);
+  if (!fp) {
+    error = 7;  // FR_DENIED
+    return nullptr;
+  }
+  if ((mode & kFaOpenAppend) == kFaOpenAppend) fseek(fp, 0, SEEK_END);
+  return fp;
+}
+
+// The open file whose handle is the command's first argument. nullptr once the
+// CPC has been told that there is none.
+FILE* command_file() {
+  int const handle = g_m4board.cmd_buf.size() > 3 ? g_m4board.cmd_buf[3] : -1;
+  FILE* const f = handle >= 0 && handle < M4Board::MAX_FILES
+                      ? g_m4board.open_files[handle].load()
+                      : nullptr;
+  if (f == nullptr) {
+    LOG_DEBUG("M4: bad handle " << handle);
+    respond_error("Bad handle");
+  }
+  return f;
+}
+
 void cmd_open() {
   // cmd_buf layout: [size, 0x01, 0x43, mode, filename...]
-  // mode = FatFs access flags: FA_READ=0x01, FA_WRITE=0x02,
-  // FA_CREATE_ALWAYS=0x08 Read (RUN/LOAD):  mode = FA_READ (0x01) Write (SAVE):
-  // mode = FA_WRITE|FA_CREATE_ALWAYS (0x0A)
+  // Read (RUN/LOAD): mode = FA_READ (0x01)
+  // Write (SAVE): mode = FA_WRITE|FA_CREATE_ALWAYS (0x0A)
   uint8_t const mode =
       (g_m4board.cmd_buf.size() > 3) ? g_m4board.cmd_buf[3] : 0x01;
-  bool const is_write = (mode & 0x02) != 0;   // FA_WRITE
-  bool const is_create = (mode & 0x08) != 0;  // FA_CREATE_ALWAYS
   std::string raw_name = extract_string(g_m4board.cmd_buf, 4);
   if (raw_name.empty()) {
     raw_name = extract_string(g_m4board.cmd_buf, 3);
   }
+  // The ROM's |SNA sends the three bytes behind BASIC's string too. They start
+  // with a small number, and FatFs ends a name at a control character.
+  raw_name.erase(std::find_if(raw_name.begin(), raw_name.end(),
+                              [](unsigned char c) { return c < ' '; }),
+                 raw_name.end());
   LOG_DEBUG("M4: C_OPEN name='" << raw_name << "' mode=0x" << std::hex
                                 << (int)mode << std::dec);
 
-  // Inside a container — read-only, extract file to temp
-  if (in_container()) {
-    if (is_write) {
-      respond_error_code(7);  // FR_DENIED — containers are read-only
-      return;
-    }
-    int const handle = 1;  // FA_READ → handle 1
-    if (g_m4board.open_files[handle]) {
-      fclose(g_m4board.open_files[handle]);
-      g_m4board.open_files[handle] = nullptr;
-    }
-    g_m4board.open_files[handle] = container_open_file(raw_name);
-    if (!g_m4board.open_files[handle]) {
-      respond_error_code(4);  // FR_NO_FILE
-      return;
-    }
-    g_m4board.last_filename = raw_name;
-    LOG_DEBUG("M4: C_OPEN container → OK, handle=" << handle);
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = static_cast<uint8_t>(handle);
-    g_m4board.response[4] = 0;  // FR_OK
-    g_m4board.response_len = 5;
+  if (in_container() && (mode & (kFaWrite | kFaCreate))) {
+    respond_error_code(7);  // FR_DENIED — containers are read-only
     return;
   }
-
-  std::string const dir = resolve_path(g_m4board.current_dir);
-  if (dir.empty()) {
-    respond_error_code(5);  // FR_NO_PATH
-    return;
-  }
-
-  // The M4 ROM hardcodes fd=1 for CAS input, fd=2 for CAS output.
-  // Use the ROM's convention: write → fd 2, read → fd 1, else first free.
-  int handle = -1;
-  if (is_write) {
-    handle = 2;
-  } else if (mode == 0x01) {  // FA_READ only
-    handle = 1;
-  }
-  if (handle >= 0 && g_m4board.open_files[handle]) {
-    // Close previous file at this slot
-    fclose(g_m4board.open_files[handle]);
-    g_m4board.open_files[handle] = nullptr;
-  }
+  int const handle = take_handle(mode);
   if (handle < 0) {
-    // General file access: find first free handle
-    for (int i = 0; i < 4; i++) {
-      if (!g_m4board.open_files[i]) {
-        handle = i;
-        break;
-      }
-    }
-  }
-  if (handle < 0) {
-    respond_error_code(255);  // no free handles
+    respond_error_code(18);  // FR_TOO_MANY_OPEN_FILES
     return;
   }
-
-  if (is_write && is_create) {
-    // Write+create mode (SAVE): create or truncate in current directory
-    std::string const resolved = resolve_path(raw_name);
-    if (resolved.empty()) {
-      respond_error_code(6);  // FR_INVALID_NAME
-      return;
-    }
-    g_m4board.open_files[handle] = fopen(resolved.c_str(), "w+b");
-    if (!g_m4board.open_files[handle]) {
-      respond_error_code(7);  // FR_DENIED
-      return;
-    }
-  } else {
-    // Read mode (RUN/LOAD): search for existing file
-    std::string const resolved = resolve_path(raw_name);
-    if (!resolved.empty()) {
-      g_m4board.open_files[handle] =
-          fopen(resolved.c_str(), is_write ? "r+b" : "rb");
-    }
-    // Case-insensitive search with CPC extension probing
-    if (!g_m4board.open_files[handle]) {
-      g_m4board.open_files[handle] = try_open_cpc(dir, raw_name);
-    }
-    if (!g_m4board.open_files[handle]) {
-      respond_error_code(4);  // FR_NO_FILE
-      return;
-    }
+  uint8_t error = 4;  // FR_NO_FILE
+  FILE* fp = in_container() ? container_open_file(raw_name)
+                            : open_card_file(raw_name, mode, error);
+  if (!fp) {
+    respond_error_code(error);
+    return;
   }
+  g_m4board.open_files[handle] = fp;
 
   g_m4board.last_filename = raw_name;
   LOG_DEBUG("M4: C_OPEN → OK, handle=" << handle);
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  g_m4board.response[3] = static_cast<uint8_t>(handle);
-  g_m4board.response[4] = 0;  // FR_OK
-  g_m4board.response_len = 5;
+  respond_bytes({static_cast<uint8_t>(handle), 0});  // 0: FR_OK
 }
 }  // namespace
 
@@ -753,7 +920,8 @@ void cmd_close() {
     return;
   }
   int const handle = g_m4board.cmd_buf[3];
-  if (handle >= 0 && handle < 4 && g_m4board.open_files[handle]) {
+  if (handle >= 0 && handle < M4Board::MAX_FILES &&
+      g_m4board.open_files[handle]) {
     fclose(g_m4board.open_files[handle]);
     g_m4board.open_files[handle] = nullptr;
   }
@@ -771,25 +939,16 @@ void cmd_read() {
     respond_error();
     return;
   }
-  int const handle = g_m4board.cmd_buf[3];
   uint16_t count = g_m4board.cmd_buf[4] | (g_m4board.cmd_buf[5] << 8);
-
-  if (handle < 0 || handle >= 4 || !g_m4board.open_files[handle]) {
-    respond_error("Bad handle");
-    return;
-  }
+  FILE* const f = command_file();
+  if (f == nullptr) return;
 
   int const max_read = M4Board::RESPONSE_SIZE - 4;
   if (count > max_read) count = static_cast<uint16_t>(max_read);
 
-  size_t const nread =
-      fread(g_m4board.response + 4, 1, count, g_m4board.open_files[handle]);
-
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
+  size_t const nread = fread(g_m4board.response + 4, 1, count, f);
   g_m4board.response[3] = 0;  // status: 0 = OK
-  g_m4board.response_len = static_cast<int>(4 + nread);
+  respond_data(1 + nread);
 }
 }  // namespace
 
@@ -806,30 +965,22 @@ void cmd_read2() {
     respond_error();
     return;
   }
-  int const handle = g_m4board.cmd_buf[3];
   uint16_t count = g_m4board.cmd_buf[4] | (g_m4board.cmd_buf[5] << 8);
-
-  if (handle < 0 || handle >= 4 || !g_m4board.open_files[handle]) {
-    respond_error("Bad handle");
-    return;
-  }
+  FILE* const f = command_file();
+  if (f == nullptr) return;
 
   int const max_read = M4Board::RESPONSE_SIZE - 8;
   if (count > max_read) count = static_cast<uint16_t>(max_read);
 
-  size_t const nread =
-      fread(g_m4board.response + 8, 1, count, g_m4board.open_files[handle]);
-  bool const at_eof = feof(g_m4board.open_files[handle]);
+  size_t const nread = fread(g_m4board.response + 8, 1, count, f);
+  bool const at_eof = feof(f);
 
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
   g_m4board.response[3] = at_eof ? 0x14 : 0;  // 0x14 = EOF indicator
   g_m4board.response[4] = nread & 0xFF;
   g_m4board.response[5] = (nread >> 8) & 0xFF;
   g_m4board.response[6] = 0;
   g_m4board.response[7] = 0;
-  g_m4board.response_len = static_cast<int>(8 + nread);
+  respond_data(5 + nread);
 }
 }  // namespace
 
@@ -854,31 +1005,25 @@ void cmd_readsector() {
   if (in_container() && g_m4board.container_drive) {
     t_drive* drv = g_m4board.container_drive;
     if (track >= drv->tracks) {
-      g_m4board.response[0] = M4_OK;
       g_m4board.response[3] = 1;  // error
       memset(g_m4board.response + 4, 0xE5, 512);
-      g_m4board.response_len = 4 + 512;
+      respond_data(1 + 512);
       return;
     }
     t_track& trk = drv->track[track][0];
     // Find sector by ID
-    uint8_t const* data = nullptr;
+    memset(g_m4board.response + 4, 0xE5, 512);
     for (unsigned int s = 0; s < trk.sectors; s++) {
       if (trk.sector[s].CHRN[2] == sector) {
-        data = trk.sector[s].getDataForRead();
+        // The image says how much it holds of the sector; it can be less.
+        memcpy(g_m4board.response + 4, trk.sector[s].getDataForRead(),
+               std::min({512u, trk.sector[s].getSize(),
+                         trk.sector[s].getTotalSize()}));
         break;
       }
     }
-    if (data) {
-      memcpy(g_m4board.response + 4, data, 512);
-    } else {
-      memset(g_m4board.response + 4, 0xE5, 512);
-    }
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
     g_m4board.response[3] = 0;
-    g_m4board.response_len = 4 + 512;
+    respond_data(1 + 512);
     return;
   }
 
@@ -886,12 +1031,9 @@ void cmd_readsector() {
   FILE* f = g_m4board.open_files[1];
   if (!f) {
     // No file open — return error
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
     g_m4board.response[3] = 1;  // error status
     memset(g_m4board.response + 4, 0xE5, 512);
-    g_m4board.response_len = 4 + 512;
+    respond_data(1 + 512);
     return;
   }
 
@@ -904,74 +1046,42 @@ void cmd_readsector() {
   // Pad remainder with 0xE5 (empty disc filler)
   if (nread < 512) memset(g_m4board.response + 4 + nread, 0xE5, 512 - nread);
 
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
   g_m4board.response[3] = 0;  // status: OK
-  g_m4board.response_len = 4 + 512;
+  respond_data(1 + 512);
 }
 }  // namespace
 
 namespace {
+void put_le32(uint8_t* to, uint32_t v) {
+  for (int i = 0; i < 4; i++) to[i] = static_cast<uint8_t>(v >> (8 * i));
+}
+
+void put_le16(uint8_t* to, uint16_t v) {
+  to[0] = static_cast<uint8_t>(v & 0xFF);
+  to[1] = static_cast<uint8_t>(v >> 8);
+}
+
+uint16_t get_le16(size_t at) {  // from the command
+  return static_cast<uint16_t>(g_m4board.cmd_buf[at] |
+                               (g_m4board.cmd_buf[at + 1] << 8));
+}
+
+// Protocol: [size, cmd_lo, cmd_hi, fd]. Response: [3..6] = size in bytes.
 void cmd_fsize() {
-  std::string const path = extract_string(g_m4board.cmd_buf, 3);
-
-  // Inside a container — look up file size from CP/M directory
-  if (in_container() && g_m4board.container_drive) {
-    // clang-tidy FP — variable is mutated
-    // (out-param/compound-assign/loop/reference)
-    // NOLINTNEXTLINE(misc-const-correctness)
-    std::string err;
-    auto files = disk_list_files(g_m4board.container_drive, err);
-    // Case-insensitive search
-    //
-    // clang-tidy FP — variable is mutated
-    // (out-param/compound-assign/loop/reference)
-    // NOLINTNEXTLINE(misc-const-correctness,performance-unnecessary-copy-initialization)
-    std::string upper = path;
-    for (auto& c : upper)
-      c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
-    for (const auto& f : files) {
-      std::string fu = f.display_name;
-      for (auto& c : fu)
-        c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
-      if (fu == upper) {
-        uint32_t const sz = f.size_bytes;
-        g_m4board.response[0] = M4_OK;
-        g_m4board.response[1] = 0;
-        g_m4board.response[2] = 0;
-        g_m4board.response[3] = sz & 0xFF;
-        g_m4board.response[4] = (sz >> 8) & 0xFF;
-        g_m4board.response[5] = (sz >> 16) & 0xFF;
-        g_m4board.response[6] = (sz >> 24) & 0xFF;
-        g_m4board.response_len = 7;
-        return;
-      }
-    }
-    respond_error("File not found");
+  FILE* const f = command_file();
+  if (f == nullptr) return;
+  long const at = ftell(f);
+  long size = -1;
+  if (at >= 0 && fseek(f, 0, SEEK_END) == 0) {
+    size = ftell(f);
+    if (fseek(f, at, SEEK_SET) != 0) size = -1;
+  }
+  if (size < 0) {
+    respond_error("Size failed");
     return;
   }
-
-  std::string const resolved = resolve_path(path);
-  if (resolved.empty()) {
-    respond_error("Invalid path");
-    return;
-  }
-
-  try {
-    auto fsize = std::filesystem::file_size(resolved);
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = fsize & 0xFF;
-    g_m4board.response[4] = (fsize >> 8) & 0xFF;
-    g_m4board.response[5] = (fsize >> 16) & 0xFF;
-    g_m4board.response[6] = (fsize >> 24) & 0xFF;
-    g_m4board.response_len = 7;
-  } catch (const std::filesystem::filesystem_error& e) {
-    LOG_ERROR("M4: " << e.what());
-    respond_error(e.what());
-  }
+  put_le32(g_m4board.response + 3, static_cast<uint32_t>(size));
+  respond_data(4);
 }
 }  // namespace
 
@@ -982,21 +1092,47 @@ void cmd_erasefile() {
     return;
   }
   std::string const path = extract_string(g_m4board.cmd_buf, 3);
-  std::string const resolved = resolve_path(path);
+  std::string folder;
+  std::string pattern;
+  split_pattern(path, folder, pattern);
+  bool const many = has_wildcard(pattern);
+  std::string const resolved = resolve_path(many ? folder : path);
   if (resolved.empty()) {
     respond_error("Invalid path");
     return;
   }
 
   try {
-    if (std::filesystem::remove(resolved)) {
+    // Gather first: the folder must not change under its own listing.
+    std::vector<std::filesystem::path> victims;
+    if (many) {
+      for (const auto& entry : std::filesystem::directory_iterator(resolved)) {
+        std::string const name = m4_host_name(entry.path());
+        if (!name.empty() && name[0] != '.' && wildcard_match(pattern, name))
+          victims.push_back(entry.path());
+      }
+    } else {
+      victims.emplace_back(resolved);
+    }
+    // One that cannot go (a folder with files in it) does not save the others.
+    bool removed = false;
+    std::error_code first_error;
+    for (const auto& victim : victims) {
+      std::error_code ec;
+      if (std::filesystem::remove(victim, ec)) removed = true;
+      if (ec && !first_error) first_error = ec;
+    }
+    if (first_error) {
+      LOG_ERROR("M4: erase " << path << ": " << first_error.message());
+      respond_host_error(first_error);
+    } else if (removed) {
       respond_ok();
     } else {
       respond_error("File not found");
     }
-  } catch (const std::filesystem::filesystem_error& e) {
+  } catch (const std::system_error& e) {  // on Windows also: name not UTF-8
     LOG_ERROR("M4: " << e.what());
-    respond_error(e.what());
+    respond_host_error(e.code());
   }
 }
 }  // namespace
@@ -1019,7 +1155,7 @@ void cmd_makedir() {
     respond_ok();
   } catch (const std::filesystem::filesystem_error& e) {
     LOG_ERROR("M4: " << e.what());
-    respond_error(e.what());
+    respond_host_error(e.code());
   }
 }
 }  // namespace
@@ -1037,23 +1173,20 @@ void cmd_write() {
     respond_error();
     return;
   }
-  int const handle = g_m4board.cmd_buf[3];
-  if (handle < 0 || handle >= 4 || !g_m4board.open_files[handle]) {
-    LOG_DEBUG("M4: C_WRITE bad handle="
-              << handle << " file="
-              << (g_m4board.open_files[handle & 3] ? "open" : "null"));
-    respond_error("Bad handle");
-    return;
-  }
+  FILE* const f = command_file();
+  if (f == nullptr) return;
 
   size_t const data_len = g_m4board.cmd_buf.size() - 4;
-  LOG_DEBUG("M4: C_WRITE fd=" << handle << " data_len=" << data_len
+  LOG_DEBUG("M4: C_WRITE fd=" << (int)g_m4board.cmd_buf[3]
+                              << " data_len=" << data_len
                               << " buf_size=" << g_m4board.cmd_buf.size());
-  size_t const written = fwrite(g_m4board.cmd_buf.data() + 4, 1, data_len,
-                                g_m4board.open_files[handle]);
-  fflush(g_m4board.open_files[handle]);
+  // C wants a seek between a read and a write of the same file.
+  fseek(f, 0, SEEK_CUR);
+  size_t const written = fwrite(g_m4board.cmd_buf.data() + 4, 1, data_len, f);
+  // A small write only fills the buffer: a full disk shows up here.
+  bool const flushed = fflush(f) == 0;
 
-  if (written == data_len) {
+  if (written == data_len && flushed) {
     respond_ok();
   } else {
     respond_error("Write failed");
@@ -1069,19 +1202,15 @@ void cmd_seek() {
     respond_error();
     return;
   }
-  int const handle = g_m4board.cmd_buf[3];
-  if (handle < 0 || handle >= 4 || !g_m4board.open_files[handle]) {
-    respond_error("Bad handle");
-    return;
-  }
+  FILE* const f = command_file();
+  if (f == nullptr) return;
 
   uint32_t const offset = static_cast<uint32_t>(g_m4board.cmd_buf[4]) |
                           (static_cast<uint32_t>(g_m4board.cmd_buf[5]) << 8) |
                           (static_cast<uint32_t>(g_m4board.cmd_buf[6]) << 16) |
                           (static_cast<uint32_t>(g_m4board.cmd_buf[7]) << 24);
 
-  if (fseek(g_m4board.open_files[handle], static_cast<long>(offset),
-            SEEK_SET) == 0) {
+  if (fseek(f, static_cast<long>(offset), SEEK_SET) == 0) {
     respond_ok();
   } else {
     respond_error("Seek failed");
@@ -1095,16 +1224,17 @@ void cmd_rename() {
     respond_error("Read-only container");
     return;
   }
-  // Protocol: [size, cmd_lo, cmd_hi, "newname\0oldname\0"]
-  // cmd_buf[3..] = "newname\0oldname\0"
-  std::string const newname = extract_string(g_m4board.cmd_buf, 3);
+  // Protocol: [size, cmd_lo, cmd_hi, "oldname\0newname\0"]
+  // |REN takes "new","old", and the ROM (rename_file) puts the last BASIC
+  // argument first in the packet.
+  std::string const oldname = extract_string(g_m4board.cmd_buf, 3);
   // Find the second string after the first null terminator
-  size_t const old_offset = 3 + newname.size() + 1;
-  if (old_offset >= g_m4board.cmd_buf.size()) {
-    respond_error("Missing old name");
+  size_t const new_offset = 3 + oldname.size() + 1;
+  if (new_offset >= g_m4board.cmd_buf.size()) {
+    respond_error("Missing new name");
     return;
   }
-  std::string const oldname = extract_string(g_m4board.cmd_buf, old_offset);
+  std::string const newname = extract_string(g_m4board.cmd_buf, new_offset);
 
   std::string const resolved_old = resolve_path(oldname);
   std::string const resolved_new = resolve_path(newname);
@@ -1114,45 +1244,58 @@ void cmd_rename() {
   }
 
   try {
-    std::filesystem::rename(resolved_old, resolved_new);
+    // rename() replaces an existing file; the board's FatFs refuses
+    // (FR_EXIST). The same file under another case is not a conflict.
+    if (std::filesystem::exists(resolved_old) &&
+        std::filesystem::exists(resolved_new) &&
+        !std::filesystem::equivalent(resolved_old, resolved_new)) {
+      respond_error("File exists");
+      return;
+    }
+    // The new name as typed: when it exists it is the same file, and the
+    // rename is there to change its case.
+    std::filesystem::path target(resolved_new);
+    std::filesystem::path const typed =
+        std::filesystem::path(newname).filename();
+    if (stringutils::upper(target.filename().string()) ==
+        stringutils::upper(typed.string()))
+      target.replace_filename(typed);
+    std::filesystem::rename(resolved_old, target);
     respond_ok();
-  } catch (const std::exception& e) {
-    respond_error(e.what());
+  } catch (const std::system_error& e) {  // on Windows also: name not UTF-8
+    LOG_ERROR("M4: " << e.what());
+    respond_host_error(e.code());
   }
 }
 }  // namespace
 
 // ── HTTP GET ────────────────────────────────────
 
-#ifdef HAS_LIBCURL
-
 namespace {
-size_t curl_write_file(void* ptr, size_t size, size_t nmemb, void* userdata) {
-  FILE* fp = static_cast<FILE*>(userdata);
-  return fwrite(ptr, size, nmemb, fp);
+// What the CPC typed, "@http://host:port/path", as an URL. A leading @ asks the
+// ROM to print nothing.
+std::string http_url(std::string url) {
+  if (!url.empty() && url[0] == '@') url.erase(0, 1);
+  if (url.compare(0, 7, "http://") == 0) url.erase(0, 7);
+  return "http://" + url;
 }
-}  // namespace
 
-namespace {
 void cmd_httpget() {
+#ifndef HAS_LIBCURL
+  respond_error("HTTP not available (no libcurl)");
+  return;
+#endif
   if (!g_m4board.network_enabled) {
     respond_error("WiFi disabled");
     return;
   }
   // Protocol: [size, cmd_lo, cmd_hi, "url:port/file"]
   // URL format: [@ prefix]host[:port]/path[>outfile]
-  std::string const raw_url = extract_string(g_m4board.cmd_buf, 3);
-  if (raw_url.empty()) {
+  std::string url = extract_string(g_m4board.cmd_buf, 3);
+  if (url.empty()) {
     respond_error("No URL given");
     return;
   }
-
-  // Strip leading @ (silent mode — doesn't affect emulation)
-  std::string url = raw_url;
-  if (!url.empty() && url[0] == '@') url = url.substr(1);
-
-  // Strip http:// prefix if present (as real firmware does)
-  if (url.substr(0, 7) == "http://") url = url.substr(7);
 
   // Check for >filename redirect suffix
   std::string out_filename;
@@ -1161,13 +1304,12 @@ void cmd_httpget() {
     out_filename = url.substr(redir + 1);
     url = url.substr(0, redir);
   }
+  url = http_url(url);
 
   // If no redirect filename, extract from URL path
   if (out_filename.empty()) {
     auto last_slash = url.rfind('/');
-    if (last_slash != std::string::npos) {
-      out_filename = url.substr(last_slash + 1);
-    }
+    if (last_slash > 6) out_filename = url.substr(last_slash + 1);
   }
 
   if (out_filename.empty()) {
@@ -1175,183 +1317,81 @@ void cmd_httpget() {
     return;
   }
 
-  // Build the full HTTP URL
-  std::string const full_url = "http://" + url;
-
   // Resolve output path within the virtual SD
   std::string const dest = resolve_path(out_filename);
-  if (dest.empty()) {
+  std::error_code ec;
+  if (dest.empty() || std::filesystem::is_directory(dest, ec)) {
     respond_error("Invalid output path");
     return;
   }
 
-  // Perform the HTTP GET download
-  FILE* fp = fopen(dest.c_str(), "wb");
-  if (!fp) {
-    respond_error("Cannot create file");
-    return;
-  }
-
-  CURL* curl = curl_easy_init();
-  if (!curl) {
-    fclose(fp);
-    std::filesystem::remove(dest);
+  // The answer comes from m4board_poll().
+  g_transfer_name = out_filename;
+  g_transfer_to_memory = false;
+  if (!g_transfer.download_to_file(url, dest, g_m4board.allow_loopback))
     respond_error("HTTP init failed");
-    return;
-  }
-
-  curl_easy_setopt(curl, CURLOPT_URL, full_url.c_str());
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_file);
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
-  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-  curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
-  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
-  curl_easy_setopt(curl, CURLOPT_USERAGENT, "M4Board/2.0");
-  curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
-
-  CURLcode const res = curl_easy_perform(curl);
-  long http_code = 0;
-  curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
-  curl_easy_cleanup(curl);
-  fclose(fp);
-
-  if (res != CURLE_OK) {
-    std::filesystem::remove(dest);
-    respond_error(curl_easy_strerror(res));
-    LOG_ERROR("M4 HTTPGET: " << curl_easy_strerror(res) << " (URL: " << full_url
-                             << ")");
-    return;
-  }
-
-  // Success response: message at offset 3
-  std::string ok_msg = "Downloaded " + out_filename + "\r\n";
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  size_t const max_ok = static_cast<size_t>(M4Board::RESPONSE_SIZE - 4);
-  if (ok_msg.size() > max_ok) ok_msg.resize(max_ok);
-  memcpy(g_m4board.response + 3, ok_msg.c_str(), ok_msg.size() + 1);
-  g_m4board.response_len = static_cast<int>(4 + ok_msg.size());
-  LOG_INFO("M4 HTTPGET: downloaded " << full_url << " -> " << dest);
 }
-}  // namespace
 
-#else  // !HAS_LIBCURL
-
-namespace {
-void cmd_httpget() {
-  respond_error("HTTP not available (no libcurl)");
-  LOG_ERROR("M4 HTTPGET: libcurl not available at build time");
-}
-}  // namespace
-
-#endif  // HAS_LIBCURL
-
-// ── HTTP GET to memory ──────────────────────────
-
-#ifdef HAS_LIBCURL
-
-namespace {
-struct MemBuf {
-  std::vector<uint8_t> data;
-  size_t max_size;
-};
-}  // namespace
-
-namespace {
-size_t curl_write_mem(void* ptr, size_t size, size_t nmemb, void* userdata) {
-  auto* buf = static_cast<MemBuf*>(userdata);
-  size_t const total = size * nmemb;
-  size_t const remain = buf->max_size - buf->data.size();
-  size_t const to_copy = std::min(total, remain);
-  if (to_copy > 0) {
-    auto* bytes = static_cast<uint8_t*>(ptr);
-    buf->data.insert(buf->data.end(), bytes, bytes + to_copy);
-  }
-  // Return bytes actually stored; 0 when full stops the transfer.
-  return to_copy;
-}
-}  // namespace
-
-namespace {
+// Protocol: [size, cmd_lo, cmd_hi, size_lo, size_hi, "url[, offset=n]"]
+// Downloads into the board's own buffer, which C_COPYBUF reads. The offset is
+// one into the remote file.
+// Response: [3..4] = bytes downloaded
 void cmd_httpgetmem() {
+#ifndef HAS_LIBCURL
+  respond_error("HTTP not available (no libcurl)");
+  return;
+#endif
   if (!g_m4board.network_enabled) {
     respond_error("WiFi disabled");
     return;
   }
-  // Protocol: [size, cmd_lo, cmd_hi, size_hi, size_lo, url\0]
-  // Downloads to CPC memory instead of SD card
   if (g_m4board.cmd_buf.size() < 6) {
     respond_error("Bad args");
     return;
   }
-  uint16_t const max_dl = (static_cast<uint16_t>(g_m4board.cmd_buf[3]) << 8) |
-                          static_cast<uint16_t>(g_m4board.cmd_buf[4]);
-  std::string const raw_url = extract_string(g_m4board.cmd_buf, 5);
-  if (raw_url.empty()) {
+  size_t const size = std::min<size_t>(get_le16(3), M4Board::DOWNLOAD_SIZE);
+  std::string url = extract_string(g_m4board.cmd_buf, 5);
+  if (url.empty()) {
     respond_error("No URL given");
     return;
   }
+  size_t skip = 0;
+  constexpr char kOffset[] = "offset=";
+  auto const comma = url.rfind(',');
+  if (comma != std::string::npos) {
+    auto const at = url.find_first_not_of(' ', comma + 1);
+    if (at != std::string::npos &&
+        url.compare(at, sizeof(kOffset) - 1, kOffset) == 0) {
+      skip = strtoul(url.c_str() + at + sizeof(kOffset) - 1, nullptr, 0);
+      url.erase(comma);
+    }
+  }
 
-  std::string url = raw_url;
-  if (!url.empty() && url[0] == '@') url = url.substr(1);
-  if (url.substr(0, 7) == "http://") url = url.substr(7);
-  std::string const full_url = "http://" + url;
-
-  // Cap download to response buffer space (offset 5 onward)
-  size_t const max_size =
-      std::min(static_cast<size_t>(max_dl),
-               static_cast<size_t>(M4Board::RESPONSE_SIZE - 5));
-
-  MemBuf membuf;
-  membuf.max_size = max_size;
-
-  CURL* curl = curl_easy_init();
-  if (!curl) {
+  g_m4board.download.clear();
+  g_transfer_name = url;
+  g_transfer_to_memory = true;
+  if (!g_transfer.download_to_memory(http_url(url), skip, size,
+                                     g_m4board.allow_loopback))
     respond_error("HTTP init failed");
+}
+
+// The answer to the finished download.
+void respond_transfer(m4net::Result& result) {
+  if (!result.ok) {
+    LOG_ERROR("M4: download of " << g_transfer_name << ": " << result.error);
+    respond_error(result.error.c_str());
     return;
   }
-
-  curl_easy_setopt(curl, CURLOPT_URL, full_url.c_str());
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_mem);
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &membuf);
-  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-  curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
-  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
-  curl_easy_setopt(curl, CURLOPT_USERAGENT, "M4Board/2.0");
-  curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
-
-  CURLcode const res = curl_easy_perform(curl);
-  curl_easy_cleanup(curl);
-
-  // CURLE_WRITE_ERROR is expected when the buffer fills up (truncation).
-  if (res != CURLE_OK && (res != CURLE_WRITE_ERROR || membuf.data.empty())) {
-    respond_error(curl_easy_strerror(res));
+  if (g_transfer_to_memory) {
+    g_m4board.download = std::move(result.data);
+    put_le16(g_m4board.response + 3,
+             static_cast<uint16_t>(g_m4board.download.size()));
+    respond_data(2);
     return;
   }
-
-  // Response: [status=0] [0] [0] [dl_size_hi] [dl_size_lo] [data...]
-  uint16_t const dl_size = static_cast<uint16_t>(membuf.data.size());
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  g_m4board.response[3] = static_cast<uint8_t>(dl_size >> 8);
-  g_m4board.response[4] = static_cast<uint8_t>(dl_size & 0xFF);
-  if (!membuf.data.empty())
-    memcpy(g_m4board.response + 5, membuf.data.data(), membuf.data.size());
-  g_m4board.response_len = static_cast<int>(5 + membuf.data.size());
-  LOG_INFO("M4 HTTPGETMEM: downloaded " << dl_size << " bytes from "
-                                        << full_url);
+  respond_text("Downloaded " + g_transfer_name + "\r\n");
 }
 }  // namespace
-
-#else  // !HAS_LIBCURL
-
-namespace {
-void cmd_httpgetmem() { respond_error("HTTP not available (no libcurl)"); }
-}  // namespace
-
-#endif  // HAS_LIBCURL
 
 // ── Write Sector ────────────────────────────────
 
@@ -1381,9 +1421,10 @@ void cmd_writesector() {
 
   fseek(f, offset, SEEK_SET);
   size_t const written = fwrite(g_m4board.cmd_buf.data() + 6, 1, 512, f);
-  fflush(f);
+  // It only fills the buffer: a full disk shows up here.
+  bool const flushed = fflush(f) == 0;
 
-  if (written == 512) {
+  if (written == 512 && flushed) {
     respond_ok();
   } else {
     respond_error("Write sector failed");
@@ -1418,11 +1459,7 @@ void cmd_sdread() {
   // Raw SD not supported in emulation — return error
   (void)lba;
   (void)num;
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  g_m4board.response[3] = 1;  // error flag
-  g_m4board.response_len = 4;
+  respond_bytes({1});  // error flag
   LOG_DEBUG("M4: C_SDREAD lba=" << lba << " n=" << (int)num
                                 << " (not supported)");
 }
@@ -1432,11 +1469,7 @@ namespace {
 void cmd_sdwrite() {
   // Protocol: [size, cmd_lo, cmd_hi, lba0, lba1, lba2, lba3, num_sectors,
   // data...] Raw SD not supported in emulation
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  g_m4board.response[3] = 1;  // error flag
-  g_m4board.response_len = 4;
+  respond_bytes({1});  // error flag
   LOG_DEBUG("M4: C_SDWRITE (not supported)");
 }
 }  // namespace
@@ -1514,125 +1547,6 @@ std::string get_host_ip() {
 }  // namespace
 
 namespace {
-std::string get_host_ssid_uncached();
-}  // namespace
-
-namespace {
-std::string get_host_ssid() {
-  // Cache the SSID for 30 seconds to avoid shelling out on every |NETSTAT call.
-  static std::string cached_ssid;
-  static std::chrono::steady_clock::time_point cached_at{};
-  auto now = std::chrono::steady_clock::now();
-  if (std::chrono::duration_cast<std::chrono::seconds>(now - cached_at)
-              .count() < 30 &&
-      !cached_ssid.empty()) {
-    return cached_ssid;
-  }
-  cached_ssid = get_host_ssid_uncached();
-  cached_at = now;
-  return cached_ssid;
-}
-}  // namespace
-
-namespace {
-std::string get_host_ssid_uncached() {
-#ifdef __APPLE__
-  // Discover the Wi-Fi interface name (not always en0 — can be en1, en2, etc.)
-  std::string wifi_if;
-  FILE* lp = popen("networksetup -listallhardwareports 2>/dev/null", "r");
-  if (lp) {
-    char lbuf[256];
-    bool next_is_device = false;
-    while (fgets(lbuf, sizeof(lbuf), lp)) {
-      std::string const line(lbuf);
-      if (line.find("Wi-Fi") != std::string::npos) {
-        next_is_device = true;
-      } else if (next_is_device && line.find("Device:") != std::string::npos) {
-        auto dpos = line.find("Device:");
-        wifi_if = line.substr(dpos + 7);
-        while (!wifi_if.empty() &&
-               (wifi_if.front() == ' ' || wifi_if.front() == '\t'))
-          wifi_if.erase(wifi_if.begin());
-        while (!wifi_if.empty() &&
-               (wifi_if.back() == '\n' || wifi_if.back() == '\r' ||
-                wifi_if.back() == ' '))
-          wifi_if.pop_back();
-        break;
-      }
-    }
-    pclose(lp);
-  }
-  if (wifi_if.empty()) return "";
-
-  // Sanitize interface name to prevent command injection
-  for (char const c : wifi_if) {
-    if (!isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '-' &&
-        c != '.')
-      return "";
-  }
-
-  std::string const cmd =
-      "networksetup -getairportnetwork " + wifi_if + " 2>/dev/null";
-  FILE* pipe = popen(cmd.c_str(), "r");
-  if (!pipe) return "";
-  char buf[256];
-  std::string output;
-  while (fgets(buf, sizeof(buf), pipe)) output += buf;
-  int const status = pclose(pipe);
-  // Non-zero exit = error (e.g. "Error obtaining wireless information.")
-  if (status != 0) return "";
-  // Output: "Current Wi-Fi Network: MyNetwork\n"
-  auto pos = output.find("Network: ");
-  if (pos == std::string::npos) return "";
-  std::string ssid = output.substr(pos + 9);
-  while (!ssid.empty() &&
-         (ssid.back() == '\n' || ssid.back() == '\r' || ssid.back() == ' '))
-    ssid.pop_back();
-  return ssid;
-#elif defined(_WIN32)
-  // Windows: parse "netsh wlan show interfaces"
-  FILE* pipe = _popen("netsh wlan show interfaces 2>nul", "r");
-  if (!pipe) return "";
-  char buf[512];
-  std::string ssid;
-  while (fgets(buf, sizeof(buf), pipe)) {
-    std::string line(buf);
-    // Look for "    SSID                   : MyNetwork"
-    auto pos = line.find("SSID");
-    if (pos == std::string::npos) continue;
-    // Skip "BSSID" lines
-    if (pos > 0 && line[pos - 1] == 'B') continue;
-    auto colon = line.find(':', pos);
-    if (colon == std::string::npos) continue;
-    ssid = line.substr(colon + 1);
-    // Trim whitespace
-    size_t start = ssid.find_first_not_of(" \t\r\n");
-    size_t end = ssid.find_last_not_of(" \t\r\n");
-    if (start != std::string::npos && end != std::string::npos)
-      ssid = ssid.substr(start, end - start + 1);
-    else
-      ssid.clear();
-    break;
-  }
-  _pclose(pipe);
-  return ssid;
-#elif defined(__linux__)
-  FILE* pipe = popen("iwgetid -r 2>/dev/null", "r");
-  if (!pipe) return "";
-  char buf[256];
-  std::string ssid;
-  if (fgets(buf, sizeof(buf), pipe)) ssid = buf;
-  pclose(pipe);
-  while (!ssid.empty() && (ssid.back() == '\n' || ssid.back() == '\r'))
-    ssid.pop_back();
-  return ssid;
-#else
-  return "";
-#endif
-}
-}  // namespace
-
-namespace {
 void cmd_setnetwork() {
   // Protocol: [size, cmd_lo, cmd_hi, setup_string\0]
   // The real M4 configures WiFi SSID/password here.
@@ -1649,45 +1563,16 @@ void cmd_netstat() {
   //              3=no_ap, 4=connect_fail, 5=connected
   // Report the host computer's actual network state.
   // If network is disabled (|WIFI,0), report disconnected.
+  // The ROM prints the string, then reads the status byte after its zero.
   if (!g_m4board.network_enabled) {
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    const char* msg = "WiFi disabled\r\n";
-    size_t const len = strlen(msg);
-    memcpy(g_m4board.response + 3, msg, len);
-    g_m4board.response[3 + len] = 0;      // null terminator
-    g_m4board.response[3 + len + 1] = 0;  // status: disconnected
-    g_m4board.response_len = static_cast<int>(5 + len);
+    respond_text("WiFi disabled\r\n", {0});
     return;
   }
   std::string const ip = get_host_ip();
-  std::string const ssid = get_host_ssid();
-
-  std::string msg;
-  uint8_t status_byte;
-  if (!ip.empty()) {
-    msg = "IP: " + ip;
-    if (!ssid.empty()) msg += " (" + ssid + ")";
-    msg += "\r\n";
-    status_byte = 5;  // connected
-  } else {
-    msg = "No network\r\n";
-    status_byte = 0;  // disconnected
-  }
-
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  // Layout: [3: string...] [3+len: \0] [3+len+1: status_byte]
-  // The ROM prints from offset 3 until \0, then reads the status byte after it.
-  size_t const max_len =
-      static_cast<size_t>(M4Board::RESPONSE_SIZE - 6);  // room for \0 + status
-  if (msg.size() > max_len) msg.resize(max_len);
-  memcpy(g_m4board.response + 3, msg.c_str(), msg.size());
-  g_m4board.response[3 + msg.size()] = 0;                // null terminator
-  g_m4board.response[3 + msg.size() + 1] = status_byte;  // status after null
-  g_m4board.response_len = static_cast<int>(5 + msg.size());
+  if (ip.empty())
+    respond_text("No network\r\n", {0});
+  else
+    respond_text("IP: " + ip + "\r\n", {5});
 }
 }  // namespace
 
@@ -1699,22 +1584,18 @@ void cmd_time() {
   char buf[64];
   snprintf(buf, sizeof(buf), "%02d:%02d:%02d %04d-%02d-%02d", t->tm_hour,
            t->tm_min, t->tm_sec, t->tm_year + 1900, t->tm_mon + 1, t->tm_mday);
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  size_t const len = strlen(buf);
-  memcpy(g_m4board.response + 3, buf, len + 1);
-  g_m4board.response_len = static_cast<int>(4 + len);
+  respond_text(buf);
 }
 }  // namespace
 
 namespace {
 void cmd_m4off() {
-  // Disable M4 ROM and trigger a reset.
-  // On real hardware this disables the M4 until next power cycle.
-  g_m4board.enabled = false;
+  // Disable the M4 ROM until the next power cycle and reset the CPC. The user's
+  // own `enabled` setting stays.
+  g_m4board.rom_off = true;
+  g_reset_wanted.store(true);
   respond_ok();
-  LOG_INFO("M4: C_M4OFF — M4 Board disabled");
+  LOG_INFO("M4: C_M4OFF — ROM off until the machine is rebuilt");
 }
 }  // namespace
 
@@ -1742,8 +1623,187 @@ void sock_set_nonblocking(M4Board::socket_t s) {
 }
 }  // namespace
 
+// A send() to a peer that went away must fail with EPIPE, not kill the
+// emulator with SIGPIPE: a flag per send, or an option per socket on macOS.
+// False when macOS refuses the option (the peer already reset the connection);
+// such a socket must not be used.
+#if defined(_WIN32) || defined(__APPLE__)
+static constexpr int kSendFlags = 0;
+#else
+static constexpr int kSendFlags = MSG_NOSIGNAL;
+#endif
+
 namespace {
+bool sock_no_sigpipe(M4Board::socket_t s) {
+#ifdef __APPLE__
+  int one = 1;
+  return setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) == 0;
+#else
+  (void)s;
+  return true;
+#endif
+}
+}  // namespace
+
+namespace {
+// The socket records at &FE00 (m4info.txt, "Socket info structure").
+enum SockStatus : uint8_t {
+  kSockIdle = 0,
+  kSockConnecting = 1,
+  kSockSending = 2,
+  kSockClosed = 3,  // by the peer
+  kSockAccepting = 4,
+  kSockLookup = 5,
+  kSockError = 0xFF,
+};
+enum SockCommand : uint8_t {
+  kSockCmdSend = 1,
+  kSockCmdLookup = 2,
+  kSockCmdConnect = 3,
+  kSockCmdAccept = 4,
+  kSockCmdRecv = 5,
+};
+constexpr int kMaxReceive = 0x800;  // what one C_NETRECV may ask for
+
+// The socket a command names, or 0. Record 0 is the name lookup's.
+int command_socket() {
+  int const slot = g_m4board.cmd_buf.size() > 3 ? g_m4board.cmd_buf[3] : 0;
+  if (slot < 1 || slot >= M4Board::MAX_SOCKETS ||
+      g_m4board.sockets[slot] == M4Board::INVALID_SOCK)
+    return 0;
+  return slot;
+}
+
+// The one byte answer most socket commands give: 0 or 0xFF.
+void respond_socket(bool ok) {
+  respond_ok();
+  g_m4board.response[3] = ok ? 0 : 0xFF;
+}
+
+bool sock_would_block() {
+#ifdef _WIN32
+  int const err = WSAGetLastError();
+  return err == WSAEWOULDBLOCK || err == WSAEINPROGRESS;
+#else
+  return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS ||
+         errno == EINTR;
+#endif
+}
+
+// Whether a connect under way has ended, well or not.
+bool connect_ended(M4Board::socket_t s) {
+#ifdef _WIN32
+  fd_set done;
+  fd_set failed;
+  FD_ZERO(&done);
+  FD_ZERO(&failed);
+  FD_SET(s, &done);
+  FD_SET(s, &failed);
+  timeval now{};
+  return select(0, nullptr, &done, &failed, &now) > 0;
+#else
+  struct pollfd p{s, POLLOUT, 0};
+  return poll(&p, 1, 0) > 0;
+#endif
+}
+
+int sock_error(M4Board::socket_t s) {
+  int err = 0;
+  socklen_t len = sizeof(err);
+  if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err),
+                 &len) != 0)
+    return -1;
+  return err;
+}
+
+int bytes_waiting(M4Board::socket_t s) {
+#ifdef _WIN32
+  u_long n = 0;
+  if (ioctlsocket(s, FIONREAD, &n) != 0) return 0;
+#else
+  int n = 0;
+  if (ioctl(s, FIONREAD, &n) != 0) return 0;
+#endif
+  return static_cast<int>(
+      std::min<unsigned long>(static_cast<unsigned long>(n), kMaxReceive));
+}
+
+// C_NETACCEPT waits for this. The client takes the listener's place: the CPC
+// has no other number for it.
+void accept_client_into(int slot) {
+  struct sockaddr_in peer = {};
+  socklen_t plen = sizeof(peer);
+  M4Board::socket_t const client =
+      accept(g_m4board.sockets[slot], reinterpret_cast<struct sockaddr*>(&peer),
+             &plen);
+  if (client == M4Board::INVALID_SOCK) return;
+  if (!sock_no_sigpipe(client)) {
+    sock_close(client);  // already gone: keep waiting for another
+    return;
+  }
+  sock_close(g_m4board.sockets[slot]);
+  g_m4board.sockets[slot] = client;
+  sock_set_nonblocking(client);
+  M4Board::SocketInfo& info = g_m4board.sock_info[slot];
+  info.status = kSockIdle;
+  info.connected = true;
+  info.listening = false;
+  info.ip = ntohl(peer.sin_addr.s_addr);
+  info.port = ntohs(peer.sin_port);
+  LOG_INFO("M4: slot " << slot << " accepted a client from port " << info.port);
+}
+
+// Sends what it can of the socket's unsent bytes. False when the connection is
+// broken.
+bool send_unsent(int slot) {
+  M4Board::SocketInfo& info = g_m4board.sock_info[slot];
+  auto const sent = send(g_m4board.sockets[slot],
+                         reinterpret_cast<const char*>(info.unsent.data()),
+                         static_cast<int>(info.unsent.size()), kSendFlags);
+  if (sent < 0 && !sock_would_block()) {
+    info.unsent.clear();
+    info.status = kSockError;
+    return false;
+  }
+  if (sent > 0)
+    info.unsent.erase(info.unsent.begin(), info.unsent.begin() + sent);
+  if (info.unsent.empty() && info.status == kSockSending)
+    info.status = kSockIdle;
+  return true;
+}
+
+void poll_socket(int slot) {
+  M4Board::socket_t const s = g_m4board.sockets[slot];
+  M4Board::SocketInfo& info = g_m4board.sock_info[slot];
+  if (s == M4Board::INVALID_SOCK) return;
+  if (info.status == kSockAccepting) accept_client_into(slot);
+  if (info.status == kSockConnecting) {
+    if (!connect_ended(s)) return;
+    info.connected = sock_error(s) == 0;
+    info.status = info.connected ? kSockIdle : kSockError;
+  }
+  if (!info.connected || info.status == kSockError) return;
+  if (!info.unsent.empty() && !send_unsent(slot)) return;
+  info.received = static_cast<uint16_t>(bytes_waiting(g_m4board.sockets[slot]));
+  if (info.received != 0) return;
+  // Only once everything sent before the close has been read: programs stop
+  // reading at "closed".
+  char next = 0;
+  auto const n = recv(g_m4board.sockets[slot], &next, 1, MSG_PEEK);
+  if (n == 0 || (n < 0 && !sock_would_block())) info.status = kSockClosed;
+}
+
+void poll_lookup() {
+  m4net::Result result;
+  if (!g_lookup.finished(result)) return;
+  M4Board::SocketInfo& info = g_m4board.sock_info[0];
+  info.status = result.ok ? kSockIdle : kSockError;
+  info.ip = result.ip;
+}
+
 void m4_close_all_sockets() {
+  g_lookup.cancel();
+  for (auto& info : g_m4board.sock_info) info = M4Board::SocketInfo{};
   // socket_t is int on POSIX but UINT_PTR-wide on Windows — never int&.
   for (auto& socket : g_m4board.sockets) {
     if (socket != M4Board::INVALID_SOCK) {
@@ -1752,9 +1812,7 @@ void m4_close_all_sockets() {
     }
   }
   // Mark all port mappings as inactive
-  for (auto& m : g_m4_http.port_mappings()) {
-    m.active = false;
-  }
+  g_m4_http.set_all_ports_inactive();
 }
 }  // namespace
 
@@ -1768,41 +1826,36 @@ void cmd_netsocket() {
   ensure_winsock_init();
 #endif
   // Protocol: [size, cmd_lo, cmd_hi, domain, type, protocol]
-  // Response: [socket_num or 0xFF=error]
+  // Response: [socket_num (1-4) or 0xFF=error]
   // Find a free slot
   int slot = -1;
-  for (int i = 0; i < M4Board::MAX_SOCKETS; i++) {
+  for (int i = 1; i < M4Board::MAX_SOCKETS; i++) {
     if (g_m4board.sockets[i] == M4Board::INVALID_SOCK) {
       slot = i;
       break;
     }
   }
   if (slot < 0) {
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 0xFF;  // no free slot
-    g_m4board.response_len = 4;
+    respond_socket(false);  // no free slot
     return;
   }
 
   // Create a TCP socket (CPC software always wants AF_INET + SOCK_STREAM)
-  M4Board::socket_t const s = socket(AF_INET, SOCK_STREAM, 0);
+  M4Board::socket_t s = socket(AF_INET, SOCK_STREAM, 0);
+  if (s != M4Board::INVALID_SOCK && !sock_no_sigpipe(s)) {
+    sock_close(s);
+    s = M4Board::INVALID_SOCK;
+  }
   if (s == M4Board::INVALID_SOCK) {
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 0xFF;
-    g_m4board.response_len = 4;
+    respond_socket(false);
     return;
   }
 
+  // Nothing the CPC does with it may wait on the emulation thread.
+  sock_set_nonblocking(s);
   g_m4board.sockets[slot] = s;
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  g_m4board.response[3] = static_cast<uint8_t>(slot);
-  g_m4board.response_len = 4;
+  g_m4board.sock_info[slot] = M4Board::SocketInfo{};
+  respond_bytes({static_cast<uint8_t>(slot)});
   LOG_DEBUG("M4: C_NETSOCKET created slot " << slot);
 }
 }  // namespace
@@ -1813,67 +1866,51 @@ void cmd_netconnect() {
     respond_error();
     return;
   }
-  // Protocol: [size, cmd_lo, cmd_hi, socket, ip0, ip1, ip2, ip3, port_hi,
-  // port_lo]
+  // Protocol: [size, cmd_lo, cmd_hi, socket, ip (4), port (2)], both low byte
+  // first: the last octet of the address leads.
   if (g_m4board.cmd_buf.size() < 10) {
     respond_error();
     return;
   }
-  int const slot = g_m4board.cmd_buf[3];
-  if (slot < 0 || slot >= M4Board::MAX_SOCKETS ||
-      g_m4board.sockets[slot] == M4Board::INVALID_SOCK) {
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 0xFF;
-    g_m4board.response_len = 4;
+  int const slot = command_socket();
+  if (slot == 0) {
+    respond_socket(false);
+    return;
+  }
+
+  uint32_t const ip = get_le16(4) | (static_cast<uint32_t>(get_le16(6)) << 16);
+  uint16_t const port = get_le16(8);
+  M4Board::SocketInfo& info = g_m4board.sock_info[slot];
+  info = M4Board::SocketInfo{};
+  info.last_cmd = kSockCmdConnect;
+  info.ip = ip;
+  info.port = port;
+
+  // Services on this computer trust whoever reaches them from it; what runs on
+  // the emulated CPC is not the user.
+  if (m4net::is_this_computer(ip) && !g_m4board.allow_loopback) {
+    LOG_ERROR(
+        "M4: connection to this computer refused "
+        "(peripheral.m4_allow_loopback)");
+    info.status = kSockError;
+    respond_socket(false);
     return;
   }
 
   struct sockaddr_in addr = {};
   addr.sin_family = AF_INET;
-  uint32_t const ip = (static_cast<uint32_t>(g_m4board.cmd_buf[4]) << 24) |
-                      (static_cast<uint32_t>(g_m4board.cmd_buf[5]) << 16) |
-                      (static_cast<uint32_t>(g_m4board.cmd_buf[6]) << 8) |
-                      static_cast<uint32_t>(g_m4board.cmd_buf[7]);
   addr.sin_addr.s_addr = htonl(ip);
-  uint16_t const port = (static_cast<uint16_t>(g_m4board.cmd_buf[8]) << 8) |
-                        static_cast<uint16_t>(g_m4board.cmd_buf[9]);
   addr.sin_port = htons(port);
-
-  // Set non-blocking before connect to avoid freezing the emulation thread
-  // on unreachable hosts (OS-level TCP timeout can be minutes).
-  sock_set_nonblocking(g_m4board.sockets[slot]);
-
   int const result =
       connect(g_m4board.sockets[slot],
               reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
-
-  bool ok = (result == 0);
-  if (!ok) {
-#ifdef _WIN32
-    int err = WSAGetLastError();
-    ok = (err == WSAEINPROGRESS || err == WSAEWOULDBLOCK);
-#else
-    ok = (errno == EINPROGRESS);
-#endif
-  }
-
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  if (ok) {
-    g_m4board.response[3] = 0;  // OK (connected or in progress)
-    LOG_INFO("M4: C_NETCONNECT slot "
-             << slot << " -> " << (int)g_m4board.cmd_buf[4] << "."
-             << (int)g_m4board.cmd_buf[5] << "." << (int)g_m4board.cmd_buf[6]
-             << "." << (int)g_m4board.cmd_buf[7] << ":" << port
-             << (result == 0 ? " (connected)" : " (in progress)"));
-  } else {
-    g_m4board.response[3] = 0xFF;  // error
-    LOG_ERROR("M4: C_NETCONNECT failed for slot " << slot);
-  }
-  g_m4board.response_len = 4;
+  bool const ok = result == 0 || sock_would_block();
+  info.status = ok ? kSockConnecting : kSockError;
+  LOG_INFO("M4: C_NETCONNECT slot "
+           << slot << " -> " << (ip >> 24) << "." << ((ip >> 16) & 0xFF) << "."
+           << ((ip >> 8) & 0xFF) << "." << (ip & 0xFF) << ":" << port
+           << (ok ? "" : " (failed)"));
+  respond_socket(ok);
 }
 }  // namespace
 
@@ -1884,9 +1921,8 @@ void cmd_netclose() {
     respond_ok();
     return;
   }
-  int const slot = g_m4board.cmd_buf[3];
-  if (slot >= 0 && slot < M4Board::MAX_SOCKETS &&
-      g_m4board.sockets[slot] != M4Board::INVALID_SOCK) {
+  int const slot = command_socket();
+  if (slot != 0) {
     // Check if this socket was bound to a port — mark mapping as inactive
     struct sockaddr_in local_addr = {};
 #ifdef _WIN32
@@ -1899,19 +1935,17 @@ void cmd_netclose() {
                     &addr_len) == 0) {
       uint16_t const bound_port = ntohs(local_addr.sin_port);
       if (bound_port > 0) {
-        for (auto& m : g_m4_http.port_mappings()) {
-          if (m.host_port == bound_port && m.active) {
-            m.active = false;
-            LOG_DEBUG("M4: port mapping CPC " << m.cpc_port << " -> host "
-                                              << m.host_port
-                                              << " now inactive");
-            break;
-          }
-        }
+        g_m4_http.set_host_port_inactive(bound_port);
       }
+    }
+    M4Board::SocketInfo const& info = g_m4board.sock_info[slot];
+    if (!info.unsent.empty() && send_unsent(slot) && !info.unsent.empty()) {
+      LOG_ERROR("M4: C_NETCLOSE slot " << slot << " with " << info.unsent.size()
+                                       << " bytes still to send");
     }
     sock_close(g_m4board.sockets[slot]);
     g_m4board.sockets[slot] = M4Board::INVALID_SOCK;
+    g_m4board.sock_info[slot] = M4Board::SocketInfo{};
     LOG_DEBUG("M4: C_NETCLOSE slot " << slot);
   }
   respond_ok();
@@ -1929,33 +1963,38 @@ void cmd_netsend() {
     respond_error();
     return;
   }
-  int const slot = g_m4board.cmd_buf[3];
+  int const slot = command_socket();
   uint16_t const data_size = static_cast<uint16_t>(g_m4board.cmd_buf[4]) |
                              (static_cast<uint16_t>(g_m4board.cmd_buf[5]) << 8);
 
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-
-  if (slot < 0 || slot >= M4Board::MAX_SOCKETS ||
-      g_m4board.sockets[slot] == M4Board::INVALID_SOCK) {
-    g_m4board.response[3] = 0xFF;
-    g_m4board.response_len = 4;
+  if (slot == 0) {
+    respond_socket(false);
     return;
   }
 
+  M4Board::SocketInfo& info = g_m4board.sock_info[slot];
+  info.last_cmd = kSockCmdSend;
+  // The earlier bytes go first; until they have, there is no room for more.
+  if (!info.unsent.empty() && (!send_unsent(slot) || !info.unsent.empty())) {
+    respond_socket(false);
+    return;
+  }
   size_t const avail = g_m4board.cmd_buf.size() - 6;
   size_t const to_send = std::min(static_cast<size_t>(data_size), avail);
+  bool ok = true;
   if (to_send > 0) {
-    int const sent =
-        send(g_m4board.sockets[slot],
-             reinterpret_cast<const char*>(g_m4board.cmd_buf.data() + 6),
-             static_cast<int>(to_send), 0);
-    g_m4board.response[3] = (sent > 0) ? 0 : 0xFF;
-  } else {
-    g_m4board.response[3] = 0;
+    const uint8_t* const data = g_m4board.cmd_buf.data() + 6;
+    auto const sent =
+        send(g_m4board.sockets[slot], reinterpret_cast<const char*>(data),
+             static_cast<int>(to_send), kSendFlags);
+    ok = sent > 0;
+    if (ok && static_cast<size_t>(sent) < to_send) {
+      // The program was told OK: the rest follows from poll_socket().
+      info.unsent.assign(data + sent, data + to_send);
+      if (info.status == kSockIdle) info.status = kSockSending;
+    }
   }
-  g_m4board.response_len = 4;
+  respond_socket(ok);
 }
 }  // namespace
 
@@ -1971,44 +2010,29 @@ void cmd_netrecv() {
     respond_error();
     return;
   }
-  int const slot = g_m4board.cmd_buf[3];
+  int const slot = command_socket();
   uint16_t const max_recv = static_cast<uint16_t>(g_m4board.cmd_buf[4]) |
                             (static_cast<uint16_t>(g_m4board.cmd_buf[5]) << 8);
 
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-
-  if (slot < 0 || slot >= M4Board::MAX_SOCKETS ||
-      g_m4board.sockets[slot] == M4Board::INVALID_SOCK) {
-    g_m4board.response[3] = 0xFF;  // error
-    g_m4board.response[4] = 0;
-    g_m4board.response[5] = 0;
-    g_m4board.response_len = 6;
+  if (slot == 0) {
+    respond_bytes({0xFF, 0, 0});  // error
     return;
   }
 
-  // Cap to available response buffer space (offset 6 onward)
-  size_t const buf_space = static_cast<size_t>(M4Board::RESPONSE_SIZE - 6);
-  size_t const to_recv = std::min(static_cast<size_t>(max_recv), buf_space);
+  g_m4board.sock_info[slot].last_cmd = kSockCmdRecv;
+  static_assert(kMaxReceive <= M4Board::RESPONSE_SIZE - 6);
+  size_t const to_recv = std::min<size_t>(max_recv, kMaxReceive);
 
   // Non-blocking recv — returns immediately if no data available
   int const received = recv(g_m4board.sockets[slot],
                             reinterpret_cast<char*>(g_m4board.response + 6),
                             static_cast<int>(to_recv), 0);
 
-  if (received > 0) {
-    g_m4board.response[3] = 0;  // OK
-    g_m4board.response[4] = static_cast<uint8_t>(received & 0xFF);
-    g_m4board.response[5] = static_cast<uint8_t>((received >> 8) & 0xFF);
-    g_m4board.response_len = (6 + received);
-  } else {
-    // EAGAIN/EWOULDBLOCK = no data yet (not an error), or connection closed
-    g_m4board.response[3] = 0;  // OK (just no data)
-    g_m4board.response[4] = 0;
-    g_m4board.response[5] = 0;
-    g_m4board.response_len = 6;
-  }
+  // None: no data yet, or the connection is over. The socket record says which.
+  size_t const got = received > 0 ? static_cast<size_t>(received) : 0;
+  g_m4board.response[3] = 0;  // OK
+  put_le16(g_m4board.response + 4, static_cast<uint16_t>(got));
+  respond_data(3 + got);
 }
 }  // namespace
 
@@ -2022,52 +2046,15 @@ void cmd_nethostip() {
   ensure_winsock_init();
 #endif
   // Protocol: [size, cmd_lo, cmd_hi, hostname\0]
-  // On real hardware: response[3]=1 means "lookup in progress", then the result
-  // comes later. In emulation we can resolve synchronously and return the IP
-  // directly: response[3]=0 (done), response[4-7]=IP bytes.
+  // Response: [3] = 1 when the lookup has started. Its outcome comes in socket
+  // record 0: status 5 until then, 0 with the address, or an error.
   std::string const hostname = extract_string(g_m4board.cmd_buf, 3);
-  if (hostname.empty()) {
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 0xFF;  // error
-    g_m4board.response_len = 4;
-    return;
-  }
-
-  struct addrinfo hints = {}, *result = nullptr;
-  hints.ai_family = AF_INET;
-  int const err = getaddrinfo(hostname.c_str(), nullptr, &hints, &result);
-  if (err != 0 || !result) {
-    // Lookup failed — return "in progress" (will never resolve, as on offline
-    // M4)
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 1;  // lookup in progress (= failed)
-    g_m4board.response_len = 4;
-    if (result) freeaddrinfo(result);
-    return;
-  }
-
-  auto* addr = reinterpret_cast<struct sockaddr_in*>(result->ai_addr);
-  uint32_t const ip = ntohl(addr->sin_addr.s_addr);
-  freeaddrinfo(result);
-
-  // Return resolved IP: [0=done] [ip0] [ip1] [ip2] [ip3]
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  g_m4board.response[3] = 0;  // done (resolved)
-  g_m4board.response[4] = static_cast<uint8_t>((ip >> 24) & 0xFF);
-  g_m4board.response[5] = static_cast<uint8_t>((ip >> 16) & 0xFF);
-  g_m4board.response[6] = static_cast<uint8_t>((ip >> 8) & 0xFF);
-  g_m4board.response[7] = static_cast<uint8_t>(ip & 0xFF);
-  g_m4board.response_len = 8;
-  LOG_DEBUG("M4: C_NETHOSTIP resolved "
-            << hostname << " -> " << (int)g_m4board.response[4] << "."
-            << (int)g_m4board.response[5] << "." << (int)g_m4board.response[6]
-            << "." << (int)g_m4board.response[7]);
+  M4Board::SocketInfo& info = g_m4board.sock_info[0];
+  info = M4Board::SocketInfo{};
+  info.last_cmd = kSockCmdLookup;
+  bool const started = !hostname.empty() && g_lookup.lookup(hostname);
+  info.status = started ? kSockLookup : kSockError;
+  respond_bytes({static_cast<uint8_t>(started ? 1 : 0xFF)});
 }
 }  // namespace
 
@@ -2076,11 +2063,7 @@ void cmd_nethostip() {
 namespace {
 void cmd_netrssi() {
   // RSSI = WiFi signal strength. No real WiFi in emulation — return max signal.
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  g_m4board.response[3] = 0;  // 0 = max signal (31 = fail)
-  g_m4board.response_len = 4;
+  respond_bytes({0});  // 0 = max signal (31 = fail)
 }
 }  // namespace
 
@@ -2093,35 +2076,35 @@ void cmd_netbind() {
 #ifdef _WIN32
   ensure_winsock_init();
 #endif
-  // Protocol: [size, cmd_lo, cmd_hi, socket, ip0, ip1, ip2, ip3, port_hi,
-  // port_lo]
+  // Protocol: [size, cmd_lo, cmd_hi, socket, ip (4), port_lo, port_hi]
   if (g_m4board.cmd_buf.size() < 10) {
     respond_error();
     return;
   }
 
-  int const slot = g_m4board.cmd_buf[3];
-  if (slot < 0 || slot >= M4Board::MAX_SOCKETS ||
-      g_m4board.sockets[slot] == M4Board::INVALID_SOCK) {
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 0xFF;
-    g_m4board.response_len = 4;
+  int const slot = command_socket();
+  if (slot == 0) {
+    respond_socket(false);
     return;
   }
 
-  uint16_t const cpc_port = (static_cast<uint16_t>(g_m4board.cmd_buf[8]) << 8) |
-                            static_cast<uint16_t>(g_m4board.cmd_buf[9]);
+  uint16_t const cpc_port = get_le16(8);
 
   // Port forwarding: resolve the CPC port to a host port.
   // The table may have a user override (e.g. CPC 80 → host 8080).
   // If no mapping exists, try the CPC port directly; if occupied, scan upward.
   uint16_t const host_port = g_m4_http.resolve_host_port(cpc_port);
 
-  int opt = 1;
-  setsockopt(g_m4board.sockets[slot], SOL_SOCKET, SO_REUSEADDR,
-             reinterpret_cast<const char*>(&opt), sizeof(opt));
+#ifdef _WIN32
+  // SO_REUSEADDR on Windows would let this bind a port another program is
+  // listening on, and the scan below would never move on.
+  int const option = SO_EXCLUSIVEADDRUSE;
+#else
+  int const option = SO_REUSEADDR;
+#endif
+  int const on = 1;
+  setsockopt(g_m4board.sockets[slot], SOL_SOCKET, option,
+             reinterpret_cast<const char*>(&on), sizeof(on));
 
   struct sockaddr_in addr = {};
   addr.sin_family = AF_INET;
@@ -2131,7 +2114,7 @@ void cmd_netbind() {
 
   // Try the resolved port first; if occupied, scan up to +9
   int bound_port = 0;
-  for (int p = host_port; p < host_port + 10; p++) {
+  for (int p = host_port; p < host_port + 10 && p <= 65535; p++) {
     addr.sin_port = htons(static_cast<uint16_t>(p));
     if (bind(g_m4board.sockets[slot], reinterpret_cast<struct sockaddr*>(&addr),
              sizeof(addr)) == 0) {
@@ -2143,35 +2126,20 @@ void cmd_netbind() {
   if (bound_port == 0) {
     LOG_ERROR("M4: C_NETBIND failed — no port available near "
               << host_port << " (CPC requested " << cpc_port << ")");
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 0xFF;
-    g_m4board.response_len = 4;
+    respond_socket(false);
     return;
   }
 
   // Record in the port forwarding table (auto-assigned if not a user override)
   bool const was_user = (g_m4_http.resolve_host_port(cpc_port) != cpc_port);
   g_m4_http.set_port_mapping(cpc_port, static_cast<uint16_t>(bound_port),
-                             was_user);
-  // Mark active
-  for (auto& m : g_m4_http.port_mappings()) {
-    if (m.cpc_port == cpc_port) {
-      m.active = true;
-      break;
-    }
-  }
+                             was_user, /*active=*/true);
 
   LOG_INFO("M4: C_NETBIND slot "
            << slot << " CPC port " << cpc_port << " -> host port " << bound_port
            << (was_user ? " (user override)" : " (auto)"));
 
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  g_m4board.response[3] = 0;  // success
-  g_m4board.response_len = 4;
+  respond_socket(true);
 }
 }  // namespace
 
@@ -2187,23 +2155,15 @@ void cmd_netlisten() {
     return;
   }
 
-  int const slot = g_m4board.cmd_buf[3];
-  if (slot < 0 || slot >= M4Board::MAX_SOCKETS ||
-      g_m4board.sockets[slot] == M4Board::INVALID_SOCK) {
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 0xFF;
-    g_m4board.response_len = 4;
+  int const slot = command_socket();
+  if (slot == 0) {
+    respond_socket(false);
     return;
   }
 
   int const result = listen(g_m4board.sockets[slot], 1);
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  g_m4board.response[3] = (result == 0) ? 0 : 0xFF;
-  g_m4board.response_len = 4;
+  g_m4board.sock_info[slot].listening = result == 0;
+  respond_socket(result == 0);
   if (result == 0) {
     LOG_INFO("M4: C_NETLISTEN slot " << slot << " listening");
   } else {
@@ -2219,67 +2179,16 @@ void cmd_netaccept() {
     return;
   }
   // Protocol: [size, cmd_lo, cmd_hi, socket]
-  // The real M4 firmware uses non-blocking accept — returns immediately.
-  // If no connection pending, response[3] = 4 (waiting/accept in progress).
-  // If a client connected, it replaces the listening socket with the accepted
-  // one and returns response[3] = 0 (success).
-  if (g_m4board.cmd_buf.size() < 4) {
-    respond_error();
+  // Response: [3] = 0 when waiting has started. The socket's record tells the
+  // rest: status 4 until a client is there, then 0 and its address.
+  int const slot = command_socket();
+  if (slot == 0 || !g_m4board.sock_info[slot].listening) {
+    respond_socket(false);
     return;
   }
-
-  int const slot = g_m4board.cmd_buf[3];
-  if (slot < 0 || slot >= M4Board::MAX_SOCKETS ||
-      g_m4board.sockets[slot] == M4Board::INVALID_SOCK) {
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 0xFF;
-    g_m4board.response_len = 4;
-    return;
-  }
-
-  // Set non-blocking so accept() returns immediately if no client waiting
-  sock_set_nonblocking(g_m4board.sockets[slot]);
-
-  struct sockaddr_in peer = {};
-#ifdef _WIN32
-  int plen = sizeof(peer);
-#else
-  socklen_t plen = sizeof(peer);
-#endif
-  M4Board::socket_t const client =
-      accept(g_m4board.sockets[slot], reinterpret_cast<struct sockaddr*>(&peer),
-             &plen);
-
-  if (client == M4Board::INVALID_SOCK) {
-    // No client waiting — return "accept in progress"
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 4;  // status: waiting for incoming
-    g_m4board.response_len = 4;
-    return;
-  }
-
-  // Got a client! Replace the listening socket with the connected one.
-  // (The real M4 firmware does this — the CPC doesn't have enough slots
-  // for separate listen + connected sockets.)
-  sock_close(g_m4board.sockets[slot]);
-  g_m4board.sockets[slot] = client;
-  sock_set_nonblocking(client);
-
-  uint32_t const peer_ip = ntohl(peer.sin_addr.s_addr);
-  LOG_INFO("M4: C_NETACCEPT slot "
-           << slot << " accepted from " << ((peer_ip >> 24) & 0xFF) << "."
-           << ((peer_ip >> 16) & 0xFF) << "." << ((peer_ip >> 8) & 0xFF) << "."
-           << (peer_ip & 0xFF) << ":" << ntohs(peer.sin_port));
-
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  g_m4board.response[3] = 0;  // success
-  g_m4board.response_len = 4;
+  g_m4board.sock_info[slot].status = kSockAccepting;
+  g_m4board.sock_info[slot].last_cmd = kSockCmdAccept;
+  respond_socket(true);
 }
 }  // namespace
 
@@ -2288,14 +2197,13 @@ void cmd_netaccept() {
 namespace {
 void cmd_nmi() {
   // Trigger NMI (Non-Maskable Interrupt) — on real hardware this opens the
-  // Hack Menu / Multiface-like debugger. We call z80_mf2stop() which issues
-  // RST 0x0066 (the Z80 NMI vector) and sets the MF2 flags (it does NOT
-  // page in the Multiface ROM itself — that happens when the NMI handler runs).
-  if (CPC.mf2 && !(dwMF2Flags & MF2_ACTIVE)) {
+  // Hack Menu / Multiface-like debugger. Here it presses the Multiface's STOP
+  // button, which does nothing while the Multiface is paged in.
+  if (CPC.mf2) {
     z80_mf2stop();
-    LOG_INFO("M4: C_NMI triggered Multiface stop");
+    LOG_INFO("M4: C_NMI pressed the Multiface stop button");
   } else {
-    LOG_INFO("M4: C_NMI — Multiface not loaded or already active");
+    LOG_INFO("M4: C_NMI — no Multiface loaded");
   }
   respond_ok();
 }
@@ -2332,41 +2240,19 @@ void cmd_upgrade() {
 
 namespace {
 void cmd_copybuf() {
-  // Protocol: [size, cmd_lo, cmd_hi, offset_hi, offset_lo, size_hi, size_lo]
-  // Copies from the internal buffer (last C_HTTPGETMEM response data at offset
-  // 5+) into the response buffer. This lets CPC software read large HTTP
-  // downloads in chunks.
+  // Protocol: [size, cmd_lo, cmd_hi, offset_lo, offset_hi, size_lo, size_hi]
+  // Response: [3..] = that part of the last C_HTTPGETMEM download
   if (g_m4board.cmd_buf.size() < 7) {
     respond_error();
     return;
   }
-  uint16_t const offset = (static_cast<uint16_t>(g_m4board.cmd_buf[3]) << 8) |
-                          static_cast<uint16_t>(g_m4board.cmd_buf[4]);
-  uint16_t const size = (static_cast<uint16_t>(g_m4board.cmd_buf[5]) << 8) |
-                        static_cast<uint16_t>(g_m4board.cmd_buf[6]);
+  const auto& from = g_m4board.download;
+  size_t const offset = std::min<size_t>(get_le16(3), from.size());
+  size_t const size = std::min<size_t>(get_le16(5), M4Board::RESPONSE_SIZE - 3);
+  size_t const have = std::min(size, from.size() - offset);
 
-  // The "internal buffer" in our implementation IS the response buffer
-  // (HTTPGETMEM writes data at response[5]). The CPC reads it via COPYBUF
-  // with an offset into that data region.
-  // Since our response buffer is only 1.5KB, clamp the copy.
-  int const data_start = 5 + static_cast<int>(offset);
-  int available = g_m4board.response_len - data_start;
-  available = std::max(available, 0);
-  int copy_size = std::min(static_cast<int>(size), available);
-  copy_size = std::min(copy_size, M4Board::RESPONSE_SIZE - 4);
-
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  // Data copied in-place (it's already in the response buffer at offset
-  // 5+offset) Move it to response[3]+ for the CPC to read
-  if (copy_size > 0 && data_start < g_m4board.response_len) {
-    memmove(g_m4board.response + 3, g_m4board.response + data_start,
-            static_cast<size_t>(copy_size));
-  }
-  g_m4board.response_len = 3 + copy_size;
-  LOG_DEBUG("M4: C_COPYBUF offset=" << offset << " size=" << size
-                                    << " copied=" << copy_size);
+  if (have > 0) memcpy(g_m4board.response + 3, from.data() + offset, have);
+  respond_data(size);  // zeros past the data
 }
 }  // namespace
 
@@ -2374,7 +2260,9 @@ void cmd_copybuf() {
 
 namespace {
 void cmd_copyfile() {
-  // Protocol: [size, cmd_lo, cmd_hi, srcfile\0destfile\0]
+  // Protocol: [size, cmd_lo, cmd_hi, destfile\0srcfile\0]
+  // |COPYF takes "src","dest", and the ROM (copy_file) puts the last BASIC
+  // argument first in the packet.
   // Returns response[3] = 0 (OK) or error string
   if (g_m4board.sd_root_path.empty()) {
     respond_error("No SD path");
@@ -2382,35 +2270,27 @@ void cmd_copyfile() {
   }
 
   // Extract two null-terminated strings
-  std::string const src = extract_string(g_m4board.cmd_buf, 3);
-  size_t const src_end = 3 + src.size() + 1;  // past the null terminator
-  std::string dst;
-  if (src_end < g_m4board.cmd_buf.size()) {
-    dst = extract_string(g_m4board.cmd_buf, static_cast<int>(src_end));
+  std::string const dst = extract_string(g_m4board.cmd_buf, 3);
+  size_t const dst_end = 3 + dst.size() + 1;  // past the null terminator
+  std::string src;
+  if (dst_end < g_m4board.cmd_buf.size()) {
+    src = extract_string(g_m4board.cmd_buf, dst_end);
   }
   if (src.empty() || dst.empty()) {
     respond_error("Missing src or dest filename");
     return;
   }
 
-  // Resolve both paths with traversal protection
-  auto root = std::filesystem::weakly_canonical(g_m4board.sd_root_path);
   try {
-    auto src_full = std::filesystem::weakly_canonical(
-        root / g_m4board.current_dir.substr(1) / src);
-    auto dst_full = std::filesystem::weakly_canonical(
-        root / g_m4board.current_dir.substr(1) / dst);
-
-    // Traversal check
-    auto src_rel =
-        src_full.lexically_normal().lexically_relative(root.lexically_normal());
-    auto dst_rel =
-        dst_full.lexically_normal().lexically_relative(root.lexically_normal());
-    if ((!src_rel.empty() && *src_rel.begin() == "..") ||
-        (!dst_rel.empty() && *dst_rel.begin() == "..")) {
+    std::string const dir = g_m4board.current_dir;
+    auto const from = m4_sd_resolve(src, dir);
+    auto const to = m4_sd_resolve(dst, dir);
+    if (!from || !to) {
       respond_error("Path traversal blocked");
       return;
     }
+    auto const& src_full = from->host;
+    auto const& dst_full = to->host;
 
     if (!std::filesystem::exists(src_full)) {
       respond_error("Source not found");
@@ -2421,13 +2301,10 @@ void cmd_copyfile() {
         src_full, dst_full, std::filesystem::copy_options::overwrite_existing);
 
     LOG_INFO("M4: C_COPYFILE " << src << " -> " << dst);
-    g_m4board.response[0] = M4_OK;
-    g_m4board.response[1] = 0;
-    g_m4board.response[2] = 0;
-    g_m4board.response[3] = 0;  // success
-    g_m4board.response_len = 4;
-  } catch (const std::filesystem::filesystem_error& e) {
-    respond_error(e.what());
+    respond_ok();
+  } catch (const std::system_error& e) {  // on Windows also: name not UTF-8
+    LOG_ERROR("M4: " << e.what());
+    respond_host_error(e.code());
   }
 }
 }  // namespace
@@ -2462,10 +2339,7 @@ void cmd_getnetwork() {
   // DHCP: 1 (enabled)
   g_m4board.response[3 + 132] = 1;
 
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  g_m4board.response_len = 3 + 140;
+  respond_data(140);
   LOG_DEBUG("M4: C_GETNETWORK returned config struct");
 }
 }  // namespace
@@ -2484,27 +2358,22 @@ void cmd_romlow() {
 }  // namespace
 
 namespace {
+// Where in the 16K ROM image `address` (&C000-&FFFF, or an offset) lies; false
+// when `size` bytes from there leave it.
+bool rom_range(uint16_t address, size_t size, size_t& offset) {
+  offset = address & 0x3FFF;
+  return offset + size <= 0x4000;
+}
+
 void cmd_romcp() {
-  // Protocol: [size, cmd_lo, cmd_hi, dest_hi, dest_lo, src_bank, src_hi,
-  // src_lo,
-  //            dest_bank, size_hi, size_lo]
-  // Copies data within the M4 ROM RAM. In emulation, the ROM is managed by
-  // the emulator directly, but we can honour copies within our ROM buffer.
+  // Protocol: [size, cmd_lo, cmd_hi, dest_lo, dest_hi, src_bank, src_lo,
+  //            src_hi, dest_bank, size_lo, size_hi]
+  // Copies data within the M4 ROM. Only bank 0 (that ROM) exists here.
   if (g_m4board.cmd_buf.size() < 11) {
     respond_error();
     return;
   }
 
-  uint16_t const dest_off = (static_cast<uint16_t>(g_m4board.cmd_buf[3]) << 8) |
-                            static_cast<uint16_t>(g_m4board.cmd_buf[4]);
-  // src_bank = cmd_buf[5] (0 = M4 ROM)
-  uint16_t const src_off = (static_cast<uint16_t>(g_m4board.cmd_buf[6]) << 8) |
-                           static_cast<uint16_t>(g_m4board.cmd_buf[7]);
-  // dest_bank = cmd_buf[8]
-  uint16_t const size = (static_cast<uint16_t>(g_m4board.cmd_buf[9]) << 8) |
-                        static_cast<uint16_t>(g_m4board.cmd_buf[10]);
-
-  // We only support bank 0 (M4 ROM) — ROM is 16KB
   byte* rom = memmap_ROM[g_m4board.rom_slot];
   if (!rom) {
     LOG_DEBUG("M4: C_ROMCP — no ROM loaded in slot " << g_m4board.rom_slot);
@@ -2512,18 +2381,28 @@ void cmd_romcp() {
     return;
   }
 
-  // Clamp to 16KB ROM size
-  if (src_off + size > 0x4000 || dest_off + size > 0x4000) {
-    LOG_ERROR("M4: C_ROMCP out of bounds (src=0x"
-              << std::hex << src_off << " dst=0x" << dest_off
-              << " size=" << std::dec << size << ")");
+  size_t const size = get_le16(9);
+  size_t dest = 0;
+  size_t src = 0;
+  if (!rom_range(get_le16(3), size, dest) ||
+      !rom_range(get_le16(6), size, src)) {
+    LOG_ERROR("M4: C_ROMCP out of bounds (dest=0x"
+              << std::hex << dest << " src=0x" << src << std::dec
+              << " size=" << size << ")");
     respond_error();
     return;
   }
 
-  memmove(rom + dest_off, rom + src_off, size);
-  LOG_DEBUG("M4: C_ROMCP 0x" << std::hex << src_off << " -> 0x" << dest_off
-                             << " size=" << std::dec << size);
+  // The response window is the Device's, not the image's: |SNA copies the
+  // answer to its last read out of there.
+  std::vector<uint8_t> bytes(rom + src, rom + src + size);
+  for (size_t i = 0; i < size; i++) {
+    size_t const at = src + i;
+    if (at >= kResponseInRom && at - kResponseInRom < M4Board::RESPONSE_SIZE)
+      bytes[i] = g_m4board.response[at - kResponseInRom];
+  }
+  std::copy(bytes.begin(), bytes.end(), rom + dest);
+  memset(g_m4board.response, 0, sizeof(g_m4board.response));
   respond_ok();
 }
 }  // namespace
@@ -2542,24 +2421,88 @@ void cmd_romsupdate() {
 // ── Remaining handlers ──────────────────────────
 
 namespace {
+// `t` as FatFs gives it: date in the high word, time in the low one.
+uint32_t fat_time(std::filesystem::file_time_type t) {
+  using Clock = std::filesystem::file_time_type::clock;
+  // C++17 has no conversion between the two clocks: go by the distance to now.
+  auto const when =
+      std::chrono::system_clock::now() +
+      std::chrono::duration_cast<std::chrono::system_clock::duration>(
+          t - Clock::now());
+  time_t const secs = std::chrono::system_clock::to_time_t(when);
+  struct tm const* tm = localtime(&secs);
+  if (!tm || tm->tm_year < 80) return 0;  // FAT starts in 1980
+  uint32_t const date = static_cast<uint32_t>(
+      ((tm->tm_year - 80) << 9) | ((tm->tm_mon + 1) << 5) | tm->tm_mday);
+  uint32_t const time = static_cast<uint32_t>(
+      (tm->tm_hour << 11) | (tm->tm_min << 5) | (tm->tm_sec / 2));
+  return (date << 16) | time;
+}
+
+// Protocol: [size, cmd_lo, cmd_hi, "path"]
+// Response: [3]=0, [4..7]=size, [8..9]=FAT date, [10..11]=FAT time,
+//   [12]=attributes, [13..25]=8.3 name, [26..]=name; or [3]!=0, [4..]=message.
 void cmd_fstat() {
-  // Protocol: [size, cmd_lo, cmd_hi, fd]
-  // Returns file attributes byte at response[3]:
-  //   0x00 = normal file, 0x10 = directory
-  if (g_m4board.cmd_buf.size() < 4) {
-    respond_error();
-    return;
+  std::string const path = extract_string(g_m4board.cmd_buf, 3);
+  M4Board::DirEntry entry{};
+  uint32_t when = 0;
+  uint8_t attributes = 0;
+  std::error_code ec;
+
+  if (in_container()) {
+    std::string err;
+    auto const files = disk_list_files(g_m4board.container_drive, err);
+    auto const it =
+        std::find_if(files.begin(), files.end(), [&](const auto& f) {
+          return stringutils::upper(f.display_name) == stringutils::upper(path);
+        });
+    if (it == files.end()) {
+      respond_error("File not found");
+      return;
+    }
+    entry = {it->display_name, false, it->size_bytes};
+    attributes = 0x01;  // read only
+  } else {
+    std::string const resolved = resolve_path(path);
+    if (resolved.empty() || !std::filesystem::exists(resolved, ec)) {
+      respond_error("File not found");
+      return;
+    }
+    entry.name = m4_host_name(std::filesystem::path(resolved));
+    entry.is_dir = std::filesystem::is_directory(resolved, ec);
+    if (entry.is_dir) {
+      attributes = 0x10;
+    } else {
+      attributes = 0x20;  // archive
+      auto const bytes = std::filesystem::file_size(resolved, ec);
+      if (!ec) entry.size = static_cast<uint32_t>(bytes);
+      auto const perms = std::filesystem::status(resolved, ec).permissions();
+      if (!ec && (perms & std::filesystem::perms::owner_write) ==
+                     std::filesystem::perms::none)
+        attributes |= 0x01;
+    }
+    auto const written = std::filesystem::last_write_time(resolved, ec);
+    if (!ec) when = fat_time(written);
   }
-  int const handle = g_m4board.cmd_buf[3];
-  if (handle < 0 || handle >= 4 || !g_m4board.open_files[handle]) {
-    respond_error("Bad handle");
-    return;
-  }
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  g_m4board.response[3] = 0;  // attributes: normal file
-  g_m4board.response_len = 4;
+
+  respond_ok();
+  uint8_t* const out = g_m4board.response;
+  put_le32(out + 4, entry.size);
+  put_le16(out + 8, static_cast<uint16_t>(when >> 16));
+  put_le16(out + 10, static_cast<uint16_t>(when & 0xFFFF));
+  out[12] = attributes;
+  char padded[12];
+  format_amsdos_83(entry.name, entry.is_dir, padded);
+  std::string shorter(padded, 12);
+  shorter.erase(std::remove(shorter.begin(), shorter.end(), ' '),
+                shorter.end());
+  if (shorter.back() == '.') shorter.pop_back();
+  memcpy(out + 13, shorter.c_str(), shorter.size() + 1);
+  // The field is 256 bytes in FatFs, the terminator included.
+  size_t const len = std::min<size_t>(entry.name.size(), 255);
+  memcpy(out + 26, entry.name.data(), len);
+  out[26 + len] = 0;
+  g_m4board.response_len = static_cast<int>(26 + len + 1);
 }
 }  // namespace
 
@@ -2589,6 +2532,10 @@ void cmd_config() {
     return;
   }
   uint8_t const config_offset = g_m4board.cmd_buf[3];
+  if (config_offset >= M4Board::CONFIG_SIZE) {
+    respond_error();
+    return;
+  }
   size_t const data_len = g_m4board.cmd_buf.size() - 4;
 
   // Store in local config buffer
@@ -2615,7 +2562,26 @@ void cmd_config() {
 
 namespace {
 void cmd_romwrite() {
-  // C_ROMWRITE stores keyboard layout data — not needed for emulation
+  // Protocol: [size, cmd_lo, cmd_hi, dest_lo, dest_hi, size_lo, size_hi, bank,
+  //            data...]
+  // Bank 255 is the hack menu's ROM, which is not emulated (the ROM's init
+  // stores the keyboard layout there). Any other is the M4 ROM: `rom_write`
+  // means 0 but sends the size's low byte.
+  if (g_m4board.cmd_buf.size() < 8) {
+    respond_error();
+    return;
+  }
+  byte* rom = memmap_ROM[g_m4board.rom_slot];
+  if (rom != nullptr && g_m4board.cmd_buf[7] != 255) {
+    size_t const size =
+        std::min<size_t>(get_le16(5), g_m4board.cmd_buf.size() - 8);
+    size_t dest = 0;
+    if (!rom_range(get_le16(3), size, dest)) {
+      respond_error();
+      return;
+    }
+    std::copy_n(g_m4board.cmd_buf.begin() + 8, size, rom + dest);
+  }
   respond_ok();
 }
 }  // namespace
@@ -2627,16 +2593,12 @@ void cmd_eof() {
     respond_error();
     return;
   }
-  int const handle = g_m4board.cmd_buf[3];
-  if (handle < 0 || handle >= 4 || !g_m4board.open_files[handle]) {
-    respond_error("Bad handle");
-    return;
-  }
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  g_m4board.response[3] = feof(g_m4board.open_files[handle]) ? 1 : 0;
-  g_m4board.response_len = 4;
+  FILE* const f = command_file();
+  if (f == nullptr) return;
+  // Not feof(): that waits for a read past the end, and a seek clears it.
+  int const next = fgetc(f);
+  if (next != EOF) ungetc(next, f);
+  respond_bytes({static_cast<uint8_t>(next == EOF ? 1 : 0)});
 }
 }  // namespace
 
@@ -2647,39 +2609,22 @@ void cmd_ftell() {
     respond_error();
     return;
   }
-  int const handle = g_m4board.cmd_buf[3];
-  if (handle < 0 || handle >= 4 || !g_m4board.open_files[handle]) {
-    respond_error("Bad handle");
-    return;
-  }
-  long const pos = ftell(g_m4board.open_files[handle]);
+  FILE* const f = command_file();
+  if (f == nullptr) return;
+  long const pos = ftell(f);
   if (pos < 0) {
     respond_error("ftell failed");
     return;
   }
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  g_m4board.response[3] = static_cast<uint8_t>(pos & 0xFF);
-  g_m4board.response[4] = static_cast<uint8_t>((pos >> 8) & 0xFF);
-  g_m4board.response[5] = static_cast<uint8_t>((pos >> 16) & 0xFF);
-  g_m4board.response[6] = static_cast<uint8_t>((pos >> 24) & 0xFF);
-  g_m4board.response_len = 7;
+  put_le32(g_m4board.response + 3, static_cast<uint32_t>(pos));
+  respond_data(4);
 }
 }  // namespace
 
 namespace {
 void cmd_getpath() {
   // Return current working directory within virtual SD
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-  const std::string& dir = g_m4board.current_dir;
-  size_t const max_len = static_cast<size_t>(M4Board::RESPONSE_SIZE - 4);
-  size_t const len = std::min(dir.size(), max_len);
-  memcpy(g_m4board.response + 3, dir.c_str(), len);
-  g_m4board.response[3 + len] = 0;
-  g_m4board.response_len = static_cast<int>(4 + len);
+  respond_text(g_m4board.current_dir);
 }
 }  // namespace
 
@@ -2687,7 +2632,7 @@ namespace {
 void cmd_dirsetargs() {
   // C_DIRSETARGS is sent before C_READDIR to start a new listing.
   // Populate the directory cache now so C_READDIR can iterate one-at-a-time.
-  dir_populate();
+  dir_populate(extract_string(g_m4board.cmd_buf, 3));
   respond_ok();
 }
 }  // namespace
@@ -2695,10 +2640,6 @@ void cmd_dirsetargs() {
 namespace {
 void cmd_free() {
   // Return free disk space as a string at rom_response[3+]
-  g_m4board.response[0] = M4_OK;
-  g_m4board.response[1] = 0;
-  g_m4board.response[2] = 0;
-
   std::string const resolved = resolve_path("/");
   uint64_t free_kb = 0;
   if (!resolved.empty()) {
@@ -2720,16 +2661,23 @@ void cmd_free() {
     snprintf(buf, sizeof(buf), "%lluK free",
              static_cast<unsigned long long>(free_kb));
 
-  size_t const len = strlen(buf);
-  memcpy(g_m4board.response + 3, buf, len + 1);
-  g_m4board.response_len = static_cast<int>(4 + len);
+  respond_text(buf);
 }
 }  // namespace
 
 // ── Public API ──────────────────────────────────
 
+namespace {
+void close_all_files() {
+  for (auto& open_file : g_m4board.open_files) {
+    if (FILE* f = open_file.exchange(nullptr)) fclose(f);
+  }
+}
+}  // namespace
+
 void m4board_reset() {
   if (in_container()) container_exit();
+  close_all_files();
   g_m4board.cmd_buf.clear();
   g_m4board.cmd_pending = false;
   g_m4board.current_dir = "/";
@@ -2738,26 +2686,48 @@ void m4board_reset() {
   memset(g_m4board.config_buf, 0, M4Board::CONFIG_SIZE);
   g_m4board.dir_entries.clear();
   g_m4board.dir_index = 0;
+  g_m4board.dir_ready = false;
   g_m4board.activity_frames = 0;
   g_m4board.last_op = M4Board::LastOp::NONE;
   g_m4board.last_filename.clear();
   g_m4board.cmd_count = 0;
   g_m4board.network_enabled = true;  // |WIFI,0 resets on power cycle
+  g_m4board.download.clear();
+  g_transfer.cancel();
   m4_close_all_sockets();
 }
 
 void m4board_cleanup() {
   if (in_container()) container_exit();
-  for (auto& open_file : g_m4board.open_files) {
-    if (open_file) {
-      fclose(open_file);
-      open_file = nullptr;
-    }
-  }
+  close_all_files();
+  g_transfer.cancel();
   m4_close_all_sockets();
 }
 
-void m4board_data_out(byte val) { g_m4board.cmd_buf.push_back(val); }
+bool m4board_busy() { return g_transfer.active(); }
+
+bool m4board_poll() {
+  m4net::Result result;
+  if (!g_transfer.finished(result)) return false;
+  respond_transfer(result);
+  return true;
+}
+
+void m4board_socket_info(uint8_t out[M4Board::SOCKINFO_SIZE]) {
+  poll_lookup();
+  for (int slot = 1; slot < M4Board::MAX_SOCKETS; slot++) poll_socket(slot);
+  memset(out, 0, M4Board::SOCKINFO_SIZE);
+  for (const auto& info : g_m4board.sock_info) {
+    out[0] = info.status;
+    out[1] = info.last_cmd;
+    put_le16(out + 2, info.received);
+    put_le32(out + 4, info.ip);
+    put_le16(out + 8, info.port);
+    out += 16;
+  }
+}
+
+bool m4board_take_reset_request() { return g_reset_wanted.exchange(false); }
 
 void m4board_execute() {
   // Protocol: [size_prefix, cmd_lo, cmd_hi, data...]
@@ -2773,7 +2743,9 @@ void m4board_execute() {
 
   LOG_DEBUG("M4: exec cmd=0x" << std::hex << cmd << std::dec);
 
-  memset(g_m4board.response, 0, M4Board::RESPONSE_SIZE);
+  g_transfer.cancel();  // its command is over: there is a new one
+  // C_ROMCP can copy from the answer to the command before it.
+  if (cmd != C_ROMCP) memset(g_m4board.response, 0, M4Board::RESPONSE_SIZE);
   g_m4board.response_len = 0;
 
   // Activity tracking
@@ -2958,15 +2930,6 @@ void m4board_execute() {
   g_m4board.cmd_buf.clear();
 }
 
-void m4board_write_response(byte* rom_base) {
-  if (!rom_base || g_m4board.response_len == 0) return;
-  // Write response at offset &2800 within the ROM (maps to &E800 in CPC address
-  // space) The M4 ROM link table at &FF02 points to &E800 = ROM base + &2800
-  int const offset = 0x2800;
-  int const len = std::min(g_m4board.response_len, M4Board::RESPONSE_SIZE);
-  memcpy(rom_base + offset, g_m4board.response, len);
-}
-
 std::string m4board_find_rom(const std::string& rom_path,
                              const std::string& resources_path) {
   // rom_path first (where the other CPC ROMs live), then the bundled
@@ -2982,6 +2945,12 @@ std::string m4board_find_rom(const std::string& rom_path,
 
 void m4board_load_rom(byte** rom_map, const std::string& rom_path,
                       const std::string& resources_path) {
+  // The machine is being built: |M4ROMOFF ends here, as at power on.
+  g_m4board.rom_off = false;
+  g_reset_wanted.store(false);
+  // The ROM loaded for the last machine went with it, and its slot may now
+  // hold the user's own.
+  g_m4board.rom_auto_loaded = false;
   if (!g_m4board.enabled) return;
 
   int const slot = g_m4board.rom_slot;
@@ -3087,35 +3056,4 @@ void m4board_unload_rom(byte** rom_map) {
     LOG_INFO("M4: unloaded ROM from slot " << slot);
   }
   g_m4board.rom_auto_loaded = false;
-}
-
-// ── I/O dispatch registration ──────────────────
-
-#include "io_dispatch.h"
-
-namespace {
-bool m4board_out_handler_fe(reg_pair port, byte val) {
-  if (port.b.l != 0x00) return false;
-  m4board_data_out(val);
-  return true;
-}
-}  // namespace
-
-namespace {
-bool m4board_out_handler_fc(reg_pair /*port*/, byte /*val*/) {
-  m4board_execute();
-  // Write response into M4 ROM overlay
-
-  if (memmap_ROM[g_m4board.rom_slot]) {
-    m4board_write_response(memmap_ROM[g_m4board.rom_slot]);
-  }
-  return true;
-}
-}  // namespace
-
-void m4board_register_io() {
-  io_register_out(0xFE, m4board_out_handler_fe, &g_m4board.enabled,
-                  "M4 Board Data");
-  io_register_out(0xFC, m4board_out_handler_fc, &g_m4board.enabled,
-                  "M4 Board Kick");
 }

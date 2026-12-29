@@ -1,15 +1,9 @@
 #include "disk_sector_editor.h"
 
-#include <cstring>
 #include <sstream>
 #include <string>
 
 #include "hw_views.h"
-
-// Compute sector size from the N value in CHRN
-namespace {
-unsigned int sector_size_from_N(uint8_t N) { return 128u << N; }
-}  // namespace
 
 // Find a sector on a given track/side by matching CHRN[2] (the R / sector_id).
 // Returns pointer to the t_sector, or nullptr if not found.
@@ -60,8 +54,12 @@ std::vector<uint8_t> disk_sector_read(t_drive* drive, unsigned int track,
     return {};
   }
 
-  unsigned int const size = sector_size_from_N(sec->CHRN[3]);
-  unsigned char* data = sec->getDataForRead();
+  unsigned int const size = sec->getReadSize();
+  if (size == 0) {
+    err = "sector has no data";
+    return {};
+  }
+  const unsigned char* data = sec->getDataForRead();
   return {data, data + size};
 }
 
@@ -87,14 +85,14 @@ std::string disk_sector_write(t_drive* drive, unsigned int track,
     return oss.str();
   }
 
-  unsigned int const size = sector_size_from_N(sec->CHRN[3]);
+  unsigned int const size = sec->getReadSize();
+  if (size == 0) return "sector has no data";
   if (data.size() != size) {
     return "data size mismatch: expected " + std::to_string(size) +
            " bytes, got " + std::to_string(data.size());
   }
 
-  unsigned char* dest = sec->getDataForWrite();
-  std::memcpy(dest, data.data(), size);
+  sec->write(data.data(), size);
   drive->altered = true;
   return "";
 }
@@ -129,7 +127,7 @@ std::vector<SectorInfo> disk_sector_info(t_drive* drive, unsigned int track,
     info.H = sec.CHRN[1];
     info.R = sec.CHRN[2];
     info.N = sec.CHRN[3];
-    info.size = sector_size_from_N(sec.CHRN[3]);
+    info.size = sec.getReadSize();
     result.push_back(info);
   }
 

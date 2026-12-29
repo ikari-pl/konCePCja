@@ -57,7 +57,7 @@ JP_OP:       equ 0xC3
 ; --- DART ---
 DART_HI:     equ 0xFA
 DART_DATA:   equ 0xDC           ; Channel A Data  ($FADC)
-DART_CTRL:   equ 0xDE           ; Channel A Status ($FADE)
+DART_CTRL:   equ 0xDD           ; Channel A Status ($FADD)
 RR0_RX:      equ 0              ; bit 0: RX available
 RR0_TX:      equ 2              ; bit 2: TX empty
 
@@ -242,7 +242,7 @@ passthru_jp:
              push bc
              ld   b, DART_HI           ; B=$FA (DART port high byte)
 .lwait:
-             ld   c, DART_CTRL         ; C=$DE → port $FADE = Ch.A Status
+             ld   c, DART_CTRL         ; C=$DD → port $FADD = Ch.A Status
              in   c, (c)               ; read RR0 into C (B kept as $FA)
              bit  RR0_TX, c            ; bit 2: TX empty?
              jr   z, .lwait
@@ -256,7 +256,7 @@ passthru_jp:
              push bc
              ld   b, DART_HI           ; B=$FA
 .rwait:
-             ld   c, DART_CTRL         ; C=$DE → port $FADE = Ch.A Status
+             ld   c, DART_CTRL         ; C=$DD → port $FADD = Ch.A Status
              in   a, (c)               ; read RR0 into A (triggers rx_poll)
              bit  RR0_RX, a            ; bit 0: RX available?
              jr   z, .rwait

@@ -27,11 +27,6 @@ License: Amstrad-ROM
  Proprietary firmware, redistributed with permission; not covered by the
  project's licence. See rom/ROM-LICENSE.txt.
 
-Files: resources/vera_*.ttf
-Copyright: 2003 Bitstream Inc
-License: Bitstream-Vera-License
- See "licenses/Bitstream Vera License.txt".
-
 Files: vendor/imgui/*
        vendor/ImGuiColorTextEdit/*
        vendor/msf_gif/*

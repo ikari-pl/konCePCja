@@ -17,7 +17,9 @@ Each boot must also say it loaded a configuration file from inside
 <package root> (the .app, or the unpacked zip): the package's own, found by
 the lookup relative to the binary. The run gets an empty home directory, so a
 config in the caller's profile cannot stand in for one the package lost, and
-the program's settings are not written into a real profile.
+the program's settings are not written into a real profile. Those directories
+have a non-ASCII name: on Windows a path like that opened only once the
+program's manifest made UTF-8 its code page (resources/koncepcja.manifest).
 
 Every check asserts the evidence it expects: a run that printed nothing fails.
 A missing library fails check 1, before anything of the program runs, which
@@ -40,6 +42,8 @@ import tempfile
 
 EXPECTED = b"Hello, world!\r\n"
 BOOT_TIMEOUT_S = 180
+# Polish "Zolw" (turtle): no Western European code page has its letters.
+NON_ASCII = "\u017b\u00f3\u0142w"
 
 
 def fail(message, log=None):
@@ -118,6 +122,8 @@ def main():
     if len(sys.argv) != 4:
         print(__doc__, file=sys.stderr)
         sys.exit(2)
+    # The runner's console code page may lack letters of the paths printed.
+    sys.stdout.reconfigure(errors="backslashreplace")
     exe = os.path.abspath(sys.argv[1])
     version = sys.argv[2]
     root = os.path.abspath(sys.argv[3])
@@ -137,14 +143,25 @@ def main():
     with tempfile.TemporaryDirectory() as top:
         # An empty home and an empty working directory, apart: the program
         # looks for a config in both before it looks beside itself.
-        home = os.path.join(top, "home")
+        top = os.path.join(top, NON_ASCII)
         work = os.path.join(top, "cwd")
-        os.makedirs(home)
         os.makedirs(work)
-        env.update(HOME=home, XDG_CONFIG_HOME=os.path.join(home, "xdg"))
-        if os.name == "nt":
-            env.update(USERPROFILE=home, APPDATA=os.path.join(home, "AppData"))
 
+        # Each run gets a home of its own: a GUI exit saves the settings, and
+        # on macOS a config read from the app bundle is saved to the profile
+        # (config_location.h), which the next run would then load instead.
+        def fresh_home(name):
+            home = os.path.join(top, name)
+            os.makedirs(home)
+            run_env = dict(env)
+            run_env.update(HOME=home, XDG_CONFIG_HOME=os.path.join(home, "xdg"))
+            if os.name == "nt":
+                run_env.update(
+                    USERPROFILE=home, APPDATA=os.path.join(home, "AppData")
+                )
+            return run_env
+
+        env = fresh_home("home")
         code, out = run(exe, ["--version"], work, env, 60)
         print(f"--version: {out.strip()}")
         if code != 0:
@@ -154,7 +171,7 @@ def main():
             fail(f"--version does not print 'konCePCja v{version}'", out)
 
         run_basic("GUI build, dummy drivers", exe, [], work, env, root)
-        run_basic("headless (-H)", exe, ["-H"], work, env, root)
+        run_basic("headless (-H)", exe, ["-H"], work, fresh_home("home-h"), root)
 
     print(f"PASS: {exe}")
 

@@ -2,13 +2,19 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <system_error>
 
 #include "debug_timers.h"
+#include "expr_math.h"
 #include "koncepcja.h"
+#include "stringutils.h"
 #include "z80_view.h"
+
+using stringutils::lower;
 
 // ─── Tokenizer ──────────────────────────────────────────────────────
 
@@ -188,28 +194,31 @@ class Tokenizer {
       pos++;
   }
 
+  // The digits from `start` to `pos`. A number that needs more than 32 bits
+  // is an error in the text, never an exception: the callers on the KCPC and
+  // UI threads have nobody above them to catch one.
+  Token number_token(size_t start, int base) const {
+    std::uint32_t value = 0;
+    auto const [end, ec] =
+        std::from_chars(src.data() + start, src.data() + pos, value, base);
+    if (ec != std::errc()) return {TokenType::ERROR, 0, "number too large"};
+    return {TokenType::NUMBER, static_cast<int32_t>(value), {}};
+  }
+
   Token parse_hex() {
     size_t const start = pos;
     while (pos < src.size() &&
            std::isxdigit(static_cast<unsigned char>(src[pos])))
       pos++;
     if (pos == start) return {TokenType::ERROR, 0, "expected hex digits"};
-    Token t;
-    t.type = TokenType::NUMBER;
-    t.num_value = static_cast<int32_t>(
-        std::stoul(src.substr(start, pos - start), nullptr, 16));
-    return t;
+    return number_token(start, 16);
   }
 
   Token parse_binary() {
     size_t const start = pos;
     while (pos < src.size() && (src[pos] == '0' || src[pos] == '1')) pos++;
     if (pos == start) return {TokenType::ERROR, 0, "expected binary digits"};
-    Token t;
-    t.type = TokenType::NUMBER;
-    t.num_value = static_cast<int32_t>(
-        std::stoul(src.substr(start, pos - start), nullptr, 2));
-    return t;
+    return number_token(start, 2);
   }
 
   Token parse_decimal() {
@@ -217,11 +226,7 @@ class Tokenizer {
     while (pos < src.size() &&
            std::isdigit(static_cast<unsigned char>(src[pos])))
       pos++;
-    Token t;
-    t.type = TokenType::NUMBER;
-    t.num_value = static_cast<int32_t>(
-        std::stoul(src.substr(start, pos - start), nullptr, 10));
-    return t;
+    return number_token(start, 10);
   }
 
   Token parse_ident() {
@@ -255,7 +260,9 @@ class Parser {
       return nullptr;
     }
     if (cur.type != TokenType::END) {
-      error = "unexpected token after expression";
+      error = cur.type == TokenType::ERROR
+                  ? cur.str_value
+                  : "unexpected token after expression";
       return nullptr;
     }
     return node;
@@ -265,8 +272,21 @@ class Parser {
   Tokenizer tok;
   Token cur;
   std::string err;
+  int depth = 0;
+  int tokens = 0;
 
-  void advance() { cur = tok.next(); }
+  // A chain like 1+1+1 parses without recursion but makes a tree as deep as
+  // it is long, which expr_eval() and the destructor walk recursively. Every
+  // node takes at least one token, so this bounds the tree.
+  static constexpr int kMaxTokens = 1000;
+
+  void advance() {
+    if (++tokens > kMaxTokens) {
+      cur = {TokenType::ERROR, 0, "expression too long"};
+    } else {
+      cur = tok.next();
+    }
+  }
 
   // Helper to make nodes
   static std::unique_ptr<ExprNode> make_literal(int32_t v) {
@@ -304,14 +324,6 @@ class Parser {
     n->name = name;
     n->arg = std::move(arg);
     return n;
-  }
-
-  // Lowercase helper
-  static std::string lower(const std::string& s) {
-    std::string r = s;
-    std::transform(r.begin(), r.end(), r.begin(),
-                   [](unsigned char c) { return std::tolower(c); });
-    return r;
   }
 
   // Grammar: or_expr := xor_expr ('or' xor_expr)*
@@ -429,6 +441,17 @@ class Parser {
 
   // unary := 'not' unary | '-' unary | atom
   std::unique_ptr<ExprNode> parse_unary() {
+    if (depth >= expr_math::kMaxDepth) {
+      err = expr_math::kTooDeep;
+      return nullptr;
+    }
+    depth++;
+    auto node = parse_unary_here();
+    depth--;
+    return node;
+  }
+
+  std::unique_ptr<ExprNode> parse_unary_here() {
     if (cur.type == TokenType::IDENT && lower(cur.str_value) == "not") {
       advance();
       auto operand = parse_unary();
@@ -728,15 +751,15 @@ int32_t expr_eval(const ExprNode* node, const ExprContext& ctx) {
       int32_t const rv = expr_eval(node->right.get(), ctx);
       switch (node->op) {
         case BinaryOp::ADD:
-          return lv + rv;
+          return expr_math::add(lv, rv);
         case BinaryOp::SUB:
-          return lv - rv;
+          return expr_math::sub(lv, rv);
         case BinaryOp::MUL:
-          return lv * rv;
+          return expr_math::mul(lv, rv);
         case BinaryOp::DIV:
-          return rv == 0 ? 0 : lv / rv;
+          return rv == 0 ? 0 : expr_math::div(lv, rv);
         case BinaryOp::MOD:
-          return rv == 0 ? 0 : lv % rv;
+          return rv == 0 ? 0 : expr_math::mod(lv, rv);
         case BinaryOp::AND:
           return lv & rv;
         case BinaryOp::OR:

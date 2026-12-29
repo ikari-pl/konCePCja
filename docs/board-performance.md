@@ -1,8 +1,10 @@
 # Board performance & the parallel-device model — design note
 
-Status: **design / thought experiment** (no code yet — consult-before-optimising,
-per project rule). Companion to `docs/hw-spec.md` §7 (the `board_tick` scheduler)
-and `src/hw/board.{h,cpp}`. Tracking task: `beads-fc0b`.
+Status: **a record of measurements made on 2026-07-04**. §2-§4 are the plan as it
+stood before them, §5 what was built and measured: `-flto`, `__restrict`, PGO and
+the soldered tick landed, the §4 arrays did not. The Wake and Fast tiers came
+later (`src/subcycle/AGENTS.md`). Companion to `docs/hw-spec.md` §7 (the
+`board_tick` scheduler) and `src/hw/board.{h,cpp}`. Tracking task: `beads-fc0b`.
 
 ## 1. The measurement (why this note exists)
 
@@ -103,6 +105,10 @@ poll-everyone-at-16-MHz loop, not the fidelity. Speed and fidelity aren't oppose
 here.
 
 ## 4. Decision: first step
+
+> Tried and dropped: neither item made a measurable difference (§5). There is no
+> `hw_reconfigure()`; `Machine::recompose_active()` keeps a list of the devices
+> to tick, which skips the unplugged ones.
 
 Endorsed direction — the two doctrine-neutral wins, with the SoA arrays **inferred
 from the device list on a `hw_reconfigure()` call** (not hand-maintained):

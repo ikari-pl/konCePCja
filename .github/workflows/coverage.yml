@@ -12,6 +12,16 @@ on:
   # gh-readonly-queue/** branch. Without this trigger the required checks
   # never report there, every queue entry times out, and nothing can merge.
   merge_group:
+
+permissions:
+  contents: read
+
+# A newer push to a pull request replaces its older run. Every other run
+# (master, merge queue, release) has a group of its own and always finishes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     uses: ./.github/workflows/ci-changes.yml
@@ -24,8 +34,8 @@ jobs:
     runs-on: ubuntu-26.04
     # apt (downloads cached, but a slow mirror can still stall `apt-get
     # update`), the coverage build (cold when ccache is evicted), the unit
-    # suite and gcovr. 15 min was too tight once; 30 covers a cold cache.
-    timeout-minutes: 30
+    # suite and gcovr. The limit leaves room for a cold cache.
+    timeout-minutes: 75
     env:
       PKG_CONFIG_PATH: ${{ github.workspace }}/vendor/SDL/install/lib/pkgconfig
       LD_LIBRARY_PATH: ${{ github.workspace }}/vendor/SDL/install/lib
@@ -42,7 +52,12 @@ jobs:
           extra-packages: gcovr
 
       - name: Build with coverage instrumentation
-        run: make -j 3 COVERAGE=1 unit_test
+        run: make -j 3 COVERAGE=1 test_runner
+
+      # One process took most of the job's time. The shards add their counts
+      # to the same .gcda files, which libgcov locks.
+      - name: Run the unit tests
+        run: scripts/unit-test-shards.sh
 
       - name: Generate coverage reports
         run: |
@@ -59,7 +74,7 @@ jobs:
             --print-summary
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238  # v4.6.0
         with:
           files: ./coverage/coverage.json
           flags: unittests

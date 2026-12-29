@@ -6,6 +6,7 @@
 
 #include "emu_frame.h"
 
+#include <SDL3/SDL.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -20,17 +21,20 @@
 
 #include "autotype.h"
 #include "host_clock.h"
+#include "host_surface.h"
 #include "keyboard_manager.h"
 #include "koncepcja.h"
 #include "quit_policy.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
 #include "symbiface.h"
+#include "video_host.h"
 #include "z80_view.h"
 
 extern t_CPC CPC;
 extern t_z80regs z80;
-extern dword dwFrameCountOverall;
+extern HostSurface* back_surface;
+extern std::atomic<dword> dwFrameCountOverall;
 
 namespace {
 
@@ -223,6 +227,55 @@ TEST_F(EmuFramePacingTest, SkipFollowsThePacersVerdictOnThePreviousFrame) {
   }
 }
 
+// The window gets the picture as soon as the machine has drawn it: the wait for
+// the frame's deadline comes after, not between.
+int g_handed_over = 0;
+uint64_t g_slept_before_hand_over = 0;
+
+TEST_F(EmuFramePacingTest, APictureIsHandedOverBeforeThePacersWait) {
+  CPC.limit_speed = 1;
+  g_handed_over = 0;
+  g_slept_before_hand_over = 0;
+  (void)subcycle_bridge_take_sleep_ticks();
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_EQ(EmuFrameResult::kFrameComplete, emu_run_frame([] {
+                ++g_handed_over;
+                g_slept_before_hand_over += subcycle_bridge_take_sleep_ticks();
+              }));
+  }
+  EXPECT_EQ(g_handed_over, 4);
+  EXPECT_EQ(g_slept_before_hand_over, 0U);
+}
+
+// Unpaced, only some frames are converted for the window. The others leave an
+// earlier picture in the write buffer, and publishing that would step the
+// window back in time.
+TEST_F(EmuFramePacingTest, OnlyAConvertedFrameIsPublished) {
+  constexpr uint32_t kStale = 0x00123456;
+  SDL_Surface* const saved = back_surface;
+  SDL_Surface* const front =
+      SDL_CreateSurface(384, 272, SDL_PIXELFORMAT_XRGB8888);
+  ASSERT_NE(front, nullptr);
+  back_surface = video_ring_init(front);
+  CPC.limit_speed = 0;
+  int published = 0;
+  int stale = 0;
+  for (int i = 0; i < 20000 && published < 4; ++i) {
+    SDL_Surface* const written = back_surface;
+    SDL_FillSurfaceRect(written, nullptr, kStale);
+    EXPECT_EQ(EmuFrameResult::kFrameComplete,
+              emu_run_frame(emu_hand_frame_to_render));
+    if (back_surface == written) continue;
+    ++published;
+    if (*static_cast<const uint32_t*>(written->pixels) == kStale) ++stale;
+  }
+  video_ring_shutdown();
+  SDL_DestroySurface(front);
+  back_surface = saved;
+  EXPECT_EQ(published, 4);
+  EXPECT_EQ(stale, 0);
+}
+
 TEST_F(EmuFramePacingTest, FrameskipOffNeverSkips) {
   CPC.limit_speed = 1;
   CPC.frameskip = 0;
@@ -276,8 +329,10 @@ TEST_F(EmuFramePacingTest, PacedFramesReportTheirSleep) {
     subcycle_bridge_frame(rows, nullptr, /*limit=*/false);
     (void)subcycle_bridge_take_sleep_ticks();
     uint64_t const start = host_perf_counter();
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 4; ++i) {
       subcycle_bridge_frame(rows, nullptr, /*limit=*/true);
+      subcycle_bridge_pace();
+    }
     double const wall_ms =
         static_cast<double>(host_perf_counter() - start) * 1000.0 / freq;
     double const slept_ms =
@@ -507,6 +562,34 @@ TEST_F(EmuFrameTurnTest, ATurnAfterThePauseDoesNotEnter) {
   }
   EXPECT_TRUE(cpc_wait_until_idle(0)) << "a refused turn must leave it idle";
   lease.restore_run_state();
+}
+
+// A pause can land after the runner last looked and before its turn. What it
+// still has to do with the frame before happens while it counts as busy.
+TEST_F(EmuFrameTurnTest, ARefusedTurnFinishesItsWorkBeforeItGoesIdle) {
+  static int calls;
+  static bool idle_then;
+  calls = 0;
+  idle_then = true;
+  CpcPauseLease lease;
+  ASSERT_TRUE(lease.idle());
+  auto const work = [] {
+    ++calls;
+    idle_then = g_z80_idle.load();
+  };
+  {
+    EmuFrameTurn const turn(/*idle_after=*/false, work);
+    EXPECT_FALSE(turn.entered());
+  }
+  EXPECT_EQ(calls, 1);
+  EXPECT_FALSE(idle_then);
+  EXPECT_TRUE(cpc_wait_until_idle(0));
+  lease.restore_run_state();
+  {
+    EmuFrameTurn const turn(/*idle_after=*/true, work);
+    ASSERT_TRUE(turn.entered());
+  }
+  EXPECT_EQ(calls, 1) << "a turn that runs has a new frame";
 }
 
 // The GUI's Z80 thread stays busy between frames (its video-ring publish

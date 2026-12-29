@@ -36,6 +36,11 @@ const byte* cartridge_paged = nullptr;  // ...and that image
 
 // Makes `image` (`pages` pages) the cartridge and rebuilds the page table.
 void cartridge_init(std::unique_ptr<byte[]> image, dword pages) {
+  // The board goes on using the outgoing image until the new one is attached,
+  // and a debugger window may be reading through it: it lives until the next
+  // cartridge.
+  static std::unique_ptr<byte[]> outgoing;
+  outgoing = std::move(pbCartridgeImage);
   pbCartridgeImage = std::move(image);
   cartridge_pages = pages;
   cartridge_paged = pbCartridgeImage.get();
@@ -149,15 +154,6 @@ size_t cpr_image_bytes() {
   // what one always was before .xpr: one block of 32 pages.
   if (pbCartridgeImage.get() != cartridge_paged) return CARTRIDGE_MAX_SIZE;
   return static_cast<size_t>(cartridge_pages) * CARTRIDGE_PAGE_SIZE;
-}
-
-void cpr_eject() {
-  pbCartridgeImage = nullptr;
-  cartridge_pages = 0;
-  cartridge_paged = nullptr;
-  for (auto& page : pbCartridgePages) {
-    page = nullptr;
-  }
 }
 
 int cpr_load(const std::string& filename) {

@@ -9,11 +9,10 @@ Developer-facing documentation: the wire-protocol references, the hardware speci
 ## Key Files
 | File | Description |
 |------|-------------|
-| `ipc-protocol.md` | Full reference for the text IPC server on port 6543 (and the `--connect` frontend commands). The only complete IPC reference; shipped inside every release archive. Describes `src/koncepcja_ipc_server.cpp` and the commands it dispatches. |
+| `ipc-protocol.md` | Full reference for the text IPC server on port 6543 (and the `--connect` frontend commands). The only complete IPC reference; shipped inside every release archive. Describes `src/koncepcja_ipc_server.cpp` and the commands it dispatches (`src/ipc_commands_*.cpp`). |
 | `hw-spec.md` | Language-neutral specification of the pin-level `Device` model and the `board_tick` scheduler. States that it is the source of truth and `src/hw/` is one implementation of it. |
 | `cpct-tap.md` | The CPCT v0 bus-trace format and recording rule. Describes `src/hw/cpct_tap.{h,cpp}`; tests in `test/cpct_tap_test.cpp`. |
 | `board-performance.md` | Design note on the cost of the device scheduler (companion to `hw-spec.md` section 7 and `src/hw/board.{h,cpp}`). |
-| `core-refactor-roadmap.md` | Summary of the MemoryBus / IoBus / CpcMachine refactor phases. |
 | `peripheral-audit.md` | Review of each emulated peripheral against datasheets and reference implementations, with the bugs found. |
 | `replacement-ledger.md` | The doctrine and ledger for replacing inherited Caprice32 files; update it when a replacement lands. |
 
@@ -29,7 +28,7 @@ Developer-facing documentation: the wire-protocol references, the hardware speci
 ## For AI Agents
 ### Working In This Directory
 - Which source a document describes, and so must change with it:
-  - `ipc-protocol.md` <-> `src/koncepcja_ipc_server.cpp`. Add or change an IPC command, reply or error code and edit this file in the same change. `CLAUDE.md` at the repository root says the same: ask the server with `help`, do not trust the short table there.
+  - `ipc-protocol.md` <-> `src/koncepcja_ipc_server.cpp`, `src/ipc_commands_*.cpp`. Add or change an IPC command, reply or error code and edit this file in the same change. `CLAUDE.md` at the repository root says the same: ask the server with `help`, do not trust the short table there.
   - `hw-spec.md`, `board-performance.md`, `cpct-tap.md` <-> `src/hw/` (notably `board.{h,cpp}`, `device.h`, `buses.h`, `cpct_tap.*`).
   - `peripheral-audit.md` <-> the peripheral sources under `src/hw/` and `src/m4board*.cpp`.
 - `ipc-protocol.md` is copied into release archives by the `Makefile` (`cp docs/ipc-protocol.md $(ARCHIVE_DIR)/docs/`, and the same for source packages and the Windows build). Do not rename or move it. `test/licence_files_test.cpp` fails if the README stops linking it or those copy lines go away.

@@ -15,6 +15,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <string>
 
 #include "z80_view.h"
@@ -118,4 +119,58 @@ TEST(ExprParser, ExistingDialectStillParses) {
   bool ok = false;
   eval_str("byte(pc)", regs, &ok);
   EXPECT_TRUE(ok) << "function calls";
+}
+
+TEST(ExprParser, ANumberOfMoreThan32BitsIsAParseError) {
+  for (const char* text :
+       {"99999999999999999999", "A = 99999999999999999999999", "4294967296",
+        "&123456789", "0x123456789", "%111111111111111111111111111111111"}) {
+    std::string err;
+    EXPECT_EQ(expr_parse(text, err), nullptr) << text;
+    EXPECT_NE(err.find("number too large"), std::string::npos) << err;
+  }
+  std::string err;
+  EXPECT_NE(expr_parse("A = &FFFFFFFF", err), nullptr) << err;
+}
+
+TEST(ExprParser, NestingIsLimited) {
+  auto const nested = [](int levels) {
+    return std::string(levels, '(') + "1" + std::string(levels, ')');
+  };
+  auto const refused = [](const std::string& text, const char* why) {
+    std::string err;
+    EXPECT_EQ(expr_parse(text, err), nullptr);
+    EXPECT_NE(err.find(why), std::string::npos) << err;
+  };
+  t_z80regs regs{};
+  EXPECT_EQ(eval_str(nested(50), regs), 1);
+  refused(nested(5000), "nested");
+  refused(std::string(5000, '-') + "1", "nested");
+  std::string nots;
+  std::string calls;
+  for (int i = 0; i < 5000; i++) {
+    nots += "not ";
+    calls += "byte(";
+  }
+  refused(nots + "1", "nested");
+  refused(calls + "1", "nested");
+
+  // A long chain is not nested, but its tree is as deep as it is long.
+  std::string chain = "1";
+  for (int i = 0; i < 400; i++) chain += "+1";
+  EXPECT_EQ(eval_str(chain, regs), 401);
+  for (int i = 0; i < 100000; i++) chain += "+1";
+  refused(chain, "too long");
+}
+
+// The same on every processor: x86 stops the program on &80000000 / -1.
+TEST(ExprParser, ArithmeticWrapsAt32Bits) {
+  t_z80regs regs{};
+  EXPECT_EQ(eval_str("&80000000 / -1", regs), INT32_MIN);
+  EXPECT_EQ(eval_str("&80000000 mod -1", regs), 0);
+  EXPECT_EQ(eval_str("7 / -1", regs), -7);
+  EXPECT_EQ(eval_str("&7FFFFFFF + 1", regs), INT32_MIN);
+  EXPECT_EQ(eval_str("&80000000 - 1", regs), INT32_MAX);
+  EXPECT_EQ(eval_str("&10000 * &10000", regs), 0);
+  EXPECT_EQ(eval_str("-&80000000", regs), INT32_MIN);
 }

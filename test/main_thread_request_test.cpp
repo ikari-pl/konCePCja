@@ -78,17 +78,41 @@ TEST(MainThreadRequest, ClaimedButSlowRunIsStillRunningThenAnswersNext) {
       std::this_thread::sleep_for(milliseconds(1));
     }
   });
+  // A busy computer may take longer than the 50 ms to start on it: ask again.
+  auto const ask = [&request](int& out) {
+    MainThreadWait seen = MainThreadWait::NotDrained;
+    while (seen == MainThreadWait::NotDrained) {
+      seen = request.request_and_wait(out);
+    }
+    return seen;
+  };
   int out = 0;
-  EXPECT_EQ(request.request_and_wait(out), MainThreadWait::StillRunning);
+  EXPECT_EQ(ask(out), MainThreadWait::StillRunning);
   release.store(true);
   slow.join();
   // A newer request is not answered by the late result: it needs a run of
   // its own.
   std::atomic<int> runs{0};
   Drainer const drainer(request, runs, 2);
-  EXPECT_EQ(request.request_and_wait(out), MainThreadWait::Done);
+  EXPECT_EQ(ask(out), MainThreadWait::Done);
   EXPECT_EQ(out, 2);
   EXPECT_EQ(runs.load(), 1);
+}
+
+TEST(MainThreadRequest, RequestsThatAllTimedOutLeaveNoRunBehind) {
+  MainThreadRequest<int> request(milliseconds(300), milliseconds(20));
+  MainThreadWait first = MainThreadWait::Done;
+  std::thread a([&] {
+    int out = 0;
+    first = request.request_and_wait(out);
+  });
+  std::this_thread::sleep_for(milliseconds(100));
+  int out = 0;
+  EXPECT_EQ(request.request_and_wait(out), MainThreadWait::NotDrained);
+  a.join();
+  EXPECT_EQ(first, MainThreadWait::NotDrained);
+  EXPECT_FALSE(request.drain([] { return 1; }))
+      << "a run for requests that were all answered as not done";
 }
 
 TEST(MainThreadRequest, OneRunAnswersEveryWaitingRequest) {
@@ -98,7 +122,7 @@ TEST(MainThreadRequest, OneRunAnswersEveryWaitingRequest) {
   std::thread a([&] { request.request_and_wait(out_a); });
   std::thread b([&] { request.request_and_wait(out_b); });
   // Let both requests land before the single drain.
-  std::this_thread::sleep_for(milliseconds(200));
+  while (request.waiting() < 2) std::this_thread::sleep_for(milliseconds(1));
   int runs = 0;
   EXPECT_TRUE(request.drain([&runs] {
     ++runs;
@@ -109,6 +133,26 @@ TEST(MainThreadRequest, OneRunAnswersEveryWaitingRequest) {
   EXPECT_EQ(runs, 1);
   EXPECT_EQ(out_a, 5);
   EXPECT_EQ(out_b, 5);
+}
+
+TEST(MainThreadRequest, ShutDownEndsAWaitAtOnceAndReopenAllowsTheNext) {
+  MainThreadRequest<int> request;  // the 10 s claim timeout
+  int out = 0;
+  MainThreadWait seen = MainThreadWait::Done;
+  std::thread waiting([&] { seen = request.request_and_wait(out); });
+  std::this_thread::sleep_for(milliseconds(100));
+  auto const begin = std::chrono::steady_clock::now();
+  request.shut_down();
+  waiting.join();
+  EXPECT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds(2));
+  EXPECT_EQ(seen, MainThreadWait::ShutDown);
+  EXPECT_EQ(request.request_and_wait(out), MainThreadWait::ShutDown);
+  EXPECT_FALSE(request.drain([] { return 1; })) << "nothing was left to run";
+  request.reopen();
+  std::atomic<int> runs{0};
+  Drainer const drainer(request, runs, 3);
+  EXPECT_EQ(request.request_and_wait(out), MainThreadWait::Done);
+  EXPECT_EQ(out, 3);
 }
 
 }  // namespace

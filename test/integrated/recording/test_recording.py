@@ -214,9 +214,13 @@ def check_avi(path: Path, wav: Path) -> str:
     strh.append(data.index(b'strh', strh[0]) + 8)
     v_scale, v_rate = struct.unpack_from('<II', data, strh[0] + 20)
     v_length = struct.unpack_from('<I', data, strh[0] + 32)[0]
-    assert (v_scale, v_rate, v_length) == (1, 50, RECORD_FRAMES), (
+    assert (v_rate, v_length) == (1000000, RECORD_FRAMES), (
         f'video strh: scale {v_scale}, rate {v_rate}, length {v_length}')
     a_length = struct.unpack_from('<I', data, strh[1] + 32)[0]
+    # The picture lasts as long as the sound, to a microsecond per frame.
+    a_frame_us = a_length * 1e6 / AUDIO_HZ / RECORD_FRAMES
+    assert abs(v_scale - a_frame_us) <= 1, (
+        f'{v_scale} us per picture, {a_frame_us:.1f} us of sound')
     wav_pcm = wav.read_bytes()[44:]
 
     video: List[bytes] = []
@@ -263,8 +267,13 @@ def check_ym(path: Path) -> str:
     pos = 34
     for _ in range(3):
         pos = data.index(b'\0', pos) + 1
-    regs = [data[pos + r * frames:pos + (r + 1) * frames] for r in range(14)]
-    assert data[pos + 14 * frames:pos + 14 * frames + 4] == b'End!'
+    # A YM5 frame is 16 bytes; the CPC leaves the last two at zero.
+    regs = [data[pos + r * frames:pos + (r + 1) * frames] for r in range(16)]
+    assert data[pos + 16 * frames:] == b'End!'
+    assert set(regs[14] + regs[15]) == {0}, 'YM registers 14 and 15'
+    # Nothing writes the envelope shape while recording: 0xFF, "not written",
+    # or a player restarts the envelope at every frame.
+    assert set(regs[13]) == {0xFF}, f'YM register 13: {list(regs[13])}'
     for reg, val in PSG_SETUP[:3]:
         assert set(regs[reg]) == {val}, (
             f'YM register {reg}: {sorted(set(regs[reg]))}, expected {val}')

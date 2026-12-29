@@ -197,4 +197,34 @@ TEST(PsgOutput, NothingIsRoundedBeforeTheSample) {
   EXPECT_NEAR(peak, 100, 12);  // the step, its overshoot, the DC block
 }
 
+// The settings left alone change nothing, at any level.
+TEST(PsgMix, TheDefaultIsALeftCRightAndBOnBoth) {
+  for (long const a : subcycle::kPsgDac)
+    for (long const b : subcycle::kPsgDac)
+      for (long const c : subcycle::kPsgDac)
+        for (long const dac : {-65536L, -512L, 0L, 65024L}) {
+          subcycle::PsgSides const s = subcycle::psg_mix(a, b, c, dac, {});
+          ASSERT_EQ(s.left, a + b + dac);
+          ASSERT_EQ(s.right, c + b + dac);
+        }
+}
+
+TEST(PsgMix, WidthMovesAAndCTogetherAndCentreIsTheLevelOfB) {
+  constexpr long kFull = subcycle::kPsgFullScale;
+  subcycle::PsgSides s = subcycle::psg_mix(kFull, 0, 0, 0, {0, 100});
+  EXPECT_EQ(s.left, kFull / 2);
+  EXPECT_EQ(s.right, kFull / 2);
+  s = subcycle::psg_mix(kFull, 0, 0, 0, {50, 100});
+  EXPECT_EQ(s.left, kFull * 3 / 4);
+  EXPECT_EQ(s.right, kFull / 4);
+  s = subcycle::psg_mix(0, kFull, 0, 1000, {100, 50});
+  EXPECT_EQ(s.left, (kFull / 2) + 1000) << "the DACs are not channel B";
+  EXPECT_EQ(s.right, (kFull / 2) + 1000);
+  for (int width = 0; width <= 100; ++width)  // no mix is louder than today's
+    for (int centre = 50; centre <= 100; ++centre) {
+      s = subcycle::psg_mix(kFull, kFull, kFull, kFull, {width, centre});
+      EXPECT_LE(std::max(s.left, s.right), 3 * kFull);
+    }
+}
+
 }  // namespace

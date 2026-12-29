@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 
+#include "recording_file.h"
 #include "recording_replies.h"
 
 // MJPEG + PCM AVI of the machine's own output (beads-vtww).
@@ -37,7 +38,8 @@ class AviRecorder {
   ~AviRecorder();
 
   // Start recording to `path`: the file is opened and its headers written
-  // here, so a path that cannot be written fails now. The video is
+  // here, so a path that cannot be written fails now. A file already there
+  // is replaced when the recording stops, never by a failed start. The video is
   // source_width x (2 * source_height). Returns empty string on success,
   // error message on failure.
   std::string start(const std::string& path, int quality = 85,
@@ -100,7 +102,9 @@ class AviRecorder {
     std::vector<int16_t> audio;  // the samples that came before it
     uint32_t repeats_before = 0;
   };
-  static constexpr size_t kSlots = 4;
+  // Half a second of pictures: a disc write may stall for a few hundred ms,
+  // and a frame that finds no slot repeats the picture before it.
+  static constexpr size_t kSlots = 25;
 
   struct IndexEntry {
     uint32_t chunk_id;
@@ -134,6 +138,7 @@ class AviRecorder {
 
   // --- the writer's (and start()'s, before the writer exists) ---
   FILE* file_ = nullptr;
+  RecordingFile out_;
   int quality_ = 85;
   int source_width_ = kDefaultSourceWidth;
   int source_height_ = kDefaultSourceHeight;
@@ -145,8 +150,11 @@ class AviRecorder {
   uint64_t pos_ = 0;         // where the next write lands
   uint64_t good_end_ = 0;    // the end of the last chunk written in full
   uint32_t movi_start_ = 0;  // offset of the 'movi' fourcc
-  // Where patch_sizes() writes the frame and sample counts.
+  // Where patch_sizes() writes the frame length and the frame and sample
+  // counts.
+  uint32_t avih_frame_us_at_ = 0;
   uint32_t avih_total_frames_at_ = 0;
+  uint32_t video_scale_at_ = 0;
   uint32_t video_length_at_ = 0;
   uint32_t audio_length_at_ = 0;
   std::vector<IndexEntry> index_entries_;
@@ -178,6 +186,7 @@ class AviRecorder {
 
   bool write_headers();
   void write_idx1();
+  uint32_t frame_us() const;
   void patch_sizes();
   void close_file();
 

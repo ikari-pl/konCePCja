@@ -10,65 +10,75 @@
 
 #include "hw_views.h"
 
-// CP/M DATA format constants
-static constexpr unsigned int CPM_BLOCK_SIZE =
-    1024;  // 1K blocks for DATA format
+// What the three AMSDOS formats have in common
+static constexpr unsigned int CPM_BLOCK_SIZE = 1024;
 static constexpr unsigned int CPM_SECTOR_SIZE = 512;
-static constexpr unsigned int CPM_SECTORS_PER_TRACK = 9;
 static constexpr unsigned int CPM_DIR_BLOCKS = 2;  // Blocks 0-1 are directory
 static constexpr unsigned int CPM_DIR_ENTRIES = 64;
 static constexpr unsigned int CPM_DIR_ENTRY_SIZE = 32;
 static constexpr unsigned int CPM_RECORDS_PER_EXTENT =
     128;  // 128 records of 128 bytes = 16K
 static constexpr unsigned int CPM_RECORD_SIZE = 128;
-static constexpr unsigned int CPM_TOTAL_BLOCKS =
-    180;  // DATA format: 180 blocks total
 static constexpr unsigned int CPM_EXTENT_SIZE = 16384;  // 16K per extent
 namespace {
 constexpr uint8_t CPM_DELETED_ENTRY = 0xE5;
 }  // namespace
 
-// Find sector data by sector ID within a track
+// Find a sector by its ID within a track. nullptr too when the image stores
+// less of it than the 512 bytes CP/M uses.
 namespace {
-uint8_t* find_sector_data(t_drive* drive, unsigned int track, unsigned int side,
+t_sector* find_cpm_sector(t_drive* drive, unsigned int track, unsigned int side,
                           uint8_t sector_id) {
   if (track >= drive->tracks) return nullptr;
   if (side > drive->sides) return nullptr;
   t_track& trk = drive->track[track][side];
   for (unsigned int s = 0; s < trk.sectors; s++) {
     if (trk.sector[s].CHRN[2] == sector_id) {
-      return trk.sector[s].getDataForWrite();
+      return trk.sector[s].getReadSize() >= CPM_SECTOR_SIZE ? &trk.sector[s]
+                                                            : nullptr;
     }
   }
   return nullptr;
 }
+
+// Where the blocks of a 40-track AMSDOS disc are.
+struct DiscLayout {
+  uint8_t first_id;
+  unsigned int sectors_per_track;
+  unsigned int reserved_tracks;  // in front of the directory
+  unsigned int total_blocks;
+};
+constexpr DiscLayout kDataLayout = {0xC1, 9, 0, 180};
+constexpr DiscLayout kSystemLayout = {0x41, 9, 2, 171};
+constexpr DiscLayout kIbmLayout = {0x01, 8, 1, 156};
+
+// AMSDOS tells the formats apart by the sector IDs of the first track.
+const DiscLayout& disc_layout(t_drive* drive) {
+  for (const DiscLayout* layout : {&kDataLayout, &kSystemLayout, &kIbmLayout})
+    if (find_cpm_sector(drive, 0, 0, layout->first_id)) return *layout;
+  return kDataLayout;
+}
+
+// Half a block is one sector.
+t_sector* block_sector(t_drive* drive, unsigned int block, unsigned int half) {
+  const DiscLayout& layout = disc_layout(drive);
+  if (block >= layout.total_blocks) return nullptr;
+  unsigned int const sector = (block * 2) + half;
+  return find_cpm_sector(
+      drive, layout.reserved_tracks + (sector / layout.sectors_per_track), 0,
+      static_cast<uint8_t>(layout.first_id +
+                           (sector % layout.sectors_per_track)));
+}
 }  // namespace
 
 // Read a logical block (1K) from the disc.
-// Block 0 starts at track 0, blocks map to sectors sequentially.
-// DATA format: 9 sectors/track * 512 bytes = 4608 bytes/track
-// 1K block = 2 sectors. Block N maps to:
-//   track = (N * 2) / 9  (each track has 9 sectors)
-//   sector_offset = (N * 2) % 9
 namespace {
 bool read_block(t_drive* drive, unsigned int block, uint8_t* out) {
-  if (block >= CPM_TOTAL_BLOCKS) return false;
-
-  // Each block is 2 sectors (2 * 512 = 1024)
-  unsigned int const first_sector = block * 2;
-
-  // DATA format sector IDs: C1..C9 (0xC1..0xC9)
-  for (int half = 0; half < 2; half++) {
-    unsigned int const abs_sector = first_sector + half;
-    unsigned int const track = abs_sector / CPM_SECTORS_PER_TRACK;
-    unsigned int const sec_in_track = abs_sector % CPM_SECTORS_PER_TRACK;
-
-    // Map logical sector index to sector ID
-    uint8_t const sector_id = static_cast<uint8_t>(0xC1 + sec_in_track);
-
-    uint8_t const* data = find_sector_data(drive, track, 0, sector_id);
-    if (!data) return false;
-    std::memcpy(out + (half * CPM_SECTOR_SIZE), data, CPM_SECTOR_SIZE);
+  for (unsigned int half = 0; half < 2; half++) {
+    t_sector* sector = block_sector(drive, block, half);
+    if (!sector) return false;
+    std::memcpy(out + (half * CPM_SECTOR_SIZE), sector->getDataForWrite(),
+                CPM_SECTOR_SIZE);
   }
   return true;
 }
@@ -77,21 +87,12 @@ bool read_block(t_drive* drive, unsigned int block, uint8_t* out) {
 // Write a logical block (1K) to the disc.
 namespace {
 bool write_block(t_drive* drive, unsigned int block, const uint8_t* in) {
-  if (block >= CPM_TOTAL_BLOCKS) return false;
-
-  unsigned int const first_sector = block * 2;
-
-  for (int half = 0; half < 2; half++) {
-    unsigned int const abs_sector = first_sector + half;
-    unsigned int const track = abs_sector / CPM_SECTORS_PER_TRACK;
-    unsigned int const sec_in_track = abs_sector % CPM_SECTORS_PER_TRACK;
-
-    uint8_t const sector_id = static_cast<uint8_t>(0xC1 + sec_in_track);
-
-    uint8_t* data = find_sector_data(drive, track, 0, sector_id);
-    if (!data) return false;
-    std::memcpy(data, in + (half * CPM_SECTOR_SIZE), CPM_SECTOR_SIZE);
-  }
+  // Both halves first: a block is written whole or not at all.
+  t_sector* const sectors[2] = {block_sector(drive, block, 0),
+                                block_sector(drive, block, 1)};
+  if (!sectors[0] || !sectors[1]) return false;
+  for (unsigned int half = 0; half < 2; half++)
+    sectors[half]->write(in + (half * CPM_SECTOR_SIZE), CPM_SECTOR_SIZE);
   drive->altered = true;
   return true;
 }
@@ -490,7 +491,8 @@ std::vector<uint8_t> disk_make_amsdos_header(const std::string& cpc_filename,
 
 // Find free blocks on the disc (not allocated by any directory entry)
 namespace {
-std::vector<uint8_t> find_free_blocks(const uint8_t dir[]) {
+std::vector<uint8_t> find_free_blocks(const uint8_t dir[],
+                                      unsigned int total_blocks) {
   std::set<uint8_t> used;
   // Blocks 0-1 are always used by directory
   used.insert(0);
@@ -508,7 +510,7 @@ std::vector<uint8_t> find_free_blocks(const uint8_t dir[]) {
   }
 
   std::vector<uint8_t> free_blocks;
-  for (unsigned int b = 2; b < CPM_TOTAL_BLOCKS; b++) {
+  for (unsigned int b = 2; b < total_blocks; b++) {
     if (used.find(static_cast<uint8_t>(b)) == used.end()) {
       free_blocks.push_back(static_cast<uint8_t>(b));
     }
@@ -565,7 +567,7 @@ std::string disk_write_file(t_drive* drive, const std::string& cpc_filename,
     if (match) return "file already exists: " + cpc_filename;
   }
 
-  auto free_blocks = find_free_blocks(dir);
+  auto free_blocks = find_free_blocks(dir, disc_layout(drive).total_blocks);
 
   // Calculate blocks needed
   uint32_t const total_bytes = static_cast<uint32_t>(full_data.size());

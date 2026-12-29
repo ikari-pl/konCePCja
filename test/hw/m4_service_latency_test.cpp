@@ -113,3 +113,41 @@ TEST(M4ServiceLatency, ACommandIsAnsweredWithinTheSameFrame) {
   g_machine = nullptr;
   m.set_m4_service(nullptr, nullptr);
 }
+
+// A command that takes the host longer than a frame: the frames go on, and the
+// program finds the answer where it reads, not a "not ready" byte.
+TEST(M4ServiceLatency, TheCpuWaitsForAHeldAnswerWhileFramesRun) {
+  std::vector<uint8_t> rom(0x8000, 0x00);
+  std::vector<uint8_t> m4rom(0x4000, 0x00);
+  subcycle::Machine m;
+  ASSERT_TRUE(m.build(rom.data(), rom.size()));
+  m.set_m4_slot(6);
+  m.attach_m4_rom(m4rom.data(), m4rom.size());
+  m.set_m4(true);
+  g_machine = &m;
+  m.set_m4_service(
+      [](void*) {
+        if (g_machine->m4_pending(nullptr) != 0) g_machine->m4_hold_cpu();
+      },
+      nullptr);
+  for (size_t i = 0; i < sizeof(kProgram); i++)
+    m.poke_mem(static_cast<uint16_t>(kProg + i), kProgram[i]);
+  Z80Regs regs = m.regs();
+  regs.pc = kProg;
+  m.set_regs(regs);
+
+  m.run_frame();
+  uint64_t const before = m.master_cycle();
+  for (int i = 0; i < 5; i++) m.run_frame();
+  EXPECT_GT(m.master_cycle(), before + (4 * 300000)) << "frames complete";
+  ASSERT_TRUE(m.m4_cpu_held());
+  EXPECT_EQ(m.peek_mem(kDst), 0x00) << "nothing copied yet";
+
+  m.m4_respond(kReply, sizeof(kReply));
+  m.run_frame();
+  for (size_t i = 0; i < sizeof(kReply); i++)
+    EXPECT_EQ(m.peek_mem(static_cast<uint16_t>(kDst + i)), kReply[i]) << i;
+
+  g_machine = nullptr;
+  m.set_m4_service(nullptr, nullptr);
+}

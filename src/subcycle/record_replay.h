@@ -1,5 +1,4 @@
-/* record_replay.h — deterministic input record/replay for the sub-cycle CPC
- * (Gate B2, beads-icz0).
+/* record_replay.h — deterministic input record/replay for the sub-cycle CPC.
  *
  * WHY: the differential harness (test/hw/diff_harness.h) needs to replay a
  * frozen input trace as a CI corpus — "apply input event at cycle N", exactly,
@@ -93,9 +92,9 @@ class Recorder {
 // blob (never throws, never partial-fills). On success `out` holds the events.
 bool deserialize(const uint8_t* data, size_t len, std::vector<InputEvent>* out);
 
-// Persist / load a trace file. Portable std::fstream (no POSIX); return false
-// and touch nothing further on any I/O error. Handy for building a CI corpus of
-// trace files on disk.
+// Persist / load a trace file. Portable (no POSIX); return false and
+// touch nothing further on any I/O error, a read that fails half way included.
+// Handy for building a CI corpus of trace files on disk.
 bool save_trace(const char* path, const Recorder& recorder);
 bool load_trace(const char* path, std::vector<InputEvent>* out);
 

@@ -1,24 +1,15 @@
 /* z80.cpp — sub-cycle, cycle-stepped Z80 Device.
  *
- * Round Z80-a: M1 engine, flag core, 8-bit register/immediate group.
- * Round Z80-b: an explicit per-instruction M-cycle step machine (M1 / READ /
- *   WRITE / INTERNAL, each driven inline, the next cycle requested by micro()),
- *   and the 8-bit (HL) memory-operand group (LD r,(HL); LD (HL),r; ALU A,(HL);
- *   INC/DEC (HL); LD (HL),n).
- * Not yet: (BC)/(DE)/(nn) loads, 16-bit ops, MEMPTR/WZ updates, control flow,
- *   prefixes, interrupts. See docs/hardware/z80.md.
+ * The full documented and undocumented instruction set as a machine-cycle state
+ * machine: z80_tick() advances one T-state per clk.cpu, and micro() runs at
+ * each M-cycle boundary and requests the next one. Between CPU clocks the last
+ * driven lines are driven again (`held`). z80_batch_step() runs the same
+ * micro() without the bus, for the Fast tier. See docs/hardware/z80.md.
  *
  * CLEAN-ROOM: built from the Z80 datasheet + Sean Young's UnDoc Z80 + Rak's Q
- * research, not from legacy z80.cpp. Validation: FUSE/jsmoo (final state +
+ * research. Validation: FUSE/jsmoo (final state +
  * T-totals; the per-T bus trace is offset by the bus model's one-hop latency —
  * hw-spec §2).
- *
- * TODO(z80-engine, before GA integration): drive-and-hold — re-drive the
- * current M-cycle's owned lines on EVERY master cycle, not only enabled ones,
- * so a memory request stays stable across the 3-of-4 cycles where clk.cpu is
- * low (real GA). Today drive is inline per enabled T-state, correct only on a
- * contiguous clock — which is exactly how the FUSE-validated isolation rounds
- * run.
  */
 
 #include "z80.h"
@@ -131,6 +122,10 @@ struct z80_state {
   // debugger poke or while halted, there is no instruction sample.
   enum class IrqSample : uint8_t { Live, Low, High };
   IrqSample irq_sample = IrqSample::Live;
+  // Another former padding byte: the last instruction was LD A,I or LD A,R.
+  // On an NMOS Z80 an INT accepted right after one clears IFF2 before it
+  // reaches P/V, so the flag ends up 0 (UM0080, LD A,I).
+  bool iff2_to_pv = false;
 
   bool boundary_irq(bool line) const {
     return irq_sample == IrqSample::Live ? line : irq_sample == IrqSample::High;
@@ -145,6 +140,13 @@ struct z80_state {
 
   uint64_t tstates = 0;
   uint64_t instr_count = 0;  // completed instructions (one finish() each)
+
+  // A maskable interrupt is accepted at this instruction boundary.
+  void accept_int() {
+    if (iff2_to_pv) af.set_lo(static_cast<uint8_t>(af.lo() & ~PF));
+    iff1 = iff2 = 0;
+    servicing = Servicing::MASKABLE;  // vector latched in the ack cycle
+  }
 
   // --- byte accessors via octal index (0=B..5=L, 7=A; 6=(HL) handled by micro)
   // ---
@@ -698,6 +700,7 @@ struct z80_state {
     uint8_t flags = static_cast<uint8_t>((f() & CF) | sz53(val));
     if (iff2) flags |= PF;  // P/V = IFF2
     set_f(flags);
+    iff2_to_pv = true;
   }
 
   // --- block operations (LDI/CPI/INI/OUTI families) ---
@@ -1694,7 +1697,7 @@ struct z80_state {
           finish();
           return;
         }
-        unimplemented = true;  // p=1 DD / p=3 FD (index prefix, later)
+        unimplemented = true;  // p=1 DD / p=3 FD: the fetch took them
         finish();
         return;
       case 6:  // ALU A,n
@@ -1841,7 +1844,7 @@ struct z80_state {
         add16(get_rp(p));
         finish();
         return;
-      case 2:  // LD A,(BC|DE) / LD (BC|DE),A (p<2); (nn) forms (p>=2) later
+      case 2:  // LD A,(BC|DE) / LD (BC|DE),A (p<2); the (nn) forms (p>=2)
         if (p < 2) {
           const uint16_t rp = (p == 0) ? bc.v : de.v;
           if (qbit == 1) {  // LD A,(rp)
@@ -2114,7 +2117,7 @@ void z80_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   // CPU with WAIT for 3 of each µs's 4 T-states, so a bus M-cycle's T1 can only
   // land on the µs grid; internal cycles touch no bus and run freely. This
   // per-M-cycle alignment is what produces the CPC's instruction timings
-  // (legacy cc_op golden master): PUSH = 16T, LD HL,(nn) = 20T, EX (SP),HL =
+  // (z80_ccop_sweep_test.cpp): PUSH = 16T, LD HL,(nn) = 20T, EX (SP),HL =
   // 24T — NOT a per-instruction roundup(raw,4), which agrees on single-access
   // opcodes but undercounts once an instruction has several bus M-cycles.
   //
@@ -2171,6 +2174,7 @@ void z80_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
               z->nmi_pending = false;
               z->bump_refresh();
               z->iff1 = 0;  // NMI: IFF1 cleared, IFF2 preserved
+              z->iff2_to_pv = false;
               z->servicing = z80_state::Servicing::NMI;
               z->step = 0;
               z->run_micro();  // issue the first sequence M-cycle
@@ -2178,14 +2182,13 @@ void z80_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
             }
             if (int_accept) {
               z->bump_refresh();
-              z->iff1 = z->iff2 = 0;
-              z->servicing =
-                  z80_state::Servicing::MASKABLE;  // vector latched in the ack
-                                                   // cycle
+              z->accept_int();
+              z->iff2_to_pv = false;
               z->step = 0;
               z->run_micro();
               break;
             }
+            z->iff2_to_pv = false;
           }
           z->mc_addr = z->pc.v;
           z->pc.v = static_cast<uint16_t>(z->pc.v + 1);
@@ -2364,6 +2367,7 @@ void z80_reset(void* self) {
   z->mem_addr = 0;
   z->nmi_prev = z->nmi_pending = z->ei_delay = false;
   z->irq_sample = z80_state::IrqSample::Live;
+  z->iff2_to_pv = false;
   z->servicing = z80_state::Servicing::NONE;
   z->int_vec = 0;
   z->held = CpuBus{};
@@ -2382,12 +2386,13 @@ void z80_save(const void* self, void* buf) {
   // prefix/held bus) + interrupt latches — all of which a mid-execution save
   // must preserve. Version byte, then the struct.
   uint8_t* b = static_cast<uint8_t*>(buf);
-  b[0] = 2;  // v2 uses a former padding byte for the INT sample
+  // v2 uses a former padding byte for the INT sample, v3 one for iff2_to_pv
+  b[0] = 3;
   std::memcpy(b + 1, self, sizeof(z80_state));
 }
 void z80_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
-  if (b[0] != 1 && b[0] != 2) return;
+  if (b[0] < 1 || b[0] > 3) return;
   std::memcpy(self, b + 1, sizeof(z80_state));
   // The blob can come from a file (the .SNA KCDV chunk): every enum back
   // inside its set, every bool 0/1. An odd step/prefix pairing is safe as
@@ -2412,6 +2417,10 @@ void z80_load(void* self, const void* buf) {
     z->irq_sample = Z::IrqSample::Live;
   else
     hw_load::norm_enum(z->irq_sample, 3, Z::IrqSample::Live);
+  if (b[0] < 3)
+    z->iff2_to_pv = false;
+  else
+    hw_load::norm_bool(z->iff2_to_pv);
   hw_load::norm_cpu_bus(z->held);
 }
 
@@ -2432,6 +2441,10 @@ void z80_load(void* self, const void* buf) {
 // Both alignments use the phase-0 timestamp supplied by the scheduler.
 // During BUSAK the CPU's T-state counter can stop while the GA keeps going.
 // ---------------------------------------------------------------------------
+
+bool is_prefix(uint8_t op) {
+  return op == 0xCB || op == 0xDD || op == 0xED || op == 0xFD;
+}
 
 struct BatchEngine {
   z80_state* z;
@@ -2484,11 +2497,11 @@ struct BatchEngine {
         const uint64_t t1 = z->tstates;
         uint64_t sample = t1 + 2;
         sample += io_wait(sample);
-        z->tstates = sample + 2;
         if (z->mc_io_read)
           z->tmp = io->io_read(io->ctx, z->mc_addr, sample);
         else
           io->io_write(io->ctx, z->mc_addr, z->mc_wval, t1);
+        z->tstates = sample + 2;  // last: io_read() may ask for T1
         return;
       }
       case z80_state::MC::IOACK:
@@ -2508,6 +2521,36 @@ struct BatchEngine {
         return;
       case z80_state::MC::M1:
         return;  // unreachable: finish() is detected before satisfy()
+    }
+  }
+  // z->opcode is a prefix: fetch on to the opcode itself. Each byte is its own
+  // full M1 (4 T + refresh bump). Memory may hold nothing but DD and FD, so a
+  // long chain is left unfinished (false): z80_batch_ready() is 0 then, and the
+  // next batch step or the per-cycle engine goes on with it. Kept out of
+  // z80_batch_step(): inlined there it costs every instruction, 3% of the Fast
+  // tier's speed.
+#ifdef _MSC_VER
+  __declspec(noinline)
+#else
+  __attribute__((noinline))
+#endif
+  bool fetch_past_prefixes() const {
+    constexpr int kMaxChain = 8;
+    for (int chain = 0;;) {
+      if (z->prefix == 0 && (z->opcode == 0xDD || z->opcode == 0xFD)) {
+        z->index = (z->opcode == 0xDD) ? z80_state::IndexReg::IX
+                                       : z80_state::IndexReg::IY;
+        if (++chain == kMaxChain) return false;  // last DD/FD wins
+      } else if (z->prefix == 0 && z->opcode == 0xED) {
+        z->prefix = 0xED;
+        z->index = z80_state::IndexReg::HL;  // ED ignores a pending DD/FD
+      } else if (z->prefix == 0 && z->opcode == 0xCB &&
+                 z->index == z80_state::IndexReg::HL) {
+        z->prefix = 0xCB;
+      } else {
+        return true;
+      }
+      z->opcode = fetch_m1();
     }
   }
   // Drive the instruction step machine to finish(). finish() is the only path
@@ -2571,36 +2614,21 @@ uint32_t z80_batch_step(const Device* dev, const Z80BatchIO* io, int irq,
       z->iff1 = 0;  // NMI: IFF1 cleared, IFF2 preserved
       z->servicing = z80_state::Servicing::NMI;
     } else {
-      z->iff1 = z->iff2 = 0;
-      z->servicing = z80_state::Servicing::MASKABLE;
+      z->accept_int();
     }
+    z->iff2_to_pv = false;
     z->step = 0;
     e.run_to_finish();
     return static_cast<uint32_t>(z->tstates - t0);
   }
 
-  // Fetch + prefix chain — mirrors the per-cycle M1 T4 dispatch. Each prefix
-  // byte is its own full M1 (4 T + refresh bump); interrupts are never
-  // sampled between a prefix and its opcode (whole chain = one batch step).
-  for (;;) {
-    z->opcode = e.fetch_m1();
-    if (z->prefix == 0 && (z->opcode == 0xDD || z->opcode == 0xFD)) {
-      z->index = (z->opcode == 0xDD) ? z80_state::IndexReg::IX
-                                     : z80_state::IndexReg::IY;
-      continue;  // last DD/FD wins
-    }
-    if (z->prefix == 0 && z->opcode == 0xED) {
-      z->prefix = 0xED;
-      z->index = z80_state::IndexReg::HL;  // ED ignores a pending DD/FD
-      continue;
-    }
-    if (z->prefix == 0 && z->opcode == 0xCB &&
-        z->index == z80_state::IndexReg::HL) {
-      z->prefix = 0xCB;
-      continue;
-    }
-    break;
-  }
+  z->iff2_to_pv = false;
+
+  // Fetch — mirrors the per-cycle M1 T4 dispatch. Interrupts are never sampled
+  // between a prefix and its opcode (z80_batch_will_accept()).
+  z->opcode = e.fetch_m1();
+  if (is_prefix(z->opcode) && !e.fetch_past_prefixes())
+    return static_cast<uint32_t>(z->tstates - t0);
   z->step = 0;
   e.run_to_finish();
   return static_cast<uint32_t>(z->tstates - t0);
@@ -2648,8 +2676,14 @@ uint16_t z80_batch_pc(const Device* dev) {
 
 int z80_batch_will_accept(const Device* dev, int irq) {
   const z80_state* z = static_cast<const z80_state*>(dev->self);
-  return z->nmi_pending ||
-         (z->iff1 && !z->ei_delay && z->boundary_irq(irq != 0));
+  // Asked before every instruction, and nearly always nothing is pending: that
+  // comes first.
+  const bool pending =
+      z->nmi_pending || (z->iff1 && !z->ei_delay && z->boundary_irq(irq != 0));
+  if (!pending) return 0;
+  // A chain of prefixes longer than one step goes on in the next: no interrupt
+  // comes between a prefix and its opcode.
+  return z->prefix == 0 && z->index == z80_state::IndexReg::HL;
 }
 
 void z80_batch_release_bus(const Device* dev, int last_irq) {
@@ -2695,6 +2729,13 @@ void z80_peek(const Device* dev, Z80Regs* out) {
 
 void z80_poke_regfile(const Device* dev, const Z80Regs* in) {
   z80_state* z = static_cast<z80_state*>(dev->self);
+  // While halted, PC points at the HALT and waking steps past it. A new PC
+  // means running from there, so the halt ends with the edit.
+  if (z->halted && in->pc != z->pc.v) {
+    z->halted = false;
+    z->halt_t = 0;
+  }
+  if (in->af != z->af.v) z->iff2_to_pv = false;  // the edited F stands
   z->af.v = in->af;
   z->bc.v = in->bc;
   z->de.v = in->de;
@@ -2716,19 +2757,16 @@ void z80_poke_regfile(const Device* dev, const Z80Regs* in) {
 }
 
 int z80_at_instruction_boundary(const Device* dev) {
-  const z80_state* z = static_cast<const z80_state*>(dev->self);
   // finish() leaves exactly this: M1 with no T-state counted, no micro-step,
   // no prefix pending, no interrupt sequence running. HALT finishes too, so a
-  // halted CPU is at a boundary.
-  return (z->mc == z80_state::MC::M1 && z->t == 0 && z->step == 0 &&
-          z->prefix == 0 && z->servicing == z80_state::Servicing::NONE)
-             ? 1
-             : 0;
+  // halted CPU is at a boundary. It is where the batch engine may start.
+  return z80_batch_ready(dev);
 }
 
 void z80_abandon_instruction(const Device* dev) {
   z80_state* z = static_cast<z80_state*>(dev->self);
   z->irq_sample = z80_state::IrqSample::Live;
+  z->iff2_to_pv = false;
   z->qq = 0;
   z->mc = z80_state::MC::M1;
   z->t = z->step = 0;
@@ -2779,6 +2817,7 @@ void z80_poke(const Device* dev, const Z80Regs* in) {
   z->mem_addr = 0;
   z->nmi_prev = z->nmi_pending = z->ei_delay = false;
   z->irq_sample = z80_state::IrqSample::Live;
+  z->iff2_to_pv = false;
   z->servicing = z80_state::Servicing::NONE;
   z->int_vec = 0;
   z->held = CpuBus{};

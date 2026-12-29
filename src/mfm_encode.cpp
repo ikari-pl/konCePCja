@@ -157,13 +157,14 @@ MfmTrackDesc parse_dsk_track(const uint8_t* dsk, std::size_t off,
     const std::size_t logical_len = static_cast<std::size_t>(128)
                                     << (sector.size_code & 0x07);
     const std::size_t actual_len = extended ? rd16le(sinfo + 6) : logical_len;
+    if (actual_len == 0) continue;  // an ID with no data field: none to write
 
     if (off + data_rel + logical_len <= len &&
         sector.size_code <= kMaxSizeCode) {
       sector.payload.assign(info + data_rel, info + data_rel + logical_len);
       desc.sectors.push_back(std::move(sector));
     }
-    data_rel += (actual_len != 0 ? actual_len : logical_len);
+    data_rel += actual_len;
   }
   return desc;
 }

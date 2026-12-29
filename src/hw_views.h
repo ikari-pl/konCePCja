@@ -14,7 +14,10 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 #include "types.h"
@@ -69,6 +72,17 @@ class t_sector {
   void setSizes(unsigned int size, unsigned int total_size);
 
   unsigned int getTotalSize() const { return total_size_; }
+  unsigned int getSize() const { return size_; }  // one version of the data
+
+  // What a read returns: the size the ID gives, or less if the image stores
+  // less.
+  unsigned int getReadSize() const { return std::min(size_, total_size_); }
+
+  // Replace the first `len` bytes in every stored version.
+  void write(const unsigned char* data, unsigned int len) {
+    for (unsigned int v = 0; v < weak_versions_; v++)
+      std::memcpy(data_ + (static_cast<size_t>(v) * size_), data, len);
+  }
 
  private:
   unsigned int size_;               // one version's size in bytes
@@ -108,7 +122,7 @@ struct t_disk_format {
   unsigned int sector_size{0};  // N value
   unsigned int gap3_length{0};
   unsigned char filler_byte{0};
-  unsigned char sector_ids[2][16]{{}};  // indices: side, sector
+  unsigned char sector_ids[DSK_SIDEMAX][DSK_SECTORMAX]{{}};
 };
 
 // "C-H-R-N" formatting for logs and the disc tools.
@@ -189,3 +203,5 @@ extern byte bTapeLevel;
 // ordinals match the deck Device's own walk (hw/tape.cpp block_len) — the
 // seek UI relies on that.
 void tape_scan_blocks();
+// How many blocks the last scan found; any thread.
+int host_tape_block_count();

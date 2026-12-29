@@ -670,7 +670,7 @@ class Resetter:
     server only raises a flag; the core's main loop then calls
     emulator_reset(), which takes a pause lease of its own. It is the one
     lease holder a test can aim at a text IPC command that is still running:
-    the text IPC serves one connection at a time."""
+    the text IPC runs one command at a time, whoever sent it."""
 
     def __init__(self, port: int):
         self.port = port
@@ -2863,6 +2863,10 @@ def test_conditions_pass_counts_and_limits() -> None:
 
         refused(kc.BAD_PAYLOAD, 'a condition that does not parse', a.bp_add,
                 kc.BpEntry(kc.BP_EXEC, 0x4000, condition='b = = ('))
+        for digits in (11, 30):     # over 32 bits, over 64 bits
+            refused(kc.BAD_PAYLOAD, f'a number of {digits} digits', a.bp_add,
+                    kc.BpEntry(kc.BP_EXEC, 0x4000,
+                               condition='b = ' + '9' * digits))
         assert a.bp_list() == (generation, entries), 'the refusal added it'
         for what, entry in (
                 ('kind 3', kc.BpEntry(3, 0x4000)),
@@ -4349,6 +4353,16 @@ def test_unsaved_writes_go_back_to_their_own_disc() -> None:
         info = c.media_info(kc.SLOT_DRIVE_A)
         assert not info.present and info.flags == 0, info
 
+        # A file that was replaced since the load is left alone, and the reply
+        # names the one that has the disc.
+        c.media_insert(kc.SLOT_DRIVE_A, str(second))
+        assert core.ipc(f'disk put A {payload} THIRD.BIN').startswith('OK')
+        second.write_bytes(b'not that disc any more')
+        _, unsaved, saved_as = c.media_eject_report(kc.SLOT_DRIVE_A)
+        assert not unsaved and Path(saved_as) == tmp / 'second-2.dsk', saved_as
+        assert second.read_bytes() == b'not that disc any more'
+        assert c.media_eject_report(kc.SLOT_DRIVE_A)[1:] == (False, '')
+
         # And it is the first disc that has the first file.
         c.media_insert(kc.SLOT_DRIVE_B, str(first))
         assert 'HELLO.BIN' in core.ipc('disk ls B')
@@ -4452,6 +4466,8 @@ def test_configuration_is_read_set_and_applied() -> None:
                 c.config_set, 'no_such_key', '1')
         refused(kc.BAD_PAYLOAD, 'a model that does not exist', c.config_set,
                 'model', '9')
+        refused(kc.BAD_PAYLOAD, 'an M4 folder outside the working one',
+                c.config_set, 'm4_sd_path', '../sd')
         refused(kc.BAD_PAYLOAD, 'a model that is no number', c.config_set,
                 'model', 'plus')
         refused(kc.BAD_PAYLOAD, 'a RAM size that does not exist',

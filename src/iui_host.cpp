@@ -1,12 +1,7 @@
 // IUiHost implementation: NullUiHost (default) + the override mechanism.
 //
-// See iui_host.h for the architectural rationale.  This file is part of
-// every build — modern and headless alike.  The modern-UI host is in a
-// separate translation unit (imgui_ui_host.cpp) that only links into the
-// MODERN_UI build.
-//
-// Phase: P1.5.1 (beads-1az).  First sub-PR — additive only, no existing
-// callers rewired yet.
+// This file is part of every build; the ImGui host is in imgui_ui_host.cpp,
+// which the UI-free build leaves out.
 
 #include "iui_host.h"
 

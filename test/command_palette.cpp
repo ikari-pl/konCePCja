@@ -70,4 +70,35 @@ TEST_F(CommandPaletteTest, IpcModeSendsCommandAndReturnsResponse) {
   EXPECT_EQ(palette_.execute_ipc("bad"), "ERR unknown\n");
 }
 
+TEST_F(CommandPaletteTest, DisabledEntryIsListedButDoesNotRun) {
+  bool ran = false;
+  bool on = false;
+  palette_.register_command(
+      "Check for updates now", "Look for a newer release", "",
+      [&ran]() { ran = true; }, [&on]() { return on; },
+      "Not available in this build");
+  auto results = palette_.filter_commands("updates");
+  ASSERT_FALSE(results.empty());
+  const CommandEntry* entry = results[0];
+  EXPECT_EQ("Check for updates now", entry->name);
+  EXPECT_FALSE(entry->available());
+
+  palette_.open();
+  EXPECT_FALSE(palette_.run(*entry));
+  EXPECT_FALSE(ran);
+  EXPECT_TRUE(palette_.is_open()) << "a disabled entry must not close it";
+
+  on = true;
+  EXPECT_TRUE(entry->available());
+  EXPECT_TRUE(palette_.run(*entry));
+  EXPECT_TRUE(ran);
+  EXPECT_FALSE(palette_.is_open());
+}
+
+TEST_F(CommandPaletteTest, EntriesWithoutAPredicateAreAlwaysAvailable) {
+  for (const CommandEntry& c : palette_.commands()) {
+    EXPECT_TRUE(c.available()) << c.name;
+  }
+}
+
 }  // namespace

@@ -17,12 +17,12 @@ APP="release/koncepcja-macos-bundle/konCePCja.app"
 DMG="release/koncepcja-macos-bundle/konCePCja.dmg"
 
 echo "Signing $APP..."
-codesign --force --deep --options runtime \
-  -s "Developer ID Application" "$APP"
+# Inside out, without --deep (Sparkle's Downloader.xpc keeps its
+# entitlements), with the hardened runtime.
+tools/macos_sign_bundle.sh "$APP" "Developer ID Application"
 
 echo "Creating DMG..."
-rm -f "$DMG"
-hdiutil create -volname konCePCja -srcfolder "$APP" -ov -format UDZO "$DMG"
+tools/make_dmg.sh "$APP" "$DMG"
 
 echo "Notarizing $DMG..."
 xcrun notarytool submit "$DMG" --keychain-profile "koncepcja" --wait

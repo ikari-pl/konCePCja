@@ -15,14 +15,18 @@
 
 #include "kcpc/kcpc_proto.h"
 
+namespace subcycle {
+class Machine;
+}
+
 namespace kcpc {
 struct WriteOp;  // kcpc_server.h
 }  // namespace kcpc
 
 // Starts the server on the first free port from 6545, unless `enabled` is
 // false ([ipc] binary_port_enabled=0): then no socket is created and no
-// thread starts. Call once the machine is built, so a client that connects at
-// once reads a real machine.
+// thread starts. Call once subcycle_bridge_start() has returned, so a client
+// that connects at once reads a real machine.
 void kcpc_host_start(bool enabled);
 
 // Tells the clients the core is shutting down and joins every server thread.
@@ -47,6 +51,14 @@ void kcpc_service_frame();
 // return the status the request answers with (kcpc_server.h).
 kcpc::Status kcpc_host_machine_info(kcpc::MachineInfo& info);
 kcpc::Status kcpc_host_regs_get(kcpc::Stamp& stamp, kcpc::Regs& regs);
+// For readers outside this port (the text IPC's chip replies, the plotter
+// window): read() copies up to `cost` bytes out of the machine and does
+// nothing else, for it may run on the frame runner. An IPC event command,
+// which already runs there, reads at once. kInternal, and no call, when no
+// machine is built.
+kcpc::Status kcpc_host_read_machine(
+    std::size_t cost,
+    const std::function<void(const subcycle::Machine&)>& read);
 kcpc::Status kcpc_host_mem_info(kcpc::MemInfo& info);
 kcpc::Status kcpc_host_mem_read(const kcpc::MemReadRequest& request,
                                 kcpc::Stamp& stamp, std::uint8_t* dst);
@@ -137,11 +149,13 @@ kcpc::Status kcpc_host_bp_clear(std::uint32_t client, std::uint32_t request,
 // client presses itself.
 kcpc::Status kcpc_host_key(std::uint8_t row, std::uint8_t bit, bool down);
 kcpc::Status kcpc_host_keys_release();
+void kcpc_host_text_release();
 // kBadPayload, with the parser's words in `message`, for text the queue does
-// not parse (an unknown ~KEY~ token); nothing was queued then. `pending` is
+// not parse (an unknown ~KEY~ token), kBusy when it has no room; nothing was
+// queued or dropped then. `replace` drops what was queued before. `pending` is
 // the number of key actions queued afterwards.
-kcpc::Status kcpc_host_text(const std::string& text, std::uint32_t& pending,
-                            std::string& message);
+kcpc::Status kcpc_host_text(const std::string& text, bool replace,
+                            std::uint32_t& pending, std::string& message);
 // kNotPresent when neither the AMX nor the Symbiface mouse is enabled.
 kcpc::Status kcpc_host_mouse(int dx, int dy, bool set_buttons,
                              std::uint8_t buttons);
@@ -179,7 +193,7 @@ kcpc::Status kcpc_host_sym_load(std::uint32_t client, std::uint32_t request,
                                 std::uint64_t& generation,
                                 std::uint32_t& loaded, std::string& message);
 
-// FB_INFO: the machine's canonical frame, with no transport until phase 4.
+// FB_INFO: the machine's canonical frame, and the shared memory it is in.
 kcpc::Status kcpc_host_fb_info(kcpc::FbInfo& info);
 // That frame, copied whole into `rgb` (sized here: RGB24, the width, height
 // and stride FB_INFO gives), for a reader off the frame runner: the text IPC's
@@ -207,11 +221,13 @@ kcpc::Status kcpc_host_media_insert(std::uint32_t client, std::uint32_t request,
                                     const kcpc::MediaInsertRequest& insert,
                                     std::uint64_t& generation,
                                     std::string& message);
-// A drive with unsaved changes is written back to its file first. The
+// A drive with unsaved changes is written back to its file first; `ejected`
+// says when another file has them, or none. The
 // cartridge cannot be ejected (kBadPayload): a 6128+ does not run without
 // one.
 kcpc::Status kcpc_host_media_eject(std::uint32_t client, std::uint32_t request,
-                                   std::uint8_t slot, std::uint64_t& generation,
+                                   std::uint8_t slot,
+                                   kcpc::MediaEjected& ejected,
                                    std::string& message);
 // What info.slot holds: read through the gate, so it pauses nothing.
 kcpc::Status kcpc_host_media_info(kcpc::MediaInfo& info);

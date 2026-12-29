@@ -6,6 +6,7 @@
 
 #include "ppi.h"
 
+#include <cstddef>
 #include <cstring>
 #include <new>
 
@@ -21,15 +22,28 @@ struct ppi_state {
   uint8_t jumpers = 0x1E;  // manufacturer id 7 (bits 1..3) + 50 Hz (bit 4)
   bool printer_ready = false;
   bool tape_motor = false;
+
+  // Configuration, not state: after the serialized part, see kSaveBytes.
+  bool plus = false;  // the 6128+ ASIC's PPI instead of an 8255
 };
+
+constexpr size_t kSaveBytes = offsetof(ppi_state, plus);
 
 ppi_state* self_of(void* self) { return static_cast<ppi_state*>(self); }
 
 // Direction decodes (1 = input) from the control byte.
 bool portA_input(const ppi_state* p) { return (p->control & 0x10) != 0; }
-bool portB_input(const ppi_state* p) { return (p->control & 0x02) != 0; }
-bool portC_lower_input(const ppi_state* p) { return (p->control & 0x01) != 0; }
-bool portC_upper_input(const ppi_state* p) { return (p->control & 0x08) != 0; }
+// The ASIC has no Port B output: it reads the pins whatever the direction bit.
+bool portB_input(const ppi_state* p) {
+  return p->plus || (p->control & 0x02) != 0;
+}
+// Nor an input on Port C, which it always drives.
+bool portC_lower_input(const ppi_state* p) {
+  return !p->plus && (p->control & 0x01) != 0;
+}
+bool portC_upper_input(const ppi_state* p) {
+  return !p->plus && (p->control & 0x08) != 0;
+}
 
 // Port B status read: VSYNC is OR'd in live from the CRTC each read.
 uint8_t read_portB(const ppi_state* p, bool vsync, bool rdata) {
@@ -56,10 +70,9 @@ uint8_t read_portC(const ppi_state* p) {
   return v;
 }
 
-// Apply a new Port C latch value: refresh the tape-motor sense (bit 4 — the
-// legacy core and the schematics agree: PC4 = motor relay, PC5 = write data)
-// when the upper half is an output. (The AY-bus republish happens in ppi_tick
-// each cycle.)
+// Apply a new Port C latch value: refresh the tape-motor sense (bit 4: PC4 is
+// the motor relay, PC5 the write data) when the upper half is an output. (The
+// AY-bus republish happens in ppi_tick each cycle.)
 void portC_latched(ppi_state* p) {
   if (!portC_upper_input(p)) p->tape_motor = (p->portC & 0x10) != 0;
 }
@@ -103,7 +116,11 @@ void ppi_write(ppi_state* p, uint8_t port, uint8_t val) {
     case 3:
       if (val & 0x80) {  // mode-set: reconfigure directions, clear latches
         p->control = val;
-        p->portA = p->portB = p->portC = 0;
+        // An 8255 clears its latches here; the ASIC keeps them.
+        if (!p->plus) {
+          p->portA = p->portB = p->portC = 0;
+          portC_latched(p);  // the motor relay drops with its latch
+        }
       } else {  // bit set/reset on one Port C bit
         const uint8_t bit = (val >> 1) & 0x07;
         if (val & 0x01)
@@ -139,6 +156,8 @@ void ppi_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
       out->ay.bc1 = (p->portC & 0x40) != 0;
       if (!portA_input(p))
         out->ay.da = p->portA;  // Port A output → present data to AY
+      else if (p->portC & 0x80)
+        out->ay.da = 0xFF;  // the AY listens and nobody drives: floats high
       else if (in->dma.ay_drive)
         out->ay.da = in->dma.held_da;  // one hop until the PSG can reply
     }
@@ -162,18 +181,18 @@ void ppi_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
 void ppi_reset(void* self) {
   ppi_state* p = self_of(self);
   const uint8_t jumpers = p->jumpers;  // hardware strap persists across reset
+  const bool plus = p->plus;
   *p = ppi_state{};
   p->jumpers = jumpers;
+  p->plus = plus;
   p->control = 0x9B;  // real 8255 RESET: mode 0, ALL ports input (A/B/C in)
 }
 
-size_t ppi_dev_state_size(const void* /*unused*/) {
-  return sizeof(ppi_state) + 1;
-}
+size_t ppi_dev_state_size(const void* /*unused*/) { return kSaveBytes + 1; }
 void ppi_save(const void* self, void* buf) {
   uint8_t* b = static_cast<uint8_t*>(buf);
   b[0] = 1;
-  std::memcpy(b + 1, self, sizeof(ppi_state));
+  std::memcpy(b + 1, self, kSaveBytes);
 }
 void ppi_load(void* self, const void* buf) {
   const uint8_t* b = static_cast<const uint8_t*>(buf);
@@ -183,7 +202,7 @@ void ppi_load(void* self, const void* buf) {
   // them and nothing re-applies them, so the blob's never replace the live
   // machine's.
   const uint8_t jumpers = p->jumpers;
-  std::memcpy(self, b + 1, sizeof(ppi_state));
+  std::memcpy(self, b + 1, kSaveBytes);
   p->jumpers = jumpers;
   hw_load::norm_bool(p->printer_ready);  // file bytes (.SNA KCDV): 0/1
   hw_load::norm_bool(p->tape_motor);
@@ -215,6 +234,10 @@ void ppi_peek(const Device* dev, PpiRegs* out) {
 
 void ppi_set_jumpers(const Device* dev, uint8_t jumpers) {
   static_cast<ppi_state*>(dev->self)->jumpers = jumpers;
+}
+
+void ppi_set_plus(const Device* dev, int on) {
+  static_cast<ppi_state*>(dev->self)->plus = on != 0;
 }
 
 void ppi_set_printer_ready(const Device* dev, int ready) {

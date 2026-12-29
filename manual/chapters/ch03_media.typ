@@ -13,8 +13,8 @@
 
 #idx("disc drive")The CPC has two 3-inch disc drives, A and B. Insert a `.dsk`
 image into a drive by dragging it onto the window, choosing
-#menu-path("File", "Load"), or naming it on the command line. With a disc in
-drive A, run a program from BASIC:
+#menu-path("Media", "Load Disk A...") (or #menu-path("Media", "Load Disk B...")),
+or naming it on the command line. With a disc in drive A, run a program from BASIC:
 
 ```
 run"game
@@ -64,14 +64,15 @@ images are supported.
 
 #idx("cartridge")Cartridge (`.cpr`, and PicoGX `.xpr` of up to 1.5 MB) images are a Plus-range feature. On a 6128+
 (#cfg-key[system.model] `= 3`), loading a cartridge boots the machine directly
-from it.
+from it. A cartridge named on the command line starts a 6128+ for that run,
+whatever model the configuration holds.
 
 == Snapshots
 
 #idx("snapshot")A snapshot freezes the entire machine --- memory, registers, and
 hardware state --- into a `.sna` file that resumes instantly. Save the current
-state with #fkey[Shift+F3]; load one through #menu-path("File", "Load") or on the
-command line. Snapshots are ideal for resuming a game exactly where you left it,
+state with #fkey[Shift+F3]; load one through 
+#menu-path("Media", "Load Snapshot...") or on the command line. Snapshots are ideal for resuming a game exactly where you left it,
 or for sharing a precise machine state.
 
 == ZIP archives

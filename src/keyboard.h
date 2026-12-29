@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -55,6 +56,10 @@ using CPCScancode = dword;
 // CPC-side modifier lines encoded alongside a scancode.
 inline constexpr CPCScancode MOD_CPC_SHIFT = 0x01 << 8;
 inline constexpr CPCScancode MOD_CPC_CTRL = 0x02 << 8;
+// Any SHIFT and CONTROL state will do: a joystick contact, which must not
+// disturb the ones held on the keyboard. A chord that names SHIFT or CONTROL
+// with it (`input chord SHIFT+J0_FIRE1`) still gets them.
+inline constexpr CPCScancode MOD_CPC_KEEP = 0x04 << 8;
 inline constexpr CPCScancode MOD_EMU_KEY = 0x10 << 8;
 
 // Host-side modifier bits of a PCKey.
@@ -344,9 +349,48 @@ constexpr bool isCPCKey(long long key) { return key >= 0 && key < CPC_KEY_NUM; }
 // Number of different keyboards supported (English, French, Spanish).
 inline constexpr int CPC_KEYBOARD_NUM = 3;
 
+// SHIFT and CONTROL are matrix lines too, and a CPC key names the state it
+// needs them in (MOD_CPC_*). The matrix lines of the keys themselves:
+inline constexpr byte kShiftScancode = 0x25;
+inline constexpr byte kControlScancode = 0x27;
+
+// What the SHIFT and CONTROL lines should be while several keys are down, as
+// MOD_CPC_SHIFT | MOD_CPC_CTRL bits. The key pressed last decides: SHIFT or
+// CONTROL itself holds whichever of the two are down; any other key gets
+// exactly the state it needs. When that key comes up, the one pressed before
+// it decides again, so a held SHIFT is back after a symbol that had to do
+// without it. A MOD_CPC_KEEP key never decides. Not thread safe: each owner
+// guards its own.
+class ModifierLines {
+ public:
+  // `key` goes down, or comes up; the state to put on the lines.
+  CPCScancode press(CPCScancode key);
+  CPCScancode release(CPCScancode key);
+  bool is_down(CPCScancode key) const;
+  void clear() { down_.clear(); }
+
+ private:
+  CPCScancode wanted() const;
+  std::vector<CPCScancode> down_;  // in the order they went down
+};
+
+// Writes the key's line, then SHIFT and CONTROL as `modifiers` says (nullopt:
+// untouched), all under g_kbd_matrix_mutex.
+void applyKeyLines(CPCScancode cpc_key, std::atomic<byte> keyboard_matrix[],
+                   bool pressed, std::optional<CPCScancode> modifiers);
+// One key on its own, with nothing known of other keys: SHIFT and CONTROL get
+// exactly the state it needs. Unlike applyKeypress() it works while the CPC is
+// paused, for text IPC and typed text, which set keys between frames. A key
+// with no matrix line (low byte 0xFF) is ignored.
 void applyKeypressDirect(CPCScancode cpc_key,
                          std::atomic<byte> keyboard_matrix[], bool pressed,
                          bool release_modifiers = true);
+// The SHIFT/CONTROL flags typed text holds down after this key went down or
+// came up, `held` being those from before.
+CPCScancode autotype_held_modifiers(CPCScancode held, CPCScancode key,
+                                    bool pressed);
+// Through the keyboard manager. While the CPC is paused a press is dropped,
+// and so is the release of a key the manager does not hold down.
 void applyKeypress(CPCScancode cpc_key, std::atomic<byte> keyboard_matrix[],
                    bool pressed, bool release_modifiers = true);
 
@@ -367,6 +411,24 @@ void kbd_matrix_release_all(std::atomic<byte> keyboard_matrix[]);
 // Copies rows 0 to 9 into `rows`: a clear bit is a line that is down.
 void kbd_matrix_read(const std::atomic<byte> keyboard_matrix[],
                      byte rows[kKbdMatrixRows]);
+
+// The CPC key each host key went down as. The keymap depends on the host's
+// modifiers, which may have changed by the time the key comes up (Shift let
+// go before the symbol key), so a release looks up what was pressed, not what
+// the key would be now. Main thread only.
+class HostKeys {
+ public:
+  // True when the press is to be sent. An auto-repeat of a key already down
+  // is not (the CPC repeats a held key itself), nor is an unmapped key.
+  bool press(const SDL_KeyboardEvent& key, CPCScancode cpc_key);
+  // The CPC key to release: nullopt when the press was never sent, or when
+  // another host key still holds the same CPC key (left and right Shift).
+  std::optional<CPCScancode> release(const SDL_KeyboardEvent& key);
+  void clear() { down_.clear(); }
+
+ private:
+  std::map<std::uint64_t, CPCScancode> down_;  // by physical key
+};
 
 class LineParsingResult {
  public:
@@ -389,7 +451,10 @@ class InputMapper {
   std::map<char, std::pair<SDL_Keycode, SDL_Keymod>> SDLkeysFromChars;
   static std::map<CapriceKey, PCKey> SDLkeysymFromCPCkeys_us;
   std::map<PCKey, CapriceKey> CPCkeysFromSDLkeysym;
+  // The host key of each CPC key: the first line for it in the layout file.
+  // The others only press it.
   std::map<CapriceKey, PCKey> SDLkeysymFromCPCkeys;
+  std::vector<std::pair<PCKey, CapriceKey>> other_host_keys_;
   t_CPC* CPC;
 
   LineParsingResult process_cfg_line(const std::string& line);

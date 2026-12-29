@@ -9,8 +9,6 @@ void filter_supereagle(Uint8* srcPtr, Uint32 srcPitch, Uint8* dstPtr,
                        Uint32 dstPitch, int width, int height);
 void filter_scale2x(const Uint8* srcPtr, Uint32 srcPitch, Uint8* dstPtr,
                     Uint32 dstPitch, int width, int height);
-void filter_ascale2x(Uint8* srcPtr, Uint32 srcPitch, Uint8* dstPtr,
-                     Uint32 dstPitch, int width, int height);
 void filter_tv2x(const Uint8* srcPtr, Uint32 srcPitch, Uint8* dstPtr,
                  Uint32 dstPitch, int width, int height);
 void filter_bilinear(const Uint8* srcPtr, Uint32 srcPitch, Uint8* dstPtr,

@@ -15,9 +15,6 @@
 // Bytes in the loaded cartridge image (32 or 96 pages of 16 KiB; 0 = none).
 size_t cpr_image_bytes();
 
-// Releases the cartridge image and page table.
-void cpr_eject();
-
 // Load a .cpr or .xpr file (told apart by the RIFF form type). Returns 0 on
 // success or an ERR_* code from errors.h.
 // A file that is refused leaves the loaded cartridge as it was. One that is

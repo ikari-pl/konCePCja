@@ -243,7 +243,7 @@ TEST(Memory, VideoFetchPortIgnoresRomOverlays) {
 
 namespace {
 // An I/O write to an arbitrary port (the PAL decodes A15 low; Yarek uses
-// A13..A11).
+// A10..A8).
 void iow(MemRig& rig, uint16_t port, uint8_t data) {
   rig.board.bus = bus_resting();
   rig.board.bus.cpu.iorq = true;
@@ -348,21 +348,39 @@ TEST(Memory, YarekExtendedBanksFromInvertedAddressBits) {
   std::vector<uint8_t> exp(16 * 0x10000, 0);  // 1 MB = 16 banks
   mem_attach_expansion(&rig.dev, exp.data(), exp.size());
 
-  // Standard port &7Fxx: A13..A11 = 111 → ext 0 → banks 0-7 (backward
+  // Standard port &7Fxx: A10..A8 = 111 → ext 0 → banks 0-7 (backward
   // compatible).
   iow(rig, 0x7F00, 0xC4);
   wr(rig, 0x4000, 0x11);
   EXPECT_EQ(exp[0x0000], 0x11) << "port &7F00 → ext 0 → bank 0";
 
-  // Port &77xx: A11 = 0 → ext 1 → banks 8-15.
-  iow(rig, 0x7700, 0xC4);
+  // Port &7Exx: A8 = 0 → ext 1 → banks 8-15.
+  iow(rig, 0x7E00, 0xC4);
   wr(rig, 0x4000, 0x22);
-  EXPECT_EQ(exp[8u * 0x10000], 0x22) << "port &7700 → ext 1 → bank 8";
+  EXPECT_EQ(exp[8u * 0x10000], 0x22) << "port &7E00 → ext 1 → bank 8";
 
-  iow(rig, 0x7700, static_cast<uint8_t>(0xC4 | (7 << 3)));  // bank 8+7 = 15
+  iow(rig, 0x7E00, static_cast<uint8_t>(0xC4 | (7 << 3)));  // bank 8+7 = 15
   wr(rig, 0x4000, 0x33);
   EXPECT_EQ(exp[15u * 0x10000], 0x33)
       << "ext 1 + bits 111 → bank 15 (the megabyte)";
+}
+
+// The documented ports of a 4 MB expansion: &7Fxx, &7Exx ... &78xx are eight
+// successive 512K blocks, and A13-A11 take no part in it.
+TEST(Memory, YarekPortsReachAllEightBlocks) {
+  MemRig rig;
+  make_mem(rig);
+  std::vector<uint8_t> exp(64 * 0x10000, 0);
+  mem_attach_expansion(&rig.dev, exp.data(), exp.size());
+  for (size_t block = 0; block < 8; ++block) {
+    iow(rig, static_cast<uint16_t>(0x7F00 - (block << 8)), 0xC4);
+    wr(rig, 0x4000, static_cast<uint8_t>(0x10 + block));
+  }
+  for (size_t block = 0; block < 8; ++block)
+    EXPECT_EQ(exp[block * 8 * 0x10000], 0x10 + block) << "block " << block;
+  iow(rig, 0x4700, 0xC4);
+  wr(rig, 0x4000, 0x99);
+  EXPECT_EQ(exp[0], 0x99) << "A13-A11 low still select the first block";
 }
 
 TEST(Memory, SmallExpansionsIgnoreYarekBits) {
@@ -371,7 +389,7 @@ TEST(Memory, SmallExpansionsIgnoreYarekBits) {
   std::vector<uint8_t> exp(8 * 0x10000, 0);  // 512K: 3-bit banks only
   mem_attach_expansion(&rig.dev, exp.data(), exp.size());
 
-  iow(rig, 0x7700, 0xC4);  // would be bank 8 under Yarek — must stay bank 0
+  iow(rig, 0x7E00, 0xC4);  // would be bank 8 under Yarek — must stay bank 0
   wr(rig, 0x4000, 0x44);
   EXPECT_EQ(exp[0x0000], 0x44) << "≤512K expansions use only data bits 3-5";
 }
@@ -551,14 +569,14 @@ TEST(Memory, FastSeamRomSelectAndYarek) {
   EXPECT_EQ(mem_fast_read(&rig.dev, 0xC500), 0x20);
   EXPECT_EQ(mem_peek_cpu(&rig.dev, 0xC500), 0x20);
 
-  // Yarek extended banks ride the write ADDRESS (inverted A13..A11): the same
+  // Yarek extended banks ride the write ADDRESS (inverted A10..A8): the same
   // data byte through a different port lands in a different 64K bank. ext=1
   // → bank 8, which the 1 MB expansion actually holds (ext=7 → bank 56 would
   // fall back to bank 0 and prove nothing).
   mem_fast_io_write(&rig.dev, 0x7F00, 0xC2);  // ext = ~111 = 0 → bank 0
   const uint8_t bank0 = mem_fast_read(&rig.dev, 0x4000);
   EXPECT_EQ(bank0, mem_peek_cpu(&rig.dev, 0x4000));
-  mem_fast_io_write(&rig.dev, 0x3000, 0xC2);  // A13..A11=110 → ext 1 → bank 8
+  mem_fast_io_write(&rig.dev, 0x7E00, 0xC2);  // A10..A8=110 → ext 1 → bank 8
   const uint8_t bank8 = mem_fast_read(&rig.dev, 0x4000);
   EXPECT_NE(bank0, bank8) << "Yarek bits must select a different 64K bank";
   EXPECT_EQ(mem_fast_read(&rig.dev, 0x4000), mem_peek_cpu(&rig.dev, 0x4000));
@@ -579,7 +597,7 @@ TEST(Memory, FastIoWriteDecodeMatchesBusDecode) {
   } writes[] = {
       {0x7F00, 0x8C},  // fn2: both ROMs off
       {0x7F00, 0xC5},  // PAL config 5 (A15 low, A13 high → ext 0)
-      {0x1800, 0xC2},  // PAL via a non-canonical A15-low port (Yarek ext=4)
+      {0x1800, 0xC2},  // PAL via a non-canonical A15-low port (Yarek ext=7)
       {0xDF00, 0x07},  // ROM select (A13 low)
       {0x4000, 0x85},  // fn2 via the low fn2 port
       {0x0000, 0xC7},  // PAL, Yarek ext=7
@@ -1347,6 +1365,39 @@ TEST(Memory, SlotSourceNamesCartridgeBanksOnAPlus) {
   EXPECT_EQ(mem_slot_source(&rig.dev, 3).number, 1);  // boot: BASIC bank
   mem_fast_io_write(&rig.dev, 0xDF00, 7);             // AMSDOS -> bank 3
   EXPECT_EQ(mem_slot_source(&rig.dev, 3).number, 3);
+}
+
+// A ROM board fitted for the selected number answers over the cartridge page
+// of the same number, in every view and both execution shapes; every other
+// number keeps its cartridge page.
+TEST(Memory, ExpansionRomWinsOverPlusCartridgePage) {
+  MemRig rig;
+  make_mem(rig);
+  std::vector<uint8_t> cart(4 * 0x4000);
+  for (size_t i = 0; i < cart.size(); ++i)
+    cart[i] = static_cast<uint8_t>(0xB0 + (i >> 14));
+  mem_load_cartridge(&rig.dev, cart.data(), cart.size());
+  const std::vector<uint8_t> board(0x4000, 0x66);
+  mem_attach_rom(&rig.dev, 6, board.data());
+  const auto expect_upper = [&rig](uint8_t n, uint8_t byte) {
+    SCOPED_TRACE(static_cast<int>(n));
+    iow(rig, 0xDF00, n);
+    EXPECT_EQ(rd(rig, 0xC010), byte);
+    EXPECT_EQ(mem_fast_read(&rig.dev, 0xC010), byte);
+    EXPECT_EQ(mem_peek_cpu(&rig.dev, 0xC010), byte);
+    uint8_t range = 0;
+    mem_peek_cpu_range(&rig.dev, 0xC010, &range, 1);
+    EXPECT_EQ(range, byte);
+    EXPECT_EQ(mem_upper_rom(&rig.dev, n)[0x10], byte);
+  };
+  expect_upper(6, 0x66);
+  EXPECT_EQ(mem_slot_source(&rig.dev, 3).kind, MEM_SLOT_UPPER_ROM);
+  EXPECT_EQ(mem_slot_source(&rig.dev, 3).number, 6);
+  expect_upper(7, 0xB3);
+  EXPECT_EQ(mem_slot_source(&rig.dev, 3).kind, MEM_SLOT_CART);
+  expect_upper(0, 0xB1);
+  mem_attach_rom(&rig.dev, 6, nullptr);
+  expect_upper(6, 0xB1);
 }
 
 // ---- PicoGX .xpr carts: the block switch (docs/hardware/picogx.md §6,

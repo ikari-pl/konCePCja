@@ -5,12 +5,17 @@
 
 #include "slotshandler.h"
 
+#ifdef KONCPC_ULTRA
+#include "ultra_ports.h"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -21,6 +26,7 @@
 #include <vector>
 
 #include "cartridge.h"
+#include "disc_save.h"
 #include "errors.h"
 #include "fileutils.h"
 #include "flux_ingest.h"
@@ -36,6 +42,7 @@
 #include "ipf.h"
 #include "koncepcja.h"
 #include "log.h"
+#include "session_recording.h"
 #include "stringutils.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
@@ -98,8 +105,7 @@ file_loader files_loader_list[] = {
      },
      [](FILE* file) -> int { return ipf_load(file, &driveB); }},
 
-    // Native flux containers (drive-A only — the FDC's flux capture is
-    // side-0/drive-A-only). They carry no legacy t_drive sector view; the
+    // Native side-0 flux containers carry no legacy t_drive sector view. The
     // flux itself is transcoded to SCP by flux::to_scp in the mirror branch
     // below, so the loader is a validated no-op that just lets dispatch
     // reach that branch.
@@ -107,10 +113,16 @@ file_loader files_loader_list[] = {
      [](FILE*) -> int { return 0; }},
     {DRIVE::DSK_A, ".hfe", [](const std::string&) -> int { return 0; },
      [](FILE*) -> int { return 0; }},
+    {DRIVE::DSK_B, ".scp", [](const std::string&) -> int { return 0; },
+     [](FILE*) -> int { return 0; }},
+    {DRIVE::DSK_B, ".hfe", [](const std::string&) -> int { return 0; },
+     [](FILE*) -> int { return 0; }},
     {DRIVE::DSK_A, ".a2r", [](const std::string&) -> int { return 0; },
      [](FILE*) -> int { return 0; }},
 
-    {DRIVE::SNAPSHOT, ".sna", &snapshot_load, &snapshot_load},
+    {DRIVE::SNAPSHOT, ".sna",
+     [](const std::string& filename) -> int { return snapshot_load(filename); },
+     [](FILE* file) -> int { return snapshot_load(file); }},
 
     {DRIVE::TAPE, ".cdt", &tape_insert, &tape_insert},
 
@@ -168,19 +180,8 @@ void fillSlots(std::vector<std::string> slot_list, t_CPC& CPC) {
     std::string const fullpath =
         stringutils::trim(arg, '"');       // remove quotes if arguments quoted
     if (fullpath.length() <= 5) continue;  // minimum for a valid filename
-    std::string extension =
-        stringutils::lower(fullpath.substr(fullpath.length() - 4));
-
-    if (extension == ".zip") {  // classify by the first relevant entry inside
-      zip::t_zip_info zip_info;
-      zip_info.filename = fullpath;
-      zip_info.extensions = zip::kAllSupportedZipMediaExtensions;
-      if (zip::dir(&zip_info)) {
-        continue;  // error or nothing relevant found
-      }
-      const std::string& filename = zip_info.filesOffsets[0].first;
-      extension = stringutils::lower(filename.substr(filename.length() - 4));
-    }
+    std::string const extension = media_extension(fullpath);
+    if (extension.empty()) continue;
 
     for (auto& target : targets) {
       if (target.filled ||
@@ -195,6 +196,12 @@ void fillSlots(std::vector<std::string> slot_list, t_CPC& CPC) {
       break;
     }
   }
+}
+
+bool slot_list_has_cartridge(const std::vector<std::string>& slot_list) {
+  t_CPC slots;
+  fillSlots(slot_list, slots);
+  return !slots.cartridge.file.empty();
 }
 
 void loadSlots() {
@@ -296,8 +303,10 @@ std::string serializeDiskFormat(const t_disk_format& format) {
 }
 
 int snapshot_save(const std::string& filename) {
-  if (subcycle::Machine* m = subcycle_bridge_machine())
-    return snapshot_save_machine(*m, filename);
+  if (subcycle::Machine* m = subcycle_bridge_machine()) {
+    const Z80Regs regs = subcycle_bridge_settled_regs();
+    return snapshot_save_machine(*m, filename, &regs);
+  }
   return ERR_SNA_WRITE;  // machine not up yet: nothing to save
 }
 
@@ -407,6 +416,9 @@ bool read_exact(FILE* pfile, byte* dst, size_t size) {
   return fread(dst, size, 1, pfile) == 1;
 }
 
+// Bytes in a sector of size code N. The FDC takes every code above 7 as 8.
+dword dsk_size_from_code(byte code) { return 0x80u << std::min<int>(code, 8); }
+
 // Parses one "Track-Info" block (header + sector table + data) into `track`.
 // Standard images give every sector the same size and every track the same
 // data length (`track_size`); extended images store per-sector sizes in the
@@ -433,25 +445,49 @@ int dsk_load_track(FILE* pfile, t_track& track, dword track_size, bool extended,
     return ERR_DSK_SECTORS;
   }
 
+  if (!extended && sectors > 0 && header[0x14] > 7) {
+    LOG_ERROR("DSK track with sector size code "
+              << static_cast<int>(header[0x14]) << ", expected 7 or less");
+    return ERR_DSK_INVALID;
+  }
+  const dword standard_size =
+      sectors > 0 ? dsk_size_from_code(header[0x14]) : 0;
+
+  // Where a sector's data starts in the track. The sector table can add up to
+  // more than the track holds, so a sector past the end starts at the end.
+  dword starts[DSK_SECTORMAX] = {};
+  // The disc tools read a whole sector of the size its ID names (the M4 board
+  // 512 bytes) from any of the stored copies, and an image may store less than
+  // that: the buffer covers a read from the end of every sector.
+  dword alloc = track_size;
+  dword start = 0;
+  const byte* info = header + 0x18;
+  for (dword sector = 0; sector < sectors; sector++, info += 8) {
+    dword const stored_size =
+        extended ? (info[6] + (info[7] << 8)) : standard_size;
+    dword const read_size = std::max(dword{512}, dsk_size_from_code(info[3]));
+    starts[sector] = start;
+    alloc = std::max(alloc, start + stored_size + read_size);
+    start = std::min(start + stored_size, track_size);
+  }
+
   track.sectors = sectors;
   track.size = track_size;
-  track.data = new byte[track_size];  // sector data lives in one buffer
+  track.data = new byte[alloc]();  // sector data lives in one buffer
 
-  const dword standard_size = 0x80 << header[0x14];
-  const byte* info = header + 0x18;
-  byte* sector_data = track.data;
+  info = header + 0x18;
   for (dword sector = 0; sector < sectors; sector++, info += 8) {
     t_sector& s = track.sector[sector];
     memcpy(s.CHRN, info, 4);       // C, H, R, N
     memcpy(s.flags, info + 4, 2);  // ST1 & ST2
-    dword const real_size = extended ? (0x80 << info[3]) : standard_size;
+    dword const real_size =
+        extended ? dsk_size_from_code(info[3]) : standard_size;
     dword const stored_size =
         extended ? (info[6] + (info[7] << 8)) : standard_size;
     // NOLINTNEXTLINE(readability-suspicious-call-argument): argument order
     // verified correct
     s.setSizes(real_size, stored_size);
-    s.setData(sector_data);
-    sector_data += stored_size;
+    s.setData(track.data + starts[sector]);
     LOG_DEBUG("Sector " << sector << " size: " << stored_size << " real size: "
                         << real_size << " CHRN: " << chrn_to_string(s.CHRN));
   }
@@ -486,11 +522,15 @@ int dsk_parse(FILE* pfile, t_drive* drive) {
       std::min<unsigned int>(drive->tracks, DSK_TRACKMAX);  // limit to maximum
 
   LOG_DEBUG("with " << drive->tracks << " tracks");
+  if (drive->tracks == 0) {
+    LOG_ERROR("DSK header has no tracks");
+    return ERR_DSK_INVALID;
+  }
 
   drive->sides = extended ? (dsk_header[0x31] & 3) : dsk_header[0x31];
-  if (drive->sides > DSK_SIDEMAX) {
-    LOG_ERROR("DSK header has " << drive->sides << " sides, expected "
-                                << DSK_SIDEMAX << " or less");
+  if (drive->sides < 1 || drive->sides > DSK_SIDEMAX) {
+    LOG_ERROR("DSK header has " << drive->sides << " sides, expected 1 to "
+                                << DSK_SIDEMAX);
     return ERR_DSK_SIDES;
   }
   LOG_DEBUG("with " << drive->sides << " sides");
@@ -504,6 +544,11 @@ int dsk_parse(FILE* pfile, t_drive* drive) {
   // per-track lengths (in 256-byte units, header included) follow at 0x34.
   const dword standard_track_size = dsk_header[0x32] + (dsk_header[0x33] << 8);
   const byte* track_size_table = dsk_header + 0x34;
+  if (!extended && standard_track_size < 0x100) {
+    LOG_ERROR("DSK track size " << standard_track_size
+                                << " is smaller than its own header");
+    return ERR_DSK_INVALID;
+  }
 
   for (dword track = 0; track < drive->tracks; track++) {
     for (dword side = 0; side <= drive->sides; side++) {
@@ -526,11 +571,26 @@ int dsk_parse(FILE* pfile, t_drive* drive) {
   return 0;
 }
 
+// Parses into a drive of its own first, so that the caller's keeps its disc
+// when the image is refused, and gives up all its tracks when it is not.
+int dsk_replace(FILE* pfile, t_drive* drive) {
+  auto parsed = std::make_unique<t_drive>();
+  int const rc = dsk_parse(pfile, parsed.get());
+  if (rc != 0) {
+    dsk_eject_host(parsed.get());
+    return rc;
+  }
+  parsed->current_track = drive->current_track;
+  dsk_eject_host(drive);
+  *drive = *parsed;  // the track buffers move along
+  return 0;
+}
+
 }  // namespace
 
 int dsk_load(FILE* pfile, t_drive* drive) {
   LOG_DEBUG("Loading disk");
-  int const rc = dsk_parse(pfile, drive);
+  int const rc = dsk_replace(pfile, drive);
   if (rc != 0) dsk_eject(drive);
   return rc;
 }
@@ -575,23 +635,13 @@ int dsk_load_bytes(const uint8_t* data, size_t len, t_drive* drive) {
     return ERR_DSK_INVALID;
   }
 
-  // Parse into a scratch drive so a failed parse cannot empty the caller's
-  // existing host view (pull used to eject-then-parse).
-  auto parsed = std::make_unique<t_drive>();
-  int const rc = dsk_parse(pfile, parsed.get());
-  const bool closed = fclose(pfile) == 0;
+  int const rc = dsk_replace(pfile, drive);
+  fclose(pfile);
   if (!named.empty()) {
     std::error_code ec;
     std::filesystem::remove(named, ec);
   }
-  if (rc != 0 || !closed) {
-    dsk_eject_host(parsed.get());
-    return rc != 0 ? rc : ERR_DSK_INVALID;
-  }
-  dsk_eject_host(drive);
-  *drive = *parsed;
-  *parsed = t_drive{};  // ownership of track buffers moved to *drive
-  return 0;
+  return rc;
 }
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): external API consumed by other
@@ -658,17 +708,7 @@ int dsk_save(const std::string& filename, t_drive* drive) {
   const int status = dsk_to_bytes(drive, bytes);
   if (status != 0) return status;
 
-  FILE* pfile = fopen(filename.c_str(), "wb");
-  if (pfile == nullptr) {
-    LOG_ERROR("Error while opening the file '"
-              << filename << "' for write: " << strerror(errno));
-    return ERR_DSK_WRITE;
-  }
-  const bool wrote =
-      fwrite(bytes.data(), 1, bytes.size(), pfile) == bytes.size();
-  const bool flushed = fflush(pfile) == 0;
-  const bool closed = fclose(pfile) == 0;
-  if (!wrote || !flushed || !closed) {
+  if (!disc_replace_file(filename, bytes)) {
     LOG_ERROR("Error while writing to the file '" << filename << "'");
     return ERR_DSK_WRITE;
   }
@@ -759,6 +799,7 @@ void plus_chunk_build(subcycle::Machine& m, uint8_t* p) {
   const uint8_t rmr2 = mem_cart_rmr2(m.memory());
   p[ASIC_PLUS_CHUNK_RMR2] =
       asic_page_on(m.asic()) ? static_cast<uint8_t>(rmr2 | 0x18) : rmr2;
+  p[ASIC_PLUS_CHUNK_RMR2_WINAPE] = p[ASIC_PLUS_CHUNK_RMR2];
 }
 
 // Apply a "CPC+" chunk payload: the ASIC state, then RMR2 replayed through
@@ -766,27 +807,200 @@ void plus_chunk_build(subcycle::Machine& m, uint8_t* p) {
 // saved lock state.
 void plus_chunk_apply(subcycle::Machine& m, const uint8_t* p) {
   asic_plus_chunk_load(m.asic(), p);  // leaves the ASIC unlocked
-  if ((p[ASIC_PLUS_CHUNK_RMR2] & 0xE0) == 0xA0)
-    m.io_write(0x7F00, p[ASIC_PLUS_CHUNK_RMR2]);
+  if (const uint8_t rmr2 = asic_plus_chunk_rmr2(p); rmr2 != 0)
+    m.io_write(0x7F00, rmr2);
   asic_set_locked(m.asic(), p[ASIC_PLUS_CHUNK_UNLOCKED] == 0);
+}
+
+// The register page of a Plus just switched on: no sprites, no split, no
+// raster interrupt. A reset keeps it, and a file from a plain CPC says nothing
+// about it.
+void plus_page_clear(subcycle::Machine& m) {
+  uint8_t p[ASIC_PLUS_CHUNK_SIZE] = {};
+  p[ASIC_PLUS_CHUNK_IVR] = 1;  // powers up with bit 0 set
+  asic_plus_chunk_load(m.asic(), p);
+  asic_set_locked(m.asic(), 1);
+}
+
+// The machine types of the SNA format: 0-2 as ours, 3 unknown, 4 the 6128
+// Plus, 5 the 464 Plus, 6 the GX4000. konCePCja up to 6.11 wrote 3 for the
+// Plus.
+constexpr byte kSna6128Plus = 4;
+byte sna_type_of_model(unsigned int model) {
+  return model == 3 ? kSna6128Plus : static_cast<byte>(model);
+}
+unsigned int model_of_sna_type(byte type) {
+  return type >= 3 && type <= 6 ? 3 : type;
+}
+
+constexpr size_t kSnaBank = 0x10000;  // what one memory chunk unpacks to
+
+// The 64K bank the chunk `id` holds: "MEM0" the base RAM, "MEM1"-"MEM8" and
+// "MX09"-"MX40" (hexadecimal) the expansion. -1: not a memory chunk.
+int sna_memory_bank(const std::string& id) {
+  if (id.compare(0, 3, "MEM") == 0)
+    return id[3] >= '0' && id[3] <= '8' ? id[3] - '0' : -1;
+  if (id.compare(0, 2, "MX") != 0) return -1;
+  const std::string_view hex = "0123456789ABCDEF";
+  const size_t hi = hex.find(id[2]);
+  const size_t lo = hex.find(id[3]);
+  if (hi == std::string_view::npos || lo == std::string_view::npos) return -1;
+  const int bank = static_cast<int>((hi * 16) + lo);
+  return bank >= 0x09 && bank <= 0x40 ? bank : -1;
+}
+
+// Unpacks a memory chunk into the kSnaBank bytes at `out`. One of exactly that
+// size is not packed. In the others E5 n b stands for n times b, and E5 00 for
+// one E5. False unless it comes to exactly one bank.
+bool sna_unpack_bank(const std::vector<uint8_t>& in, uint8_t* out) {
+  if (in.size() == kSnaBank) {
+    std::memcpy(out, in.data(), kSnaBank);
+    return true;
+  }
+  size_t at = 0, to = 0;
+  while (at < in.size()) {
+    size_t count = 1;
+    uint8_t value = in[at++];
+    if (value == 0xE5) {
+      if (at == in.size()) return false;
+      if (in[at] == 0) {
+        ++at;
+      } else {
+        if (in.size() - at < 2) return false;
+        count = in[at];
+        value = in[at + 1];
+        at += 2;
+      }
+    }
+    if (count > kSnaBank - to) return false;
+    std::memset(out + to, value, count);
+    to += count;
+  }
+  return to == kSnaBank;
+}
+
+// What a snapshot holds after its header.
+struct SnaBody {
+  std::vector<uint8_t> ram;   // from physical address 0
+  std::vector<uint8_t> kcdv;  // the KCDV chunk; empty: none
+  std::vector<uint8_t> plus;  // the CPC+ chunk; empty: none
+};
+
+// Reads the RAM dump and the chunks after it (SNA v3: 4-char id, 32-bit LE
+// length, data). KCDV (zakcpc): konCePCja's whole-board device state - exact,
+// preferred. "CPC+": the standard Plus chunk (cpcwiki SNA format; what other
+// emulators write) - applied when there is no usable KCDV. The memory chunks
+// go over the dump, which may be empty when they hold all of the RAM. Unknown
+// chunks are skipped. A CPC+ chunk is read only when its length is the
+// standard one, and no chunk is ever read past the end of the file.
+int sna_read_body(const t_SNA_header& sh, size_t machine_ram, FILE* pfile,
+                  SnaBody& body) {
+  size_t const snap_kb = (sh.ram_size[0] + (sh.ram_size[1] * 256)) & ~0x3fu;
+  if (snap_kb * 1024 > machine_ram) {
+    LOG_ERROR("snapshot: " << snap_kb << "K dump exceeds the machine's RAM");
+    return ERR_SNA_SIZE;
+  }
+  body.ram.resize(snap_kb * 1024);
+  if (snap_kb != 0 && fread(body.ram.data(), body.ram.size(), 1, pfile) != 1)
+    return ERR_SNA_INVALID;
+  bool base_ram = snap_kb != 0;
+
+  uint64_t left = 0;
+  {
+    const long here = ftell(pfile);
+    if (here >= 0 && fseek(pfile, 0, SEEK_END) == 0) {
+      const long end = ftell(pfile);
+      if (end > here) left = static_cast<uint64_t>(end - here);
+    }
+    if (here < 0 || fseek(pfile, here, SEEK_SET) != 0) left = 0;
+  }
+  while (left >= 8) {
+    uint8_t ch[8];
+    if (fread(ch, 8, 1, pfile) != 1) break;
+    left -= 8;
+    const uint32_t len = static_cast<uint32_t>(ch[4]) |
+                         (static_cast<uint32_t>(ch[5]) << 8) |
+                         (static_cast<uint32_t>(ch[6]) << 16) |
+                         (static_cast<uint32_t>(ch[7]) << 24);
+    const std::string id(reinterpret_cast<const char*>(ch), 4);
+    const int bank = sna_memory_bank(id);
+    if (len > left) {
+      LOG_ERROR("snapshot: chunk \"" << id << "\" (" << len
+                                     << " bytes) runs past the end of the "
+                                        "file - ignored");
+      if (bank >= 0) return ERR_SNA_INVALID;  // RAM is missing
+      break;
+    }
+    std::vector<uint8_t> packed;
+    std::vector<uint8_t>* want = nullptr;
+    if (bank >= 0) {
+      if ((static_cast<size_t>(bank) + 1) * kSnaBank > machine_ram) {
+        LOG_ERROR("snapshot: chunk \"" << id << "\" exceeds the machine's RAM");
+        return ERR_SNA_SIZE;
+      }
+      want = &packed;
+    } else if (id == "KCDV") {
+      want = &body.kcdv;  // its size varies; load_devices checks every record
+    } else if (id == "CPC+") {
+      if (len == ASIC_PLUS_CHUNK_SIZE) {
+        want = &body.plus;
+      } else {
+        LOG_ERROR("snapshot: CPC+ chunk is " << len << " bytes, not "
+                                             << ASIC_PLUS_CHUNK_SIZE
+                                             << " - ignored");
+      }
+    }
+    if (want != nullptr) {
+      want->resize(len);
+      if (len != 0 && fread(want->data(), len, 1, pfile) != 1) {
+        want->clear();
+        if (bank >= 0) return ERR_SNA_INVALID;
+        break;
+      }
+    } else if (fseek(pfile, static_cast<long>(len), SEEK_CUR) != 0) {
+      break;  // len <= the bytes left, which ftell measured as a long
+    }
+    left -= len;
+    if (bank >= 0) {
+      const size_t from = static_cast<size_t>(bank) * kSnaBank;
+      if (body.ram.size() < from + kSnaBank) body.ram.resize(from + kSnaBank);
+      if (!sna_unpack_bank(packed, body.ram.data() + from)) {
+        LOG_ERROR("snapshot: chunk \"" << id << "\" is damaged");
+        return ERR_SNA_INVALID;
+      }
+      if (bank == 0) base_ram = true;
+    }
+  }
+  if (!base_ram) {
+    LOG_ERROR("snapshot: it holds neither a RAM dump nor a MEM0 chunk");
+    return ERR_SNA_INVALID;
+  }
+  return 0;
 }
 
 }  // namespace
 
-int snapshot_load_machine(subcycle::Machine& m, FILE* pfile) {
+int snapshot_load_machine(subcycle::Machine& m, FILE* pfile,
+                          SnapshotSiliconDisc silicon_disc) {
   t_SNA_header sh{};
   if (fread(&sh, sizeof(sh), 1, pfile) != 1) return ERR_SNA_INVALID;
   if (memcmp(sh.id, "MV - SNA", 8) != 0) return ERR_SNA_INVALID;
-  size_t const snap_kb = (sh.ram_size[0] + (sh.ram_size[1] * 256)) & ~0x3fu;
-  if (snap_kb == 0) return ERR_SNA_SIZE;
-  if (snap_kb * 1024 > m.ram_size()) {
-    LOG_ERROR("snapshot: " << snap_kb << "K dump exceeds the machine's RAM");
-    return ERR_SNA_SIZE;
+  SnaBody body;
+  if (const int rc = sna_read_body(sh, m.ram_size(), pfile, body); rc != 0)
+    return rc;
+  const std::vector<uint8_t>& ram = body.ram;
+  const std::vector<uint8_t>& kcdv = body.kcdv;
+  const std::vector<uint8_t>& plus = body.plus;
+
+  // Kept, the disc still has what programs saved on it since the snapshot.
+  std::vector<uint8_t> silicon;
+  if (silicon_disc == SnapshotSiliconDisc::Keep && m.silicon_disc_enabled()) {
+    silicon.resize(subcycle::Machine::kSiliconSize);
+    m.silicon_disc_save(silicon.data(), silicon.size());
   }
-  std::vector<uint8_t> ram(snap_kb * 1024);
-  if (fread(ram.data(), ram.size(), 1, pfile) != 1) return ERR_SNA_INVALID;
 
   m.reset();
+  if (asic_vid_active(m.asic()) != 0) plus_page_clear(m);
   for (size_t i = 0; i < ram.size(); i++) m.ram_write(i, ram[i]);
 
   Z80Regs r = m.regs();
@@ -836,82 +1050,30 @@ int snapshot_load_machine(subcycle::Machine& m, FILE* pfile) {
   for (int n = 0; n < 16; n++)
     m.psg_poke(static_cast<uint8_t>(n), sh.psg_registers[n]);
   m.psg_select(sh.psg_reg_select);
+  // The header has no place for the envelope's progress.
+  psg_restart_env(m.psg());
 
   if (sh.version > 2) {
     fdc_poke_mechanics(m.fdc(), sh.fdc_motor, sh.drvA_current_track,
                        sh.drvB_current_track);
     printer_poke_latch(m.printer(), sh.printer_data);
-    psg_poke_env(m.psg(), sh.psg_env_step, sh.psg_env_direction);
     crtc_restore_v3(
         m.crtc(),
         static_cast<uint16_t>(sh.crtc_addr[0] + (sh.crtc_addr[1] * 256)),
         static_cast<uint16_t>(sh.crtc_scanline[0] +
                               (sh.crtc_scanline[1] * 256)),
         sh.crtc_char_count[0], sh.crtc_line_count, sh.crtc_raster_count,
-        sh.crtc_hsw_count, sh.crtc_vsw_count, sh.crtc_flags[0]);
+        sh.crtc_hsw_count, sh.crtc_vsw_count, sh.crtc_flags[0],
+        sh.crtc_vt_adjust_count);
     ga_poke_counters(m.gate_array(), sh.ga_int_delay, sh.ga_sl_count,
                      sh.z80_int_pending);
   }
 
-  // Chunks after the RAM dump (SNA v3: 4-char id, 32-bit LE length, data).
-  // KCDV (zakcpc): konCePCja's whole-board device state - exact, preferred.
-  // "CPC+": the standard Plus chunk (cpcwiki SNA format; what other
-  // emulators write) - applied when there is no usable KCDV.  Unknown chunks
-  // are skipped; a file without either loads as before.  A CPC+ chunk is
-  // read only when its length is the standard one, and no chunk is ever
-  // read past the end of the file.
-  std::vector<uint8_t> kcdv, plus;
-  uint64_t left = 0;
-  {
-    const long here = ftell(pfile);
-    if (here >= 0 && fseek(pfile, 0, SEEK_END) == 0) {
-      const long end = ftell(pfile);
-      if (end > here) left = static_cast<uint64_t>(end - here);
-    }
-    if (here < 0 || fseek(pfile, here, SEEK_SET) != 0) left = 0;
-  }
-  while (left >= 8) {
-    uint8_t ch[8];
-    if (fread(ch, 8, 1, pfile) != 1) break;
-    left -= 8;
-    const uint32_t len = static_cast<uint32_t>(ch[4]) |
-                         (static_cast<uint32_t>(ch[5]) << 8) |
-                         (static_cast<uint32_t>(ch[6]) << 16) |
-                         (static_cast<uint32_t>(ch[7]) << 24);
-    const std::string id(reinterpret_cast<const char*>(ch), 4);
-    if (len > left) {
-      LOG_ERROR("snapshot: chunk \"" << id << "\" (" << len
-                                     << " bytes) runs past the end of the "
-                                        "file - ignored");
-      break;
-    }
-    std::vector<uint8_t>* want = nullptr;
-    if (id == "KCDV") {
-      want = &kcdv;  // its size varies; load_devices checks every record
-    } else if (id == "CPC+") {
-      if (len == ASIC_PLUS_CHUNK_SIZE) {
-        want = &plus;
-      } else {
-        LOG_ERROR("snapshot: CPC+ chunk is " << len << " bytes, not "
-                                             << ASIC_PLUS_CHUNK_SIZE
-                                             << " - ignored");
-      }
-    }
-    if (want != nullptr) {
-      want->resize(len);
-      if (fread(want->data(), len, 1, pfile) != 1) {
-        want->clear();
-        break;
-      }
-    } else if (fseek(pfile, static_cast<long>(len), SEEK_CUR) != 0) {
-      break;  // len <= the bytes left, which ftell measured as a long
-    }
-    left -= len;
-  }
+  const bool same_model = model_of_sna_type(sh.cpc_model) == CPC.model;
   bool board_restored = false;
   if (!kcdv.empty()) {
     std::string why;
-    if (sh.cpc_model != CPC.model) {
+    if (!same_model) {
       LOG_ERROR("snapshot: KCDV chunk is for model "
                 << static_cast<int>(sh.cpc_model) << ", machine is model "
                 << CPC.model << " - ignored");
@@ -921,6 +1083,7 @@ int snapshot_load_machine(subcycle::Machine& m, FILE* pfile) {
       LOG_ERROR("snapshot: KCDV chunk refused (" << why << ")");
     }
   }
+  if (!silicon.empty()) m.silicon_disc_load(silicon.data(), silicon.size());
   if (!board_restored && !plus.empty()) {
     AsicRegs ar{};
     asic_peek(m.asic(), &ar);
@@ -931,7 +1094,16 @@ int snapshot_load_machine(subcycle::Machine& m, FILE* pfile) {
     }
   }
 
-  if (sh.version > 1 && sh.cpc_model != CPC.model) {
+  if (sh.version > 2) {
+    CrtcRegs cr{};
+    crtc_peek(m.crtc(), &cr);
+    // Up to 6.11 konCePCja (KCDV) wrote 0 whatever CRTC it had.
+    if (sh.crtc_type != cr.type && (sh.crtc_type != 0 || kcdv.empty()))
+      LOG_WARNING("snapshot: saved with CRTC type "
+                  << static_cast<int>(sh.crtc_type) << ", machine has type "
+                  << static_cast<int>(cr.type) << " — state loaded as-is");
+  }
+  if (sh.version > 1 && !same_model) {
     LOG_ERROR("snapshot: saved for model " << static_cast<int>(sh.cpc_model)
                                            << ", machine is model " << CPC.model
                                            << " — state loaded as-is");
@@ -942,11 +1114,12 @@ int snapshot_load_machine(subcycle::Machine& m, FILE* pfile) {
   return 0;
 }
 
-int snapshot_save_machine(subcycle::Machine& m, const std::string& filename) {
+int snapshot_save_machine(subcycle::Machine& m, const std::string& filename,
+                          const Z80Regs* header_regs) {
   t_SNA_header sh{};
   memcpy(sh.id, "MV - SNA", sizeof(sh.id));
   sh.version = 3;
-  const Z80Regs r = m.regs();
+  const Z80Regs r = header_regs != nullptr ? *header_regs : m.regs();
   sh.AF[0] = r.af & 0xFF;
   sh.AF[1] = r.af >> 8;
   sh.BC[0] = r.bc & 0xFF;
@@ -999,7 +1172,7 @@ int snapshot_save_machine(subcycle::Machine& m, const std::string& filename) {
   psg_peek(m.psg(), &ps);
   memcpy(sh.psg_registers, ps.reg, 16);
   sh.psg_reg_select = ps.sel;
-  sh.cpc_model = static_cast<byte>(CPC.model);
+  sh.cpc_model = sna_type_of_model(CPC.model);
   FdcRegs fr{};
   fdc_peek(m.fdc(), &fr);
   sh.fdc_motor = fr.motor;
@@ -1008,10 +1181,9 @@ int snapshot_save_machine(subcycle::Machine& m, const std::string& filename) {
   PrinterRegs prt{};
   printer_peek(m.printer(), &prt);
   sh.printer_data = prt.latch;
-  // SNA v3 encodes the CURRENT LEVEL halved into 0..15 (legacy engine writes
-  // AmplitudeEnv >> 1), not the segment step — psg_poke_env decodes the same.
-  sh.psg_env_step = ps.env_level >> 1;
-  sh.psg_env_direction = ps.env_direction;
+  sh.frame_scanline[0] = cr.scanline & 0xFF;
+  sh.frame_scanline[1] = cr.scanline >> 8;
+  sh.crtc_type = cr.type;
   sh.crtc_addr[0] = cr.ma & 0xFF;
   sh.crtc_addr[1] = cr.ma >> 8;
   sh.crtc_scanline[0] = cr.scanline & 0xFF;
@@ -1019,13 +1191,14 @@ int snapshot_save_machine(subcycle::Machine& m, const std::string& filename) {
   sh.crtc_char_count[0] = cr.hcc & 0xFF;
   sh.crtc_line_count = cr.vcc;
   sh.crtc_raster_count = cr.ra;
+  sh.crtc_vt_adjust_count = cr.vta;
   sh.crtc_hsw_count = cr.hsw;
   sh.crtc_vsw_count = cr.vsw;
   {
     dword dwFlags = 0;
     if (cr.vsync) dwFlags |= 1;
     if (cr.hsync) dwFlags |= 2;
-    if (cr.vta) dwFlags |= 0x80;
+    if (cr.in_vta) dwFlags |= 0x80;
     sh.crtc_flags[0] = dwFlags & 0xFF;
     sh.crtc_flags[1] = (dwFlags >> 8) & 0xFF;
   }
@@ -1036,16 +1209,15 @@ int snapshot_save_machine(subcycle::Machine& m, const std::string& filename) {
   sh.ram_size[0] = (ram_bytes / 1024) & 0xFF;
   sh.ram_size[1] = ((ram_bytes / 1024) >> 8) & 0xFF;
 
-  FILE* f = fopen(filename.c_str(), "wb");
-  if (f == nullptr) return ERR_SNA_WRITE;
-  if (fwrite(&sh, sizeof(sh), 1, f) != 1) {
-    fclose(f);
-    return ERR_SNA_WRITE;
-  }
-  std::vector<uint8_t> ram(ram_bytes);
-  for (size_t i = 0; i < ram.size(); i++) ram[i] = m.ram_read(i);
-  int ok = fwrite(ram.data(), ram.size(), 1, f) == 1 ? 0 : ERR_SNA_WRITE;
-  if (ok == 0 && CPC.model == 3) {  // "CPC+": the standard Plus chunk
+  std::vector<uint8_t> file;
+  auto append = [&file](const void* data, size_t size) {
+    const uint8_t* bytes = static_cast<const uint8_t*>(data);
+    file.insert(file.end(), bytes, bytes + size);
+  };
+  append(&sh, sizeof(sh));
+  file.resize(sizeof(sh) + ram_bytes);
+  m.ram_copy(0, file.data() + sizeof(sh), ram_bytes);
+  if (CPC.model == 3) {  // "CPC+": the standard Plus chunk
     uint8_t ch[8 + ASIC_PLUS_CHUNK_SIZE];
     std::memcpy(ch, "CPC+", 4);
     ch[4] = ASIC_PLUS_CHUNK_SIZE & 0xFF;
@@ -1053,9 +1225,9 @@ int snapshot_save_machine(subcycle::Machine& m, const std::string& filename) {
     ch[6] = 0;
     ch[7] = 0;
     plus_chunk_build(m, ch + 8);
-    if (fwrite(ch, sizeof(ch), 1, f) != 1) ok = ERR_SNA_WRITE;
+    append(ch, sizeof(ch));
   }
-  if (ok == 0) {  // KCDV: the board, peripherals that are plugged in only
+  {  // KCDV: the board, peripherals that are plugged in only
     const std::vector<uint8_t> blob = m.save_devices(true);
     const uint32_t len = static_cast<uint32_t>(blob.size());
     const uint8_t ch[8] = {'K',
@@ -1066,30 +1238,68 @@ int snapshot_save_machine(subcycle::Machine& m, const std::string& filename) {
                            static_cast<uint8_t>(len >> 8),
                            static_cast<uint8_t>(len >> 16),
                            static_cast<uint8_t>(len >> 24)};
-    if (fwrite(ch, 8, 1, f) != 1 || fwrite(blob.data(), blob.size(), 1, f) != 1)
-      ok = ERR_SNA_WRITE;
+    append(ch, sizeof(ch));
+    append(blob.data(), blob.size());
   }
-  if (fclose(f) != 0) return ERR_SNA_WRITE;
-  set_osd_message(ok == 0 ? "Snapshot saved (sub-cycle engine)"
-                          : "Snapshot save FAILED");
-  return ok;
+  const bool saved = disc_replace_file(filename, file);
+  if (!saved) LOG_ERROR("snapshot: cannot write " << filename);
+  set_osd_message(saved ? "Snapshot saved (sub-cycle engine)"
+                        : "Snapshot save FAILED");
+  return saved ? 0 : ERR_SNA_WRITE;
 }
 
-int snapshot_load(FILE* pfile) {
-  if (subcycle::Machine* m = subcycle_bridge_machine())
-    return snapshot_load_machine(*m, pfile);
-  return ERR_SNA_INVALID;  // machine not up yet: nothing to restore into
+int snapshot_load(FILE* pfile, SnapshotSiliconDisc silicon_disc) {
+  subcycle::Machine* const m = subcycle_bridge_machine();
+  // machine not up yet: nothing to restore into
+  if (m == nullptr) return ERR_SNA_INVALID;
+  int const rc = snapshot_load_machine(*m, pfile, silicon_disc);
+#ifdef KONCPC_ULTRA
+  if (rc == 0) subcycle_bridge_disconnect_ultra();
+#endif
+  // Restore is the replay's own load. One that failed changed nothing.
+  if (rc == 0 && silicon_disc == SnapshotSiliconDisc::Keep)
+    session_end_playback();
+  return rc;
 }
 
-int snapshot_load(const std::string& filename) {
+int snapshot_load(const std::string& filename,
+                  SnapshotSiliconDisc silicon_disc) {
   FILE* pfile = fopen(filename.c_str(), "rb");
   if (pfile == nullptr) {
     LOG_ERROR("Error loading snapshot: file not found: '" << filename << "'");
     return ERR_FILE_NOT_FOUND;
   }
-  int const rc = snapshot_load(pfile);
+  int const rc = snapshot_load(pfile, silicon_disc);
   fclose(pfile);
   return rc;
+}
+
+namespace {
+// Runs `load` with the machine held. A snapshot is another program: frontends
+// are told, as of a reset, so that they read again what they show.
+int load_and_announce(const std::function<int()>& load) {
+  return cpc_with_machine_held([&] {
+    int const rc = load();
+    if (rc == 0) cpc_announce_reset({});
+    return rc;
+  });
+}
+}  // namespace
+
+int snapshot_load_alone(const std::string& filename) {
+  return load_and_announce([&] { return snapshot_load(filename); });
+}
+
+int snapshot_save_alone(const std::string& filename) {
+  return cpc_with_machine_held([&] { return snapshot_save(filename); });
+}
+
+namespace {
+int slot_insert(t_slot& slot, const std::string& path);  // defined below
+}  // namespace
+
+int snapshot_insert(const std::string& path) {
+  return load_and_announce([&] { return slot_insert(CPC.snapshot, path); });
 }
 
 int tape_insert(FILE* pfile) {
@@ -1224,13 +1434,33 @@ int cartridge_load(FILE* file) {
   return ERR_FILE_UNSUPPORTED;
 }
 
+bool drive_takes_image(uint8_t unit) {
+#ifdef KONCPC_ULTRA
+  return UltraPorts::accepts_image(unit);
+#else
+  return unit < 2;
+#endif
+}
+
+bool drive_takes_flux(uint8_t unit) {
+  if (!drive_takes_image(unit)) return false;
+  if (unit == 0) return true;
+#ifdef KONCPC_ULTRA
+  const char* b = std::getenv("KONCPC_ULTRA_DRIVE_B");
+  return b && std::string_view(b) == "image";
+#else
+  return false;
+#endif
+}
+
 std::string drive_extensions(const DRIVE drive) {
   switch (drive) {
     case DRIVE::DSK_A:
-      // Flux containers are drive-A-only (side-0/drive-A flux capture).
+      if (!drive_takes_image(0)) return {};
       return ".dsk.ipf.raw.scp.hfe.a2r";
     case DRIVE::DSK_B:
-      return ".dsk.ipf.raw";
+      if (!drive_takes_image(1)) return {};
+      return drive_takes_flux(1) ? ".dsk.ipf.raw.scp.hfe" : ".dsk.ipf.raw";
     case DRIVE::TAPE:
       return ".cdt.voc";
     case DRIVE::SNAPSHOT:
@@ -1240,6 +1470,18 @@ std::string drive_extensions(const DRIVE drive) {
   }
   LOG_ERROR("Unsupported drive type: " << static_cast<int>(drive))
   return "";
+}
+
+std::string media_extension(const std::string& path) {
+  auto const of = [](const std::string& name) {
+    return stringutils::lower(std::filesystem::path(name).extension().string());
+  };
+  if (of(path) != ".zip") return of(path);
+  zip::t_zip_info zip_info;
+  zip_info.filename = path;
+  zip_info.extensions = zip::kAllSupportedZipMediaExtensions;
+  if (zip::dir(&zip_info) || zip_info.filesOffsets.empty()) return ".zip";
+  return of(zip_info.filesOffsets.front().first);
 }
 
 std::string slot_archive_entry(const t_slot& slot) {
@@ -1274,6 +1516,39 @@ std::vector<uint8_t> read_file_bytes(const std::string& path) {
 }
 }  // namespace
 
+namespace {
+// The slots' names are written by whoever loads or ejects (the main loop, the
+// servers' threads) and shown by the UI.
+std::mutex& slot_mutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+void slot_set(t_slot& slot, const t_slot& to) {
+  std::scoped_lock const lock(slot_mutex());
+  slot.file = to.file;
+  slot.zip_index = to.zip_index;
+}
+}  // namespace
+
+t_slot slot_copy(const t_slot& slot) {
+  std::scoped_lock const lock(slot_mutex());
+  return slot;
+}
+
+void slot_clear(t_slot& slot) {
+  std::scoped_lock const lock(slot_mutex());
+  slot.file.clear();
+}
+
+bool slot_rename(t_slot& slot, const std::string& from, const std::string& to) {
+  std::scoped_lock const lock(slot_mutex());
+  if (slot.file != from) return false;
+  slot.file = to;
+  slot.zip_index = 0;
+  return true;
+}
+
 // Still some duplication there... but it cannot really be helped
 namespace {
 
@@ -1294,7 +1569,10 @@ int disc_image_check(DRIVE drive, const std::string& extension, bool from_file,
   int rc = 0;
   if (extension == ".dsk") {
     rc = dsk_load_bytes(bytes.data(), bytes.size(), scratch.get());
-  } else if (drive == DRIVE::DSK_A) {
+  } else if (drive == DRIVE::DSK_A || extension == ".hfe" ||
+             extension == ".scp") {
+    if (drive == DRIVE::DSK_B && !drive_takes_flux(1))
+      return ERR_FILE_UNSUPPORTED;
     scp = flux::to_scp(bytes.data(), bytes.size(), extension);
     if (scp.empty()) rc = ERR_DSK_INVALID;
   } else {
@@ -1310,15 +1588,11 @@ int disc_image_check(DRIVE drive, const std::string& extension, bool from_file,
 namespace {
 // Loads `path` into `slot`, which names it only if it is taken.
 int slot_insert(t_slot& slot, const std::string& path) {
-  std::string const was_file = slot.file;
-  unsigned int const was_zip_index = slot.zip_index;
-  slot.file = path;
-  slot.zip_index = 0;
-  int const rc = file_load(slot);
-  if (rc != 0) {
-    slot.file = was_file;
-    slot.zip_index = was_zip_index;
-  }
+  t_slot incoming = slot_copy(slot);
+  incoming.file = path;
+  incoming.zip_index = 0;
+  int const rc = file_load(incoming);
+  if (rc == 0) slot_set(slot, incoming);
   return rc;
 }
 }  // namespace
@@ -1331,7 +1605,21 @@ int tape_deck_insert(t_slot& slot, const std::string& path) {
   return slot_insert(slot, path);
 }
 
+int disc_insert_next(t_slot& slot) {
+  t_slot next = slot_copy(slot);
+  next.zip_index += 1;  // file_load() wraps it
+  int const rc = file_load(next);
+  if (rc == 0) slot_set(slot, next);
+  return rc;
+}
+
 int file_load(t_slot& slot) {
+  if ((slot.drive == DRIVE::DSK_A && !drive_takes_image(0)) ||
+      (slot.drive == DRIVE::DSK_B && !drive_takes_image(1))) {
+    if (!slot.file.empty())
+      LOG_ERROR("Drive is reserved for Ultra or disabled");
+    return ERR_FILE_UNSUPPORTED;
+  }
   if (slot.file.empty()) {
     // Special casing because this is not an error if called from loadSlots
     LOG_VERBOSE("Ignoring empty filename passed to file_load.")
@@ -1398,7 +1686,12 @@ int file_load(t_slot& slot) {
     // and for the machine.
     std::vector<uint8_t> disc_bytes;
     std::vector<uint8_t> disc_scp;
+    // Before the read: the disc in the drive may be this same file, and its
+    // unsaved writes reach it only when it leaves the drive.
+    uint64_t const saves_seen = subcycle_bridge_disc_saves();
+    DiscFileStamp as_read;
     if (slot.drive == DRIVE::DSK_A || slot.drive == DRIVE::DSK_B) {
+      if (subcycle_bridge_active()) as_read = disc_file_stamp(slot.file);
       disc_bytes = slot_bytes();
       int const refused =
           disc_image_check(slot.drive, extension, zip_inner.empty(), slot.file,
@@ -1414,10 +1707,15 @@ int file_load(t_slot& slot) {
     int ret = file ? loader.load_from_file(file)
                    : loader.load_from_filename(slot.file);
     if (file) fclose(file);
-    // The tape loaders read and check the whole file before they touch the
-    // deck: a tape that is refused leaves the one there, and is no change.
-    if (ret != 0 && slot.drive == DRIVE::TAPE) {
-      LOG_ERROR("Refused " << slot.file << ": the deck keeps its tape");
+    // The tape and cartridge loaders read and check the whole file before they
+    // touch the deck or the port: one that is refused leaves what is there,
+    // and is no change.
+    if (ret != 0 &&
+        (slot.drive == DRIVE::TAPE || slot.drive == DRIVE::CARTRIDGE)) {
+      LOG_ERROR("Refused " << slot.file << ": the "
+                           << (slot.drive == DRIVE::TAPE
+                                   ? "deck keeps its tape"
+                                   : "port keeps its cartridge"));
       return ret;
     }
     // Whatever the outcome, the drive no longer holds what it held: a zip
@@ -1470,27 +1768,27 @@ int file_load(t_slot& slot) {
       // applies it at the next frame boundary): the bytes the check read.
       const int unit = (slot.drive == DRIVE::DSK_B) ? 1 : 0;
       subcycle_bridge_insert_media(std::move(disc_bytes), false, unit,
-                                   slot.file, zip_inner);
+                                   slot.file, zip_inner, saves_seen, &as_read);
       announce(true);
     } else if (is_flux) {
       // The sub-cycle FDC eats flux: run the raw file bytes through the unified
       // content-sniffing dispatcher (flux::to_scp) into an in-memory SCP
       // capture. For .ipf/.raw the loader above ran ipf_load into driveA (the
       // sector view disc-tools/DSK-export need), and to_scp falls back to that
-      // mirror only for CAPS-encoder IPFs. Flux is drive-A-only (fdc.cpp
-      // sel_media), so drive B keeps the legacy path.
-      if (slot.drive == DRIVE::DSK_A) {
+      // mirror only for CAPS-encoder IPFs. IPF/RAW in B retain the sector view.
+      if (slot.drive == DRIVE::DSK_A || !disc_scp.empty()) {
         // Transcoded by the check above: no flux, no load, and nothing
         // changed.
-        subcycle_bridge_insert_media(std::move(disc_scp), true, 0, slot.file,
-                                     zip_inner);
+        subcycle_bridge_insert_media(
+            std::move(disc_scp), true, slot.drive == DRIVE::DSK_B ? 1 : 0,
+            slot.file, zip_inner, saves_seen, &as_read);
         announce(true);
         return 0;  // flux transcode is the authority: a successful decode is a
                    // successful load even when the sector-view loader
                    // (ipf_load) failed or was stubbed out in a clean build.
       }
       LOG_INFO(
-          "subcycle engine: flux is drive-A-only — IPF/RAW in "
+          "subcycle engine: IPF/RAW in "
           "drive B keeps the host sector view");
       announce(ret == 0);
     } else if (slot.drive == DRIVE::CARTRIDGE) {

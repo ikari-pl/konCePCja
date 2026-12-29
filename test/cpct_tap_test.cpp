@@ -19,6 +19,7 @@
 #include <iterator>
 #include <vector>
 
+#include "file_size_limit.h"
 #include "hw/board.h"
 #include "hw/crtc.h"
 #include "hw/gate_array.h"
@@ -528,6 +529,22 @@ TEST(CpctTap, AFailedWriteLeavesNoPartialTraceOnDisk) {
   EXPECT_FALSE(std::filesystem::exists(tmp.path))
       << "a partial trace was left at " << tmp.path;
 #endif
+}
+
+// ... and a trace that was there before is still there after it.
+TEST(CpctTap, AFailedWriteKeepsTheTraceThatWasThere) {
+  if (!ScopedFileSizeLimit::supported())
+    GTEST_SKIP() << "no way to make a write fail mid-file here";
+  Tap t;
+  TempFile tmp("cpct_tap_test_kept.cpct");
+  std::ofstream(tmp.path, std::ios::binary) << "mine";
+  {
+    ScopedFileSizeLimit const limit(16);
+    ASSERT_TRUE(limit.active());
+    EXPECT_EQ(-1, cpct_tap_write(&t.dev, tmp.path.string().c_str(), 0, 2));
+  }
+  std::ifstream in(tmp.path, std::ios::binary);
+  EXPECT_EQ("mine", std::string(std::istreambuf_iterator<char>(in), {}));
 }
 
 TEST(CpctTap, WriteIncludesMarkersQueuedBehindAnOpenAccess) {

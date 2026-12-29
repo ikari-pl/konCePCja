@@ -43,6 +43,7 @@
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"
 #include "log.h"
+#include "memutils.h"
 #include "slotshandler.h"
 #include "startup_manifest.h"
 #include "subcycle/machine.h"
@@ -94,6 +95,9 @@ bool alone_under_lease(
       lease.restore_run_state();
       return false;
     }
+    // When work() throws: the lease alone would leave the machine paused.
+    auto const restore = [&] { put_back(lease); };
+    memutils::scope_exit<decltype(restore)> const at_exit(restore);
     bool const ran =
         lease.change_alone([&] { work(lease.was_paused()); }, /*timeout_ms=*/0);
     if (ran) {
@@ -141,7 +145,8 @@ constexpr int kBoundaryWaitMs = 50;
 // boundary pass first. With nobody reading, and on a paused machine, it waits
 // for nothing.
 void let_waiting_reads_in() {
-  if (g_gate.waiting() == 0) return;
+  // The runner itself (an `event` command) would wait for its own boundary.
+  if (cpc_in_frame_turn() || g_gate.waiting() == 0) return;
   std::uint64_t const frame = g_gate.frame();
   auto const deadline = std::chrono::steady_clock::now() +
                         std::chrono::milliseconds(kBoundaryWaitMs);
@@ -190,7 +195,8 @@ std::atomic<std::uint64_t> g_writes_at_boundary{0};
 // `change` runs on the runner then, so it must only touch the machine.
 template <typename Change>
 Status written(std::size_t cost, std::size_t writes, Change&& change) {
-  if (g_gate.reading() || !subcycle_bridge_paced()) {
+  // Nor may the runner itself wait here (let_waiting_reads_in()).
+  if (!cpc_in_frame_turn() && (g_gate.reading() || !subcycle_bridge_paced())) {
     Status status = Status::kInternal;
     if (g_gate.at_boundary(
             cost, kBoundaryWaitMs,
@@ -234,6 +240,14 @@ static_assert(kcpc::kRegsSettableMask == kSubcycleRegAll);
 // the frame runner or under a pause lease.
 template <typename Read>
 Status gated(std::size_t cost, Read&& read) {
+  if (cpc_in_frame_turn()) {
+    // The runner itself, for an `event` command: the boundary it would wait
+    // for is the one it is holding up, and nothing else clocks the machine.
+    kcpc::Stamp now;
+    now.frame = g_gate.frame();
+    now.paused = g_emu_paused.load(std::memory_order_acquire);
+    return read(now);
+  }
   Status status = Status::kInternal;
   switch (g_gate.read(
       cost, [&](const kcpc::Stamp& stamp) { status = read(stamp); })) {
@@ -964,6 +978,10 @@ Status kcpc_host_sym_load(std::uint32_t client, std::uint32_t request,
     message = "a path must not be empty or lead out through '..'";
     return Status::kBadPayload;
   }
+  if (const char* why = ipc_symbol_file_refusal(path)) {
+    message = why;
+    return Status::kBadPayload;
+  }
   Symfile const file(path);
   if (!file.readable()) return Status::kNotFound;
   {
@@ -1001,12 +1019,6 @@ Status kcpc_host_frame_copy(std::vector<std::uint8_t>& rgb,
     stamp = taken;
     return Status::kOk;
   };
-  if (cpc_in_frame_turn()) {
-    kcpc::Stamp now;
-    now.frame = g_gate.frame();
-    now.paused = g_emu_paused.load(std::memory_order_acquire);
-    return copy(now);
-  }
   return gated(kBytes, copy);
 }
 
@@ -1019,6 +1031,19 @@ Status kcpc_host_regs_get(kcpc::Stamp& stamp, kcpc::Regs& regs) {
     stamp = taken;
     return Status::kOk;
   });
+}
+
+Status kcpc_host_read_machine(
+    std::size_t cost,
+    const std::function<void(const subcycle::Machine&)>& read) {
+  auto const take = [&read](const kcpc::Stamp&) {
+    subcycle::Machine const* machine = subcycle_bridge_machine();
+    if (machine == nullptr) return Status::kInternal;
+    read(*machine);
+    return Status::kOk;
+  };
+  if (cpc_in_frame_turn()) return take(kcpc::Stamp{});
+  return gated(cost, take);
 }
 
 Status kcpc_host_mem_info(kcpc::MemInfo& info) {
@@ -1419,7 +1444,8 @@ Status kcpc_host_media_insert(std::uint32_t client, std::uint32_t request,
 
 Status kcpc_host_media_eject(std::uint32_t client, std::uint32_t request,
                              std::uint8_t slot_number,
-                             std::uint64_t& generation, std::string& message) {
+                             kcpc::MediaEjected& ejected,
+                             std::string& message) {
   if (!kcpc::media_slot_known(slot_number)) return Status::kBadPayload;
   auto const slot = static_cast<kcpc::MediaSlot>(slot_number);
   if (slot == kcpc::MediaSlot::kCartridge) {
@@ -1439,14 +1465,21 @@ Status kcpc_host_media_eject(std::uint32_t client, std::uint32_t request,
       return Status::kOk;
     }
     bool const drive_a = slot == kcpc::MediaSlot::kDriveA;
+    if (!drive_takes_image(drive_a ? 0 : 1)) {
+      message = "drive is disabled or reserved for hardware";
+      return Status::kBadPayload;
+    }
     dsk_eject(drive_a ? &driveA : &driveB);
     // The machine's half now, before the slot forgets its file: that is
     // where a disc with unsaved writes is written back to.
     subcycle_bridge_apply_pending_media();
-    (drive_a ? CPC.driveA : CPC.driveB).file.clear();
+    slot_clear(drive_a ? CPC.driveA : CPC.driveB);
+    DiscWritesWent went = subcycle_bridge_disc_writes_went(drive_a ? 0 : 1);
+    if (went.unsaved) ejected.flags |= kcpc::kMediaEjectUnsaved;
+    ejected.saved_as = std::move(went.saved_as);
     return Status::kOk;
   });
-  generation = media_generation(static_cast<::MediaSlot>(slot_number));
+  ejected.generation = media_generation(static_cast<::MediaSlot>(slot_number));
   return status;
 }
 
@@ -1475,16 +1508,15 @@ Status kcpc_host_media_info(kcpc::MediaInfo& info) {
     const Device* fdc = machine->fdc();
     std::uint8_t const unit = info.slot;
     if (fdc_media_present_unit(fdc, unit) == 0) return Status::kOk;
-    // What ST3's WP line says: no image the FDC can write to (a flux
-    // dump without an overlay).
+    // Includes read-only flux and the physical drive write policy.
     std::size_t len = 0;
-    if (fdc_media_image_unit(fdc, unit, len) == nullptr) {
+    if (!fdc_media_writable_unit(fdc, unit)) {
       flags |= kcpc::kMediaFlagWriteProtected;
     }
     if (fdc_media_dirty_unit(fdc, unit) != 0) {
       flags |= kcpc::kMediaFlagUnsaved;
     }
-    if (unit == 0 && fdc_media_flux_scp(fdc, len) != nullptr) {
+    if (fdc_media_flux_scp(fdc, len, unit) != nullptr) {
       flags |= kcpc::kMediaFlagFlux;
     }
     return Status::kOk;
@@ -1554,6 +1586,12 @@ Status kcpc_host_snapshot_save(const std::string& path, kcpc::Stamp& stamp,
   std::filesystem::path const target = ipc_mru_canonical_path(path);
   if (std::filesystem::is_directory(target, ec)) {
     message = "the path is a directory";
+    return Status::kBadPayload;
+  }
+  // A pipe would hold the machine paused until somebody read it.
+  if (std::filesystem::exists(target, ec) &&
+      !std::filesystem::is_regular_file(target, ec)) {
+    message = "the path is not a file";
     return Status::kBadPayload;
   }
   if (target.has_parent_path() &&
@@ -1696,6 +1734,8 @@ Status kcpc_host_config_apply(std::uint32_t client, std::uint32_t request,
       return Status::kBusy;
     case IpcRebuildResult::NotIdle:
       return Status::kBusy;
+    case IpcRebuildResult::ShuttingDown:
+      return Status::kShuttingDown;
     case IpcRebuildResult::Failed:
       message = "the machine could not be rebuilt (code " +
                 std::to_string(code) + "); it is left paused";
@@ -1739,16 +1779,20 @@ kcpc::Status kcpc_host_keys_release() {
   return Status::kOk;
 }
 
-kcpc::Status kcpc_host_text(const std::string& text, std::uint32_t& pending,
-                            std::string& message) {
-  std::string error = g_autotype_queue.enqueue(text);
+kcpc::Status kcpc_host_text(const std::string& text, bool replace,
+                            std::uint32_t& pending, std::string& message) {
+  std::string error =
+      g_autotype_queue.enqueue(text, replace, AutoTypeOrigin::kRemote);
   if (!error.empty()) {
     message = std::move(error);
-    return Status::kBadPayload;
+    return message == AutoTypeQueue::kQueueFull ? Status::kBusy
+                                                : Status::kBadPayload;
   }
   pending = static_cast<std::uint32_t>(g_autotype_queue.remaining());
   return Status::kOk;
 }
+
+void kcpc_host_text_release() { g_autotype_queue.release_remote_keys(); }
 
 kcpc::Status kcpc_host_mouse(int dx, int dy, bool set_buttons,
                              std::uint8_t buttons) {
@@ -1821,6 +1865,7 @@ void kcpc_host_start(bool enabled) {
   };
   config.key = &kcpc_host_key;
   config.keys_release = &kcpc_host_keys_release;
+  config.text_release = &kcpc_host_text_release;
   config.text = &kcpc_host_text;
   config.mouse = &kcpc_host_mouse;
   config.input_state = &kcpc_host_input_state;
@@ -1849,8 +1894,8 @@ void kcpc_host_start(bool enabled) {
                                   generation, message);
   };
   config.media_eject = [](const kcpc::Cause& cause, std::uint8_t slot,
-                          std::uint64_t& generation, std::string& message) {
-    return kcpc_host_media_eject(cause.client, cause.request, slot, generation,
+                          kcpc::MediaEjected& ejected, std::string& message) {
+    return kcpc_host_media_eject(cause.client, cause.request, slot, ejected,
                                  message);
   };
   config.media_info = &kcpc_host_media_info;
@@ -1883,14 +1928,17 @@ void kcpc_host_start(bool enabled) {
   media_set_changed_hook(&on_media_changed);
   cpc_set_machine_rebuilt_hook(&on_machine_rebuilt);
   g_gate.reopen();
+  ipc_main_thread_work_begins();
   walker_start();
   g_kcpc_server.start(config);
 }
 
 void kcpc_host_stop() {
   // First the gate, so a reader waiting for a frame boundary answers
-  // SHUTTING_DOWN at once and its thread can be joined.
+  // SHUTTING_DOWN at once and its thread can be joined. The same for one
+  // waiting for this very thread to rebuild the machine.
   g_gate.shut_down();
+  ipc_main_thread_work_ended();
   bool const was_running = g_kcpc_server.running();
   g_kcpc_server.stop();
   // After the server: no reader is left to arm a step. The walk in progress

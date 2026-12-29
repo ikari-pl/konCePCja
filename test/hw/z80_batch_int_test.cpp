@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -266,6 +267,33 @@ TEST(Z80BatchInt, NmiPreservesIff2) {
   run_dual(c);
 }
 
+// An INT accepted right after LD A,I or LD A,R leaves P/V = 0 on an NMOS Z80,
+// although IFF2 was 1; with an instruction in between, or no INT, it reads 1.
+TEST(Z80BatchInt, IntRightAfterLdAIClearsParity) {
+  for (const uint8_t op : {0x57, 0x5F}) {
+    for (const bool irq : {false, true}) {
+      for (const bool gap : {false, true}) {
+        IntCase c;
+        c.name = "LD A,I/R";
+        c.prog = {0xFB, 0xED, op, 0x76};  // EI; LD A,I or R; HALT
+        // LD; EI; NOP; HALT: the INT comes two instructions later
+        if (gap) c.prog = {0xED, op, 0xFB, 0x00, 0x76};
+        c.init = base_init();
+        c.init.im = 1;
+        c.init.i = 0x3F;
+        c.init.iff2 = 1;
+        c.irq = irq;
+        run_dual(c);
+        Z80Regs r{};
+        auto ram = std::make_unique<Ram>();
+        ASSERT_GE(run_batch(c, &r, ram.get()), 0);
+        EXPECT_EQ((r.af & 0x04) != 0, !irq || gap)
+            << "op " << +op << " irq " << irq << " gap " << gap;
+      }
+    }
+  }
+}
+
 // EI shadow: interrupts start disabled; EI enables them but shields exactly
 // one following instruction (INC A) before the acceptance.
 TEST(Z80BatchInt, EiDelayShadowsOneInstruction) {
@@ -364,7 +392,7 @@ TEST(Z80BatchInt, LastClockDecidesEvenIfIntChangesBeforeM1) {
 
       // A v1 snapshot carried padding here. Ignore either saved level
       // and use the incoming pin until the first instruction completes.
-      ASSERT_EQ(saved[0], 2);
+      ASSERT_EQ(saved[0], 3);
       saved[0] = 1;
       cpu.load(cpu.self, saved.data());
       EXPECT_FALSE(z80_batch_will_accept(&cpu, 0));
@@ -427,6 +455,128 @@ TEST(Z80BatchInt, HaltWakeOnInterrupt) {
   c.init.im = 1;
   c.irq = true;
   run_dual(c);
+}
+
+// A debugger that moves PC while the CPU is halted runs from the new address,
+// with interrupts off as well as on; an edit that leaves PC alone does not
+// wake it.
+TEST(Z80BatchInt, NewPcEndsHalt) {
+  for (const bool ei : {false, true}) {
+    for (const bool per_cycle : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "ei " << ei << " cyc " << per_cycle);
+      auto ram = std::make_unique<Ram>();
+      ram->cells[kProg] = 0x76;
+      ram->cells[kIsland] = 0x3C;  // INC A
+      ram->cells[kIsland + 1] = 0x76;
+      ram->cells[0x38] = 0xFB;  // EI; RET
+      ram->cells[0x39] = 0xC9;
+      std::vector<uint8_t> zmem(z80_state_size());
+      Device cpu = z80_init(zmem.data());
+      Z80Regs r = base_init();
+      r.im = 1;
+      r.iff1 = r.iff2 = ei ? 1 : 0;
+      z80_poke(&cpu, &r);
+      const Z80BatchIO io{ram.get(), bmem_read, bmem_write, bio_read,
+                          bio_write};
+      z80_batch_step(&cpu, &io, 0, 0xFF, 1);
+      z80_peek(&cpu, &r);
+      ASSERT_EQ(r.halted, 1);
+      r.bc = 0x1234;
+      z80_poke_regfile(&cpu, &r);
+      EXPECT_EQ(z80_batch_halted(&cpu), 1) << "PC unchanged: still halted";
+      r.pc = kIsland;
+      z80_poke_regfile(&cpu, &r);
+      EXPECT_EQ(z80_batch_halted(&cpu), 0);
+      if (per_cycle) {
+        std::vector<uint8_t> gmem(ga_state_size());
+        IntLine line{ei, false};
+        Board board;
+        board_init(&board);
+        board_add(&board, ga_init(gmem.data()));
+        board_add(&board, iram_device(ram.get()));
+        board_add(&board, int_device(&line));
+        board_add(&board, cpu);
+        for (int i = 0; i < 16; ++i) board_tick(&board);
+        line.irq = false;
+        for (int i = 0; i < 1000; ++i) board_tick(&board);
+      } else {
+        z80_batch_step(&cpu, &io, ei ? 1 : 0, 0xFF, 1);
+        for (int i = 0; i < 8; ++i) z80_batch_step(&cpu, &io, 0, 0xFF, 1);
+      }
+      z80_peek(&cpu, &r);
+      EXPECT_EQ(r.pc, kIsland + 1);
+      EXPECT_EQ(r.af >> 8, 1) << "the first instruction ran, once";
+    }
+  }
+}
+
+// A chain too long for one batch step holds off both interrupts until its
+// instruction has run.
+TEST(Z80BatchInt, ALongPrefixChainHoldsInterruptsOff) {
+  constexpr int kChain = 20;
+  for (const bool nmi : {false, true}) {
+    SCOPED_TRACE(nmi);
+    auto ram = std::make_unique<Ram>();
+    std::fill_n(&ram->cells[kProg], kChain, uint8_t{0xDD});
+    ram->cells[kProg + kChain] = 0x23;  // INC IX
+    std::vector<uint8_t> zmem(z80_state_size());
+    Device cpu = z80_init(zmem.data());
+    Z80Regs r = base_init();
+    r.im = 1;
+    r.iff1 = r.iff2 = 1;
+    z80_poke(&cpu, &r);
+    const uint16_t ix = r.ix;
+    const Z80BatchIO io{ram.get(), bmem_read, bmem_write, bio_read, bio_write};
+    z80_batch_step(&cpu, &io, 0, 0xFF, 1);
+    ASSERT_FALSE(z80_batch_ready(&cpu));
+    if (nmi) z80_batch_nmi(&cpu);
+    const int irq = nmi ? 0 : 1;
+    for (int i = 0; i < kChain && !z80_batch_ready(&cpu); ++i) {
+      EXPECT_FALSE(z80_batch_will_accept(&cpu, irq));
+      z80_batch_step(&cpu, &io, irq, 0xFF, 1);
+    }
+    z80_peek(&cpu, &r);
+    EXPECT_EQ(r.pc, kProg + kChain + 1);
+    EXPECT_EQ(r.ix, static_cast<uint16_t>(ix + 1));
+    EXPECT_TRUE(z80_batch_will_accept(&cpu, irq));
+    z80_batch_step(&cpu, &io, irq, 0xFF, 1);
+    z80_peek(&cpu, &r);
+    EXPECT_EQ(r.pc, nmi ? 0x66 : 0x38);
+  }
+}
+
+// Between a DD/FD prefix and its opcode no instruction has finished: a debugger
+// edit of PC there would run the new address's first opcode with the prefix.
+TEST(Z80BatchInt, APrefixAloneIsNoInstructionBoundary) {
+  for (const uint8_t prefix : {0xDD, 0xFD}) {
+    SCOPED_TRACE(static_cast<int>(prefix));
+    auto ram = std::make_unique<Ram>();
+    ram->cells[kProg] = prefix;
+    ram->cells[kProg + 1] = 0x23;  // INC IX / INC IY
+    const auto init = base_init();
+    std::vector<uint8_t> zmem(z80_state_size());
+    Device cpu = z80_init(zmem.data());
+    Board board;
+    board_init(&board);
+    board_add(&board, iram_device(ram.get()));
+    board_add(&board, cpu);
+    board_reset(&board);
+    z80_poke(&cpu, &init);
+    EXPECT_EQ(z80_at_instruction_boundary(&cpu), 1);
+    Z80Regs r{};
+    bool between = false;
+    for (int i = 0; i < 100 && r.instr_count == 0; ++i) {
+      board.bus.clk.cpu = true;
+      board_tick(&board);
+      z80_peek(&cpu, &r);
+      if (r.instr_count == 0 && r.pc == kProg + 1) {
+        between = true;
+        EXPECT_EQ(z80_at_instruction_boundary(&cpu), 0);
+      }
+    }
+    EXPECT_TRUE(between);
+    EXPECT_EQ(z80_at_instruction_boundary(&cpu), 1);
+  }
 }
 
 // Halted time: with no interrupt ever arriving, the per-cycle engine burns

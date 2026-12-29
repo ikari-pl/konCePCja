@@ -1,10 +1,10 @@
 #include "input_sink.h"
 
 #include "autotype.h"
+#include "keyboard_manager.h"
 
 namespace {
 
-// Today's calls, unchanged.
 class LocalInputSink final : public InputSink {
  public:
   void key(CPCScancode key, bool pressed, bool release_modifiers) override {
@@ -12,13 +12,17 @@ class LocalInputSink final : public InputSink {
   }
   void key_direct(CPCScancode key, bool pressed,
                   bool release_modifiers) override {
-    applyKeypressDirect(key, keyboard_matrix, pressed, release_modifiers);
+    g_keyboard_manager.apply_direct(key, keyboard_matrix, pressed,
+                                    release_modifiers);
   }
   void type_autocmd(const std::string& text) override {
     // Single scan-synced path: the AutoTypeQueue, which the Z80 thread
     // drains in step with the firmware's keyboard scans
     // (speed-independent).
     g_autotype_queue.enqueue_legacy(text);
+  }
+  void type_keys(const std::string& text) override {
+    g_autotype_queue.enqueue(text);
   }
 };
 

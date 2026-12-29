@@ -32,6 +32,9 @@ $(HTML): $(SRC) template.typ i18n.typ web/style.css $(wildcard chapters/*.typ)
 #   site/index.html            — the homepage (../ asset paths rewritten to flat)
 #   site/koncepcja_manual.html — the manual (images inlined as data URIs; needs fonts/)
 #   site/fonts/  site/images/  — assets referenced by the two pages
+#   site/CNAME                 — the custom domain, koncepcja.link
+# The CI deploy (.github/workflows/pages.yml) adds site/appcast.xml, the
+# update feed, after this.
 site: $(HTML)
 	rm -rf $(SITE)
 	mkdir -p $(SITE)/fonts $(SITE)/images
@@ -40,6 +43,7 @@ site: $(HTML)
 	cp fonts/*.ttf fonts/*.otf $(SITE)/fonts/ 2>/dev/null || true
 	cp images/*.png images/*.svg images/*.webp $(SITE)/images/ 2>/dev/null || true
 	touch $(SITE)/.nojekyll
+	cp web/CNAME $(SITE)/CNAME
 	@echo "Built $(SITE)/ — open $(SITE)/index.html, or deploy the directory to GitHub Pages."
 
 # Rebuild on every save.

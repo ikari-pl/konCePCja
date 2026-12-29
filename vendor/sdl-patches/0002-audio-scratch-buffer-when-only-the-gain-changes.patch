@@ -1,0 +1,18 @@
+SDL 3.2.0: a stream alone on its device gets the device's volume as its gain
+and is read straight into the device's buffer. When neither the format nor the
+channels differ, no scratch buffer was allocated for that, but applying a gain
+converts through float: a 16-bit device at a volume under 100 had twice the
+size of its buffer written into it (heap overflow).
+
+diff --git a/src/audio/SDL_audiocvt.c b/src/audio/SDL_audiocvt.c
+--- a/src/audio/SDL_audiocvt.c
++++ b/src/audio/SDL_audiocvt.c
+@@ -1030,7 +1030,7 @@ static bool GetAudioStreamDataInternal(SDL_AudioStream *stream, void *buf, int o
+         Uint8* work_buffer = NULL;
+ 
+         // Ensure we have enough scratch space for any conversions
+-        if ((src_format != dst_format) || (src_channels != dst_channels)) {
++        if ((src_format != dst_format) || (src_channels != dst_channels) || (gain != 1.0f)) {
+             work_buffer = EnsureAudioStreamWorkBufferSize(stream, output_frames * max_frame_size);
+ 
+             if (!work_buffer) {

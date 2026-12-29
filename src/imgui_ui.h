@@ -11,6 +11,7 @@
 // headless-safe.  This header re-exports `imgui_state.h` so existing
 // modern-UI callers keep compiling unchanged.
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,24 @@ inline float ui_dpi_px(float px) {
 }
 
 void imgui_init_ui();
+// The colours and sizes every window is drawn with; part of imgui_init_ui().
+void imgui_apply_theme();
+// The on-screen CPC keyboard; exposed for the render tests.
+void imgui_render_vkeyboard();
+// The status bar; exposed for the render tests.
+void imgui_render_statusbar();
+// The topbar's Layout menu; exposed for the render tests.
+void imgui_render_layout_dropdown();
+
+// Call from every SDL file dialog callback, with the list SDL gave it. SDL
+// may run that callback on a thread of its own, so `on_pick` is kept and runs
+// on the UI thread, with the chosen path, in imgui_run_dialog_results(). A
+// cancelled dialog runs nothing; one that could not open says so.
+void imgui_dialog_closed(const char* const* filelist,
+                         std::function<void(const std::string&)> on_pick);
+// Runs what the closed dialogs left; imgui_render_ui() calls it every frame.
+void imgui_run_dialog_results();
+
 void imgui_render_ui();
 // Blocks (bounded by Step Out's own 5s timeout) until a Step Out that was
 // dispatched to a background thread has finished, so the app never tears
@@ -52,12 +71,19 @@ bool dbg_machine_stopped();
 // Toast how the last step walk ended (once); a no-op while one is running.
 void dbg_step_walk_poll_outcome();
 int imgui_topbar_height();
+// Where the bars at the top of the main window end, in ImGui coordinates. The
+// DevTools bar counts from the frame it is shown, before it was ever measured.
+float imgui_bars_bottom();
 void imgui_open_menu();
 void imgui_close_menu();
 // The F1 pause hub (Transport / Status / Save States). Drawn by
 // imgui_render_ui() while imgui_state.show_menu; exposed for the headless
 // render tests.
 void imgui_render_menu();
+
+// The Settings window. Drawn by imgui_render_ui() while
+// imgui_state.show_options; exposed for the headless render tests.
+void imgui_render_options();
 // The hub's Eject A/B/Tape + DevTools row (see imgui_ui_testable.h's
 // hub_media_buttons for the enable logic); exposed for the render tests.
 struct HubMediaButtons;
@@ -68,10 +94,20 @@ void imgui_render_hub_media_row(const HubMediaButtons& media, float width);
 void imgui_invalidate_slot_thumbs();
 
 // Returns true when any keyboard-consuming UI is active (menus, dialogs,
-// text fields, popups, devtools). Single source of truth — used by both
+// text fields, popups). A focused DevTools window does not count: the CPC
+// stays playable beside it. Single source of truth — used by both
 // the keyboard capture policy in imgui_ui.cpp and the event filter in
 // kon_cpc_ja.cpp. Does NOT include the virtual keyboard (mouse-only).
 bool imgui_any_keyboard_ui_active();
+
+// The debugger's own keys: true when F<f_key> with these modifiers is a step
+// or run/pause key and a DevTools window has the keyboard. The event loops
+// ask this so the same press does not also run the emulator command bound to
+// the key (F5 is Reset).
+bool imgui_debugger_takes_key(int f_key, bool shift, bool other_modifier);
+// Runs the debugger key pressed this frame, if any. Call after the DevTools
+// windows are drawn.
+void imgui_debugger_shortcuts();
 
 // Toast notifications
 void imgui_toast(
@@ -103,7 +139,26 @@ void imgui_render_serial_terminal();
 // Plotter Preview window
 void imgui_render_plotter_preview();
 
-// Raise the "reset would lose unsaved disk edits" confirmation. Lets the
-// keyboard shortcut reach the same guard as the menu item without the SDL
-// layer reaching into ImGui state.
-void imgui_request_reset_confirmation();
+// ── Updates (design §5.3, §5.4); what they show is in update_ui.h ──
+struct UpdaterView;
+class CommandPalette;
+// The topbar's update notice for `v`: "konCePCja X is available — What's
+// new · Download · Skip this version · ✕", drawn on the current line. Draws
+// nothing without an undismissed offer. With `max_width` > 0 it drops
+// "What's new" and "Skip this version", then the sentence, to fit, and draws
+// nothing when even the version, Download and ✕ do not fit. The topbar
+// calls it with updater_view(); not on macOS, where Sparkle shows offers.
+void imgui_render_update_notice(const UpdaterView& v, float max_width = 0.0f);
+// "Check for new versions automatically? Yes / No" on the current line,
+// while `v.ask_consent`; nothing when it does not fit in `max_width` (> 0).
+void imgui_render_update_consent(const UpdaterView& v, float max_width = 0.0f);
+// The Settings "Updates" group (General tab).
+void imgui_render_update_settings(const UpdaterView& v);
+// Adds every menu action to `palette`, each running what its menu item runs.
+void imgui_register_action_commands(CommandPalette& palette);
+// Adds what the menus hold beside those actions: media, Settings pages, windows
+// and Help.
+void imgui_register_ui_commands(CommandPalette& palette);
+// Adds "Check for updates now" to `palette`, greyed out while
+// update_controls_available(updater_view()) is false.
+void imgui_register_update_command(CommandPalette& palette);

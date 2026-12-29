@@ -15,6 +15,8 @@ Dated plan documents for large pieces of work: decoupling emulation from renderi
 | `2026-07-09-001-feat-runtier-fast-plan.md` | The `RunTier::Fast` tier (a run tier is a speed/fidelity mode of the sub-cycle machine). |
 | `2026-07-13-001-feat-gate-c-cutover-plan.md` | Ordered, gated phases to remove the last inherited engine code; refines `../replacement-ledger.md`. |
 | `2026-09-08-001-pr45-review-gaps-plan.md` | Chore plan for leftover review findings from PR #45. |
+| `2026-12-23-001-feat-auto-update-design.md` | Design of the release update check: Sparkle 2 on macOS, a notice on Windows and Linux, the appcast feed on `koncepcja.link`, consent and the daily schedule. |
+| `2026-12-23-002-feat-auto-update-plan.md` | The task-by-task plan that implements that design (phase A). |
 
 ## For AI Agents
 ### Working In This Directory
