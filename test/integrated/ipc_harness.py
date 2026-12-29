@@ -2188,6 +2188,11 @@ def test_reg_set_halt_is_refused():
         if not ok:
             print(f"FAIL: step 2: {resp}")
             return False
+        # No completed frame between the edit and this stop. A trailer
+        # cached only at vertical blank would omit both flags.
+        if '|HALT|DI]' not in resp or '|paused|' not in resp:
+            print(f"FAIL: stale debug context after DI : HALT: {resp}")
+            return False
         if not halt_is('01', 'after executing DI : HALT'):
             return False
         if not refused('reg set HALT 0'):

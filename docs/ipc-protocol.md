@@ -6,6 +6,13 @@ commands separated by `;` — each runs in order and gets its own response.
 
 Connect with `nc`: `echo "ping" | nc -w 1 localhost 6543`
 
+Some replies end with a bracket such as `[PC=8000 SP=BFF8|paused|...]`.
+While the CPC runs, the registers and banking in this bracket describe
+the last completed frame (initially the board at startup). A running reply
+does not wait for another frame. At a settled stop, the bracket reflects
+edits and steps made since the last frame. An event sees the machine at
+the event.
+
 ### Arguments
 
 Words are separated by blanks. A path (or any other word) with a blank or a
