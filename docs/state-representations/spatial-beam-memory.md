@@ -66,7 +66,7 @@ over it: `in->vid.hsync`, `in->vid.vsync` (visible gate), and `in->vid.dispen`
                          beam_col →   (0 .. 47, each cell = 16 px = 2 bytes)
       0        8                       24                              40      47
     ┌──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┬──┐
- -36│##│##│##│##│##│##│##│##│##│##│##│##│##│##│##│##│##│##│##│##│##│##│##│##│ ← beam_row < first_active_row
+ -36│##│##│##│##│##│##│##│##│##│##│##│##│##│##│##│##│##│##│##│##│##│##│##│##│ ← above the first displayed line
   ↓ │##│##│▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓│##│##│  TOP BORDER (dispen=0)
     ├──┼──┼──╆━━╈━━╈━━╈━━╈━━╈━━╈━━╈━━╈━━╈━━╈━━╈━━╈━━╈━━╅──┼──┤
   b │##│##│##┃                ACTIVE DISPLAY               ┃##│##│  dispen=1
@@ -146,9 +146,10 @@ pixel orange?" into a glance.
 Because sprite attributes and the palette are re-latched **once per scanline**
 (`plus_refresh_line` on `hs_fall`), the map can show the split visually: sprites
 snapping to new positions at a raster boundary is a *row* discontinuity in the
-grid, not a mystery. Overlay `first_active_row` (the sprite Y origin, re-set each
-VSYNC) as the grid's row-0 datum so the sprite coordinate system lines up with
-what you see.
+grid, not a mystery. A sprite's Y is the CRTC frame line (`frame_line`), not a
+grid row: label each row with its CRTC line so the sprite coordinate system lines
+up with what you see (two CRTC frames in one monitor frame number their rows
+from 0 twice).
 
 ### 1.5 Worked frame — a mode-1 screen with a split at row 100
 
@@ -381,7 +382,7 @@ Device state or invents a value. The peek surfaces already exist:
 - **`beam_col`/`beam_row` are the renderer's own cursor**, not a reconstruction.
   The map draws the exact state that decides where the next pixel lands, so it
   cannot drift from what's painted. To expose them cleanly, widen `VideoRegs`
-  with `int beam_col; int first_active_row;` alongside the existing `cur_row` —
+  with `int beam_col; int cull_line;` alongside the existing `cur_row` —
   a peek-only additive change, no new bus line.
 - **The shuffle map has no state to desync** — `vid_byte_addr` is the pure
   function the fetch path itself calls (`render_char` → `vid_render_line`), so
