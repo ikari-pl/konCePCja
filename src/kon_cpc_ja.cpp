@@ -846,6 +846,10 @@ constexpr size_t kJumpblockProbe = 3;
 constexpr word kMcStartProgram =
     0xBD16;  // firmware jumpblock: MC START PROGRAM
 byte g_jumpblock_at_power_on[kJumpblockProbe] = {};
+// The frame runner owns the probe. The GUI only consumes its result.
+enum class InjectionState : uint8_t { Off, Waiting, Ready };
+std::atomic<InjectionState> g_injection{InjectionState::Off};
+unsigned int g_injection_frames = 0;  // frame runner or reset under its lease
 }  // namespace
 
 void emulator_reset(const CpcRunCause& cause) {
@@ -880,6 +884,10 @@ void emulator_reset(const CpcRunCause& cause) {
     return;
   }
   session_end_playback();
+  // A reset invalidates the previous firmware's readiness.
+  g_injection_frames = 0;
+  auto ready = InjectionState::Ready;
+  g_injection.compare_exchange_strong(ready, InjectionState::Waiting);
   subcycle_bridge_reset();  // no-op unless the sub-cycle engine is active
   g_telnet.clear_output();  // drop pre-reset console output (beads-dr4)
   if (CPC.model > 2) {
@@ -1518,7 +1526,9 @@ int cpc_cartridge_insert(const std::string& path) {
   return rc;
 }
 
-BinLoadResult bin_load(const std::string& filename, const size_t offset) {
+namespace {
+BinLoadResult load_binary(const std::string& filename, size_t offset,
+                          bool startup) {
   LOG_INFO("Load " << filename << " in memory at offset 0x" << std::hex
                    << offset);
   FILE* file;
@@ -1564,6 +1574,12 @@ BinLoadResult bin_load(const std::string& filename, const size_t offset) {
     LOG_ERROR("Binary not loaded: Z80 thread is not responding");
     return BinLoadResult::NotIdle;
   }
+  // A reset or rebuild during file I/O invalidates the startup probe.
+  // Leave the new machine alone until its own firmware is ready.
+  if (startup && g_injection.load() != InjectionState::Ready) {
+    lease.restore_run_state();
+    return BinLoadResult::NotIdle;
+  }
   // The size was checked before the lease; re-check under it. A rebuild
   // (config apply, KCPC CONFIG_APPLY) can shrink the machine's RAM
   // between the fread and here, and writing past the current buffer with
@@ -1599,6 +1615,12 @@ BinLoadResult bin_load(const std::string& filename, const size_t offset) {
   if (subcycle_bridge_active()) subcycle_bridge_regs_to_machine();
   lease.restore_run_state();
   return BinLoadResult::Ok;
+}
+
+}  // namespace
+
+BinLoadResult bin_load(const std::string& filename, const size_t offset) {
+  return load_binary(filename, offset, false);
 }
 
 bool koncpc_firmware_jumpblock_present(byte opcode_at_bd16) {
@@ -5716,7 +5738,17 @@ void autotype_frame() {
 
 // Everything that follows a completed frame, in this order.
 void frame_epilogue() {
+  // An injected binary waits for the firmware's MC START PROGRAM. A
+  // prepared ROM may never build the jumpblock, so allow direct entry
+  // after another five seconds of emulated frames.
+  constexpr unsigned int kJumpblockGraceFrames = 250;
   dwFrameCountOverall++;
+  if (g_injection.load() == InjectionState::Waiting &&
+      ++g_injection_frames > CPC.boot_time &&
+      (g_injection_frames - CPC.boot_time > kJumpblockGraceFrames ||
+       koncpc_firmware_jumpblock_ready())) {
+    g_injection.store(InjectionState::Ready);
+  }
   dwFrameCount++;
 
   relay_scanned_rows();
@@ -6733,32 +6765,11 @@ void start_machine(const std::string& config_file) {
 }
 
 void load_bin_when_ready() {
-  static bool bin_loaded = false;
-  // We can only load bin files after the CPC finished the init: boot_time
-  // frames at least, and — since the launch goes through the firmware's
-  // MC START PROGRAM — once the firmware has built its jumpblock. A ROM
-  // that never builds one (a prepared test ROM) gets the direct entry after
-  // a grace period rather than never.
-  constexpr unsigned int kJumpblockGraceFrames = 250;  // 5s at 50Hz
-  if (bin_loaded || args.binFile.empty() ||
-      dwFrameCountOverall <= CPC.boot_time)
-    return;
-
-  // Reading the jumpblock also reads the ROM mapping. The frame runner
-  // can change it underneath the main thread. Retry a busy probe next turn.
-  CpcPauseLease lease;
-  bool ready = false;
-  lease.read_alone(
-      [&] {
-        ready = dwFrameCountOverall > CPC.boot_time + kJumpblockGraceFrames ||
-                koncpc_firmware_jumpblock_ready();
-      },
-      0);
-  lease.restore_run_state();
-  if (!ready) return;
-  // bin_load reads the file without holding the machine, then takes its
+  if (g_injection.load() != InjectionState::Ready) return;
+  // load_binary reads the file without holding the machine, then takes its
   // own lease and checks the jumpblock again when choosing the entry path.
-  bin_loaded = bin_load(args.binFile, args.binOffset) != BinLoadResult::NotIdle;
+  if (load_binary(args.binFile, args.binOffset, true) != BinLoadResult::NotIdle)
+    g_injection.store(InjectionState::Off);
 }
 
 void release_mouse_joystick() {
@@ -7290,6 +7301,7 @@ int koncpc_main(int argc, char** argv) {
   g_exit_start_ticks = host_ticks_ms();
 
   release_every_key();
+  if (!args.binFile.empty()) g_injection.store(InjectionState::Waiting);
   start_machine(config_file);
 
   while (true) {
