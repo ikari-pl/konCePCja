@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "buses.h"
+#include "recording_file.h"
 
 namespace {
 
@@ -198,7 +199,9 @@ void cpct_encode_record(uint8_t out[CPCT_RECORD_SIZE], const CpctRecord* r) {
 int cpct_tap_write(const Device* dev, const char* path, uint8_t crtc_type,
                    uint8_t machine) {
   const tap_state* t = self_of(dev->self);
-  FILE* f = std::fopen(path, "wb");
+  // A file that is there stays as it is until the new one is whole.
+  RecordingFile file;
+  FILE* f = file.open(path);
   if (!f) return -1;
   bool ok = true;
   uint8_t h[CPCT_HEADER_SIZE];
@@ -237,8 +240,11 @@ int cpct_tap_write(const Device* dev, const char* path, uint8_t crtc_type,
   // A trace cut short by a failed write parses as a shorter but valid capture
   // (v0 has no record count or trailer): remove it rather than leave a
   // plausible partial oracle on disk.
-  if (!ok) std::remove(path);
-  return ok ? 0 : -1;
+  if (!ok) {
+    file.discard();
+    return -1;
+  }
+  return file.commit().empty() ? 0 : -1;
 }
 
 }  // extern "C"

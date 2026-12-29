@@ -192,6 +192,12 @@ int Symfile::lookupName(const std::string& name, word& addr) const {
     addr = it->second;
     return 0;
   }
+  std::string const lower = stringutils::lower(name);
+  for (auto const& [known, at] : name_to_addr) {
+    if (stringutils::lower(known) != lower) continue;
+    addr = at;
+    return 0;
+  }
   return -1;
 }
 

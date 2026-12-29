@@ -10,15 +10,15 @@
 
 namespace {
 
-// RR0 status bits (spec §3, legacy-oracle reading)
+// RR0 status bits (spec §3)
 constexpr uint8_t RR0_RX_AVAILABLE = 0x01;
-constexpr uint8_t RR0_TX_EMPTY = 0x04;
-constexpr uint8_t RR0_TX_BUFFER_EMPTY = 0x08;
+constexpr uint8_t RR0_TX_BUFFER_EMPTY = 0x04;
+constexpr uint8_t RR0_DCD = 0x08;
 constexpr uint8_t RR0_CTS = 0x20;
 // RR1 bits
 constexpr uint8_t RR1_ALL_SENT = 0x01;
-constexpr uint8_t RR1_FRAMING_ERROR = 0x08;
-constexpr uint8_t RR1_OVERRUN = 0x10;
+constexpr uint8_t RR1_OVERRUN = 0x20;
+constexpr uint8_t RR1_FRAMING_ERROR = 0x40;
 
 constexpr uint8_t RX_FIFO_SIZE = 3;
 
@@ -52,9 +52,9 @@ struct rs232_state {
   uint32_t rx_cycle = 0;
   uint8_t rxd_prev = 1;
 
-  // Intel 8253: counter 0 = baud divisor (spec §4). Reload values are what
-  // the line timing derives from; live down-counters are not modeled in V1
-  // (mode-3 square wave feeds the DART, not the bus).
+  // Intel 8253: counter 0 = transmit divisor, 1 = receive (spec §4). Reload
+  // values are what the line timing derives from; live down-counters are not
+  // modeled in V1 (mode-3 square wave feeds the DART, not the bus).
   uint16_t reload[3] = {0, 0, 0};
   uint16_t latch[3] = {0, 0, 0};
   uint8_t latched[3] = {0, 0, 0};
@@ -72,18 +72,25 @@ struct rs232_state {
 
 rs232_state* self_of(void* self) { return static_cast<rs232_state*>(self); }
 
-// bit_time = divisor × 8 × 16 master cycles (2 MHz PIT clock, DART ×16 —
-// spec §4). Divisor 0 behaves as 1.
-uint32_t bit_time(const rs232_state* s) {
-  uint16_t div = s->reload[0];
-  if (div == 0) div = 1;
-  return static_cast<uint32_t>(div) * 128u;
+// Master cycles per bit = divisor × 8 (2 MHz PIT clock) × the DART's clock mode
+// (spec §4). Divisor 0 behaves as 1.
+uint32_t bit_time(const rs232_state* s, uint16_t div) {
+  constexpr uint32_t kClocksPerBit[4] = {1, 16, 32, 64};
+  // Before WR4 asks for stop bits it has not been set up for this line.
+  const uint8_t wr4 = s->wr_a[4];
+  const uint32_t clocks = (wr4 & 0x0C) != 0 ? kClocksPerBit[wr4 >> 6] : 16u;
+  return std::max<uint32_t>(div, 1) * 8u * clocks;
+}
+uint32_t tx_bit_time(const rs232_state* s) { return bit_time(s, s->reload[0]); }
+// Software that sets up counter 0 alone means it for both directions.
+uint32_t rx_bit_time(const rs232_state* s) {
+  return bit_time(s, s->reload[1] != 0 ? s->reload[1] : s->reload[0]);
 }
 
 uint8_t rr0_of(const rs232_state* s) {
-  uint8_t v = RR0_CTS;
+  uint8_t v = RR0_CTS | RR0_DCD;  // both lines are held active
   if (s->rx_count > 0) v |= RR0_RX_AVAILABLE;
-  if (!s->tx_buf_full) v |= RR0_TX_EMPTY | RR0_TX_BUFFER_EMPTY;
+  if (!s->tx_buf_full) v |= RR0_TX_BUFFER_EMPTY;
   return v;
 }
 
@@ -232,7 +239,7 @@ void tx_advance(rs232_state* s) {
   }
   s->txd_level = s->tx_shift & 1u;
   s->tx_cycle++;
-  if (s->tx_cycle >= bit_time(s)) {
+  if (s->tx_cycle >= tx_bit_time(s)) {
     s->tx_cycle = 0;
     s->tx_shift >>= 1;
     s->tx_bits_left--;
@@ -241,7 +248,7 @@ void tx_advance(rs232_state* s) {
 }
 
 void rx_advance(rs232_state* s, uint8_t rxd) {
-  const uint32_t bt = bit_time(s);
+  const uint32_t bt = rx_bit_time(s);
   switch (s->rx_phase) {
     case 0:  // idle: hunt for the start edge
       if (s->rxd_prev && !rxd) {

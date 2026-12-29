@@ -102,7 +102,9 @@ class AviRecorder {
     std::vector<int16_t> audio;  // the samples that came before it
     uint32_t repeats_before = 0;
   };
-  static constexpr size_t kSlots = 4;
+  // Half a second of pictures: a disc write may stall for a few hundred ms,
+  // and a frame that finds no slot repeats the picture before it.
+  static constexpr size_t kSlots = 25;
 
   struct IndexEntry {
     uint32_t chunk_id;

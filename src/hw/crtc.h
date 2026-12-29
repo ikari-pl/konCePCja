@@ -1,8 +1,9 @@
 /* crtc.h — the CPC CRTC (6845) as a Device. See docs/hardware/crtc-device.md.
  *
- * First slice: the character-timing engine — the H/V counters generating HSYNC,
- * VSYNC, DISPEN, and the MA/RA video address. Rendering is the video backend's
- * job.
+ * The character-timing engine of CRTC types 0-3: the H/V counters generating
+ * HSYNC, VSYNC, DISPEN and the MA/RA video address, and the registers. video.h
+ * draws. Not modelled: the interlace modes, and where within a character a
+ * register write lands.
  *
  * Caller-owned, no heap: allocate crtc_state_size() bytes, hand them to
  * crtc_init(). */
@@ -36,6 +37,7 @@ typedef struct CrtcRegs {
   uint8_t hsw;       /* HSYNC width counter (chars into the sync) */
   uint8_t vsw;       /* VSYNC width counter (scanlines into the sync) */
   uint8_t vta;       /* vertical-total-adjust scanline counter (R5) */
+  uint8_t in_vta; /* in the vertical total adjust: on its first line vta is 0 */
 } CrtcRegs;
 
 size_t crtc_state_size(void);
@@ -55,7 +57,7 @@ void crtc_restore_v3(const Device* dev, uint16_t ma, uint16_t scanline,
                      uint8_t hcc, uint8_t vcc, uint8_t ra, uint8_t hsw,
                      uint8_t vsw, uint8_t flags, uint8_t vta);
 
-/* --- Fast-tier batch engine (crtc-device.md §batch, plan §4.5) ---
+/* --- Fast-tier batch engine (crtc-device.md, "Batch contract") ---
  *
  * The CRTC's evolution is independent of the CPU between register writes, so
  * the Fast scheduler advances it in whole 1 MHz characters — the same
@@ -83,7 +85,7 @@ typedef struct CrtcEdge {
 int crtc_advance_chars(const Device* dev, uint32_t chars, CrtcEdge* out,
                        int max_out);
 
-/* Per-char view for the catch-up video renderer (F5): everything the bus
+/* Per-char view for the catch-up video renderer: everything the bus
  * would carry to the video device for one character — the (vscroll-adjusted)
  * fetch address, the post-char sync/DISPEN levels, and this char's edges.
  * `mode` is NOT the CRTC's to fill: the chain scheduler stamps the GA's

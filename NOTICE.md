@@ -48,7 +48,7 @@ neither derives from the GPL/non-commercial libraries that once provided them.
 ## System libraries (dynamically linked at build time)
 
 Not bundled; provided by the host/toolchain and used under their own licenses:
-libpng, zlib, FreeType, libjpeg-turbo, libcurl.
+libpng, zlib, libjpeg-turbo, libcurl.
 
 ## Amstrad ROMs
 

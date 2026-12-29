@@ -960,12 +960,11 @@ TEST_F(KeyboardManagerTest, KeysAndFramesOnTwoThreads) {
 // opened with Shift held pauses it before Shift is let go.
 TEST_F(KeyboardManagerTest, AKeyLetGoWhilePausedComesUp) {
   KeyboardSupportMode const saved = CPC.keyboard_support_mode;
-  bool const saved_paused = CPC.paused;
   setMode(KeyboardSupportMode::Direct);
-  CPC.paused = false;
+  cpc_resume();
   applyKeypress(KEY_SHIFT, matrix, true);
   EXPECT_TRUE(is_pressed(matrix, KEY_SHIFT));
-  CPC.paused = true;
+  cpc_pause();
   applyKeypress(KEY_A, matrix, true);
   EXPECT_TRUE(is_released(matrix, KEY_A));
   applyKeypress(KEY_SHIFT, matrix, false);
@@ -974,7 +973,7 @@ TEST_F(KeyboardManagerTest, AKeyLetGoWhilePausedComesUp) {
   applyKeypressDirect(KEY_B, matrix, true);
   applyKeypress(KEY_B, matrix, false);
   EXPECT_TRUE(is_pressed(matrix, KEY_B));
-  CPC.paused = saved_paused;
+  cpc_resume();
   CPC.keyboard_support_mode = saved;
 }
 

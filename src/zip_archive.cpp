@@ -147,7 +147,8 @@ int dir(t_zip_info* zi) {
   return 0;
 }
 
-int extract(const t_zip_info& zi, FILE** pfileOut) {
+int extract(const t_zip_info& zi, FILE** pfileOut,
+            unsigned long long max_size) {
 #ifdef WINDOWS
   // Windows tmpfile() wants the root directory; use a named temporary.
   //
@@ -231,6 +232,7 @@ int extract(const t_zip_info& zi, FILE** pfileOut) {
     // comp_size drives the reads; 0 (data-descriptor entries) reads to EOF —
     // inflate stops exactly at Z_STREAM_END either way.
     dword left = comp_size;
+    unsigned long long total = 0;
     int status = Z_OK;
     while (status == Z_OK) {
       size_t want = ibuf.size();
@@ -248,6 +250,12 @@ int extract(const t_zip_info& zi, FILE** pfileOut) {
         z.avail_out = static_cast<uInt>(obuf.size());
         status = inflate(&z, Z_NO_FLUSH);
         const size_t produced = obuf.size() - z.avail_out;
+        total += produced;
+        if (total > max_size) {
+          LOG_ERROR("Couldn't unzip file: the entry is larger than "
+                    << max_size << " bytes: " << zi.filename);
+          return fail();
+        }
         if (produced != 0 && fwrite(obuf.data(), produced, 1, *pfileOut) != 1) {
           LOG_ERROR("Couldn't unzip file: Couldn't write to output file");
           return fail();

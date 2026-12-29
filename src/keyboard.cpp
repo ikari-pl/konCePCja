@@ -1012,7 +1012,10 @@ void applyKeypress(CPCScancode cpc_key, std::atomic<byte> keyboard_matrix[],
   if (static_cast<byte>(cpc_key) == kNoScancode) return;
   // Paused: no new keys, but one that is down must still be able to come up,
   // or it stays down once the CPC runs again.
-  if (CPC.paused && (pressed || !g_keyboard_manager.is_held(cpc_key))) return;
+  // A lease that borrows the machine for a moment is no pause.
+  if (cpc_announced_stopped() &&
+      (pressed || !g_keyboard_manager.is_held(cpc_key)))
+    return;
   if (pressed) {
     g_keyboard_manager.handle_keydown(cpc_key, keyboard_matrix);
   } else {

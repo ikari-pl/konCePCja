@@ -339,6 +339,10 @@ def connect_video(gui_exe: Path, core_exe: Path, core_mode: str) -> str:
             # to its middle 270 rows (an integer 2x into 540) and the
             # example config has no scanlines, so it is exact.
             expect_window_shows(frontend, frame, Path(shot_dir), 'window')
+            for what in ('screenshot', 'screenshot window'):
+                refused = frontend.ipc(f'{what} ../koncpc-refused.png')
+                assert refused.startswith('ERR 403 path-traversal-blocked'), (
+                    what, refused)
             # Fullscreen rebuilds the window: the frame is drawn again.
             assert frontend.ok('remote fullscreen on').endswith('=1')
             expect_window_shows(frontend, frame, Path(shot_dir), 'full')

@@ -25,7 +25,7 @@ the sub-cycle board live in `hw/`.
 | `light_gun_aim_test.cpp` | Window point to frame pixel for the light gun, in the classic and the docked layout. |
 | `host_present_test.cpp`, `host_present_goldens.inc` | Hash-checked output of the host presentation path; the `.inc` file holds the expected hashes. |
 | `frame_pacer_test.cpp`, `host_pacing_thread_test.cpp`, `remote_pacing_test.cpp` | The 50 Hz pacing decisions (own clock, no real sleeping, except the OS thread-wake measurement in `host_pacing_thread_test.cpp`). |
-| `stuck_z80_thread.h`, `test_bridge_rom.h`, `reset_host.h` | Fixtures: a Z80 thread that never ends its frame, a board brought up on a synthetic 32 KB ROM, and the host memory `emulator_reset()` needs. |
+| `ipc_test_client.h`, `stuck_z80_thread.h`, `test_bridge_rom.h`, `reset_host.h` | Fixtures: a client of the text IPC server under test, a Z80 thread that never ends its frame, a board brought up on a synthetic 32 KB ROM, and the host memory `emulator_reset()` needs. |
 | `flux_encode_util.h`, `file_size_limit.h`, `timing_data.h` | Header-only helpers: synthetic disc builders, a scoped file-size limit for disk-full cases, Z80 timing tables. |
 | `config_location_test.cpp` | `config_location.h`: a config read from the macOS app bundle is saved to the profile config, every other one where it was read; the profile path's XDG/HOME order; which path keys are user data and which shipped content, user-data paths moved out of the bundle (absolute, relative to `Contents/MacOS`, outside it), `~/` expansion, the bundle template stamping no user folder inside the bundle, the migration list (never a shipped file) and `move_user_files()` / `writable_dir_or()` on a temp tree (moves, never replaces, runs twice safely, falls back when unwritable). |
 | `update_core_test.cpp` | The update check's pure core: versions, appcast parsing from inline feeds and from `tools/testdata/appcast/expected.xml` (the feed `tools/make_appcast.py` generates, `UpdateCore.ParsesGeneratedFeed`), offer choice, link allow list, gate/throttle/consent rules, the launch count; and from `updater.h` the gate a launch assembles (`updater_gate`) and the off back end answering every seam call. Nothing reaches the network. |
@@ -104,8 +104,8 @@ the sub-cycle board live in `hw/`.
   repository files from any working directory.
 
 ### External
-- GoogleTest and GoogleMock from the `googletest/` checkout (the Makefile
-  clones it if absent); Dear ImGui and SDL3 headers for the UI tests.
+- GoogleTest and GoogleMock from the `googletest/` checkout (the makefile
+  fetches the pinned commit if absent); Dear ImGui and SDL3 headers for the UI tests.
 
 ## Manual Notes
 

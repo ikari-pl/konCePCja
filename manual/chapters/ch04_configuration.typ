@@ -15,7 +15,9 @@
 #idx("configuration file")konCePCja looks for a file named #cfg-key[koncepcja.cfg]
 in the following locations, in order of precedence (the first one found wins):
 
-+ the path given with #cmd[--cfg_file] (`-c`) on the command line;
++ the path given with #cmd[--cfg_file] (`-c`) on the command line. When that
+  file does not exist yet, the settings are read from the next place on this
+  list, and are saved to the file you named;
 + #cfg-key[\$XDG_CONFIG_HOME/koncepcja/koncepcja.cfg] (or
   `~/.config/koncepcja/koncepcja.cfg`) — your profile configuration;
 + the older flat paths #cfg-key[\$XDG_CONFIG_HOME/koncepcja.cfg]
@@ -75,6 +77,7 @@ cartridges and ASIC features).
 ```ini
 [video]
 scr_scale=2       ; window size: 0=fit 1=1x 2=1.5x 3=2x 4=3x
+text_size=100     ; text and buttons in per cent: 100, 125, 150, 175, 200
 scr_style=1       ; rendering style (0-21)
 scr_window=1      ; 1 = start windowed, 0 = start fullscreen
 vsync=1           ; 1=VSYNC on (default)

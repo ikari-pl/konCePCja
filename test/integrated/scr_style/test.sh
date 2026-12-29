@@ -53,6 +53,10 @@ echo "" > "${LOGFILE}"
 
 cd "$TSTDIR"
 
+# A copy: this script and the emulator both write to it.
+CFG="${OUTPUT_DIR}/koncepcja.cfg"
+cp koncepcja.cfg "$CFG"
+
 nb_plugins=`$KONCPCDIR/koncepcja -V | grep "Number of video plugins available: " | cut -d : -f 2 | xargs`
 case "$nb_plugins" in
   ''|0|*[!0-9]*)
@@ -81,7 +85,7 @@ do
       continue 2
     fi
   done
-  $SED -i "s/^scr_style=.*$/scr_style=${style}/" koncepcja.cfg || rc=2
+  $SED -i "s/^scr_style=.*$/scr_style=${style}/" "$CFG" || rc=2
   # Autocmd sequencing: print first, then `call 0` + KONCPC_WAITBREAK to
   # synchronize on the resulting PC=0 break before KONCPC_EXIT.  Without
   # the break gate, KONCPC_EXIT fires the same frame the autocmd queue
@@ -90,7 +94,7 @@ do
   # flake on PRs #101/103/107/108/109/110.  See dsk/test.sh which uses
   # the same pattern.
   STYLE_LOG="${OUTPUT_DIR}/style.${style}.log"
-  run_with_timeout "${SCR_STYLE_TIMEOUT:-20}" "$KONCPCDIR/koncepcja" -c koncepcja.cfg \
+  run_with_timeout "${SCR_STYLE_TIMEOUT:-20}" "$KONCPCDIR/koncepcja" -c "$CFG" \
       -a "print #8,\"style=${style}\"" \
       -a "call 0" \
       -a KONCPC_WAITBREAK \

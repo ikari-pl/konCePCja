@@ -328,6 +328,9 @@ SessionStart session_start_recording(const std::string& path) {
     if (snapshot_save(snap_path) != 0) {
       result = SessionStart::SnapshotFailed;
     } else if (g_session.start_recording(path, snap_path)) {
+#ifdef KONCPC_ULTRA
+      subcycle_bridge_disconnect_ultra();
+#endif
       result = SessionStart::Ok;
     }
     remove_file(snap_path);
@@ -342,11 +345,15 @@ SessionStart session_start_playback(const std::string& path) {
     result = SessionStart::SessionFailed;
     std::string snap_path;
     if (!g_session.start_playback(path, snap_path)) return 0;
+#ifdef KONCPC_ULTRA
+    subcycle_bridge_disconnect_ultra();
+#endif
     subcycle_bridge_silicon_disc_set_aside();
     if (snapshot_load(snap_path, SnapshotSiliconDisc::Restore) != 0) {
       session_end_playback();
       result = SessionStart::SnapshotFailed;
     } else {
+      cpc_announce_reset({});  // as for any other snapshot
       result = SessionStart::Ok;
     }
     remove_file(snap_path);

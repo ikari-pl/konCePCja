@@ -3,15 +3,24 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <csignal>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
+#include "file_size_limit.h"
 #include "hw_views.h"
 #include "net_socket.h"
 
@@ -54,6 +63,7 @@ static constexpr uint16_t C_CD = 0x4308;
 static constexpr uint16_t C_FTELL = 0x430A;
 static constexpr uint16_t C_ERASEFILE = 0x430E;
 static constexpr uint16_t C_RENAME = 0x430F;
+static constexpr uint16_t C_MAKEDIR = 0x4310;
 static constexpr uint16_t C_FSIZE = 0x4311;
 static constexpr uint16_t C_READ2 = 0x4312;
 static constexpr uint16_t C_FSTAT = 0x4316;
@@ -440,6 +450,42 @@ TEST_F(M4BoardTest, SaveLoadRoundTrip) {
 
   std::vector<uint8_t> close_r = {static_cast<uint8_t>(rh)};
   send_command(C_CLOSE, close_r);
+}
+
+#ifndef _WIN32
+// A short write only fills the stdio buffer: a full disk is found out when
+// that is flushed. A pipe nobody reads fails at the same point.
+TEST_F(M4BoardTest, AWriteThatDoesNotReachTheDiskIsAnError) {
+  auto* const old_action = signal(SIGPIPE, SIG_IGN);
+  std::array<int, 2> ends{};
+  ASSERT_EQ(0, pipe(ends.data()));
+  close(ends[0]);
+  FILE* const broken = fdopen(ends[1], "w");
+  ASSERT_NE(nullptr, broken);
+  g_m4board.open_files[1] = broken;
+  send_command(C_WRITE, {1, 'a', 'b', 'c'});
+  EXPECT_EQ(0xFF, g_m4board.response[0]);
+  g_m4board.open_files[1] = nullptr;
+  fclose(broken);
+  signal(SIGPIPE, old_action);
+}
+#endif
+
+TEST_F(M4BoardTest, ASectorThatDoesNotReachTheDiskIsAnError) {
+  if (!ScopedFileSizeLimit::supported()) GTEST_SKIP() << "POSIX only";
+  FILE* const f = std::tmpfile();
+  ASSERT_NE(nullptr, f);
+  g_m4board.open_files[2] = f;
+  std::vector<uint8_t> const sector(3 + 512, 0);  // track, sector, drive, data
+  send_command(C_WRITESECTOR, sector);
+  EXPECT_EQ(0, g_m4board.response[3]);
+  {
+    ScopedFileSizeLimit const full(100);
+    send_command(C_WRITESECTOR, sector);
+  }
+  EXPECT_EQ(0xFF, g_m4board.response[0]);
+  g_m4board.open_files[2] = nullptr;
+  fclose(f);
 }
 
 TEST_F(M4BoardTest, CaseInsensitiveOpen) {
@@ -1332,6 +1378,25 @@ TEST_F(M4BoardTest, RenameNeverReplacesAnotherFile) {
   EXPECT_NE(g_m4board.response[3], 0);
   EXPECT_EQ(file_text(temp_dir / "keep.txt"), "hello");
   EXPECT_EQ(file_text(temp_dir / "new.txt"), "other");
+}
+
+// The CPC shows a few words, and never where the SD folder is on this computer.
+TEST_F(M4BoardTest, AHostRefusalIsAShortText) {
+  auto const shown = [] {
+    EXPECT_EQ(0xFF, g_m4board.response[3]);
+    return std::string(reinterpret_cast<char*>(g_m4board.response + 4));
+  };
+  send_command(C_RENAME, rom_two_names("new.txt", "none.txt"));
+  EXPECT_EQ("File not found", shown());
+  create_file_in("full", "a.txt", "");
+  send_command_str(C_ERASEFILE, "full");
+  EXPECT_EQ("Folder not empty", shown());
+  create_file("file", "");
+  for (const char* const below : {"file/sub", "file/sub/deeper"}) {
+    send_command_str(C_MAKEDIR, below);
+    EXPECT_EQ(std::string::npos, shown().find(temp_dir.filename().string()));
+    EXPECT_LT(shown().size(), 20u);
+  }
 }
 
 // On a host that ignores case, the new name can be the very file being renamed.

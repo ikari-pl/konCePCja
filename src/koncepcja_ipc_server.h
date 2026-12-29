@@ -274,6 +274,8 @@ struct IpcConfigMachine {
   bool silicon_disc = false;
   bool m4board = false;
   int m4_rom_slot = 0;
+  unsigned int stereo_width = 0;
+  unsigned int channel_b = 0;
   // Cut at the size of the array; no terminator.
   std::array<char, 1024> m4_sd_path{};
   size_t m4_sd_path_len = 0;
@@ -318,10 +320,22 @@ enum class IpcRebuildResult : uint8_t {
   StillRunning,  // the rebuild started and had not finished 30 s later
   NotIdle,       // refused: the frame runner did not go idle
   Failed,        // `code` is emulator_init()'s
+  ShuttingDown,  // refused: the core is quitting
 };
 // `config apply`: hands the rebuild to the main thread, which commits the
 // staged model, and waits for it. Never rebuilds on the calling thread.
 IpcRebuildResult ipc_config_apply(int& code);
+
+// The main thread's drains (ipc_drain_input()) have ended for good, or run
+// again. Once ended, `config apply` and `config save` are refused at once, so
+// that the main thread can join a server thread that was waiting for one.
+void ipc_main_thread_work_ended();
+void ipc_main_thread_work_begins();
+
+// Why the symbol file at `path` must not be opened: something that is no file
+// (opening a pipe waits for its writer) or a file far too big to be one.
+// Null when it may, a missing file included.
+const char* ipc_symbol_file_refusal(const std::string& path);
 
 // The deadline `wait vbl <n>` gets when the caller gives none: the wait's own
 // nominal length (20ms per blank) plus the 5s every `wait` allows, so a long

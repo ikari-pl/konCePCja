@@ -116,6 +116,7 @@ namespace {
 // connect: also how often buffered output is flushed.
 constexpr int kPollMs = 50;
 constexpr int kListenBacklog = 4;
+constexpr int kPortAttempts = 10;
 // How long a connection that says nothing waits before it takes the console
 // from the client that has it. A web request sends its first line at once.
 constexpr std::chrono::milliseconds kTakeoverGrace{300};
@@ -151,24 +152,17 @@ std::string TelnetConsole::take_output() {
 void TelnetConsole::run() {
   if (!net::startup()) return;
 
-  net::Socket listener = net::kInvalidSocket;
-  int bound_port = 0;
-  for (int p = base_port_; p < base_port_ + 10; p++) {
-    listener = net::listen_loopback(p, kListenBacklog);
-    if (listener != net::kInvalidSocket) {
-      bound_port = p;
-      break;
-    }
-  }
-  if (bound_port == 0) {
-    LOG_ERROR("Telnet: could not bind to any port in range "
-              << base_port_ << "-" << (base_port_ + 9));
+  net::ListenResult const listening =
+      net::listen_loopback_from(base_port_, kPortAttempts, kListenBacklog);
+  if (listening.status != net::ListenStatus::kOk) {
+    LOG_ERROR("Telnet: could not bind to any port");
     net::cleanup();
     return;
   }
+  net::Socket const listener = listening.socket;
 
-  actual_port.store(bound_port);
-  LOG_INFO("Telnet console: listening on port " << bound_port);
+  actual_port.store(listening.port);
+  LOG_INFO("Telnet console: listening on port " << listening.port);
 
   net::Socket client = net::kInvalidSocket;
   std::string unsent;       // taken from the ring, not yet on the socket

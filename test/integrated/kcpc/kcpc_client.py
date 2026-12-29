@@ -1354,11 +1354,13 @@ class KcpcClient:
         """Release every key of the matrix, whoever pressed it."""
         self.request(OP_KEYS_RELEASE)
 
-    def text(self, text: str) -> int:
+    def text(self, text: str, replace: bool = False) -> int:
         """Type `text` through the AutoTypeQueue (`~RETURN~` and the other
         tokens of the text IPC's `input type`). Returns how many key actions
-        are now queued; the typing itself takes emulated time."""
-        return self.request(OP_TEXT, pack_str(text)).u32()
+        are now queued; the typing itself takes emulated time. `replace`
+        drops what was queued before, whoever queued it."""
+        flags = b'\x01' if replace else b''
+        return self.request(OP_TEXT, pack_str(text) + flags).u32()
 
     def mouse(self, dx: int = 0, dy: int = 0,
               buttons: Optional[int] = None) -> None:

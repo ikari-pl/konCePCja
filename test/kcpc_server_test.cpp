@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -224,7 +225,7 @@ bool not_served_by(int port, std::uint32_t pid) {
   TestClient late(port);
   if (!late.connected() || !late.hello(1)) return true;
   Frame frame;
-  if (!late.receive(frame, 500)) return true;
+  if (!late.receive(frame)) return true;
   if (frame.header.opcode != static_cast<std::uint16_t>(Opcode::kHello) ||
       frame.status() != Status::kOk) {
     return true;
@@ -531,12 +532,12 @@ TEST_F(KcpcServerTest, SilentConnectionIsClosedAfterTheHelloTimeout) {
 // A client that has completed HELLO is never timed out for being quiet.
 TEST_F(KcpcServerTest, AnIdleClientIsNotTimedOut) {
   kcpc::ServerConfig config = test_config();
-  config.hello_timeout_ms = 150;
+  config.hello_timeout_ms = 1000;
   start(config);
   TestClient client(server_.port());
   kcpc::HelloReply reply;
   expect_hello_ok(client, 1, reply);
-  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
   expect_ping_ok(client, 2);
 }
 
@@ -678,16 +679,79 @@ TEST_F(KcpcServerTest, SecondServerLandsOnTheNextFreePort) {
   EXPECT_EQ(second.port(), 0);
 }
 
-TEST_F(KcpcServerTest, NoFreePortFailsCleanly) {
+TEST_F(KcpcServerTest, WithTheWholeRangeTakenTheSystemPicksThePort) {
   kcpc::ServerConfig config = test_config();
   start(config);
   config.base_port = server_.port();
   config.probe_count = 1;
   kcpc::Server second;
-  EXPECT_FALSE(second.start(config));
-  EXPECT_FALSE(second.running());
-  EXPECT_EQ(second.port(), 0);
-  second.stop();  // harmless on a server that never started
+  ASSERT_TRUE(second.start(config));
+  EXPECT_NE(second.port(), server_.port());
+  TestClient client(second.port());
+  kcpc::HelloReply reply;
+  expect_hello_ok(client, 1, reply);
+  second.stop();
+}
+
+// Out of memory in one request, say, must not take the program down.
+TEST_F(KcpcServerTest, ARequestThatThrowsIsAnsweredAndTheConnectionLives) {
+  kcpc::ServerConfig config = test_config();
+  std::atomic<int> asked{0};
+  config.machine_info = [&asked](kcpc::MachineInfo& info) -> Status {
+    // HELLO asks first.
+    if (asked.fetch_add(1) > 0) throw std::runtime_error("no room");
+    info = kcpc_fake::fake_machine();
+    return Status::kOk;
+  };
+  start(config);
+  TestClient client(server_.port());
+  kcpc::HelloReply hello;
+  expect_hello_ok(client, 1, hello);
+  ASSERT_TRUE(client.request(Opcode::kMachineInfo, 2));
+  Frame reply;
+  ASSERT_TRUE(client.receive(reply));
+  EXPECT_EQ(reply.header.id, 2u);
+  kcpc::Reader r(reply.payload);
+  std::uint16_t status = 0;
+  ASSERT_TRUE(r.u16(status));
+  EXPECT_EQ(static_cast<Status>(status), Status::kInternal);
+  ASSERT_TRUE(client.request(Opcode::kPing, 3));
+  ASSERT_TRUE(client.receive(reply));
+  EXPECT_EQ(reply.header.id, 3u);
+}
+
+// Requests that have already arrived are not all served first.
+TEST_F(KcpcServerTest, StopDoesNotServeWhatIsQueued) {
+  kcpc::ServerConfig config = test_config();
+  std::atomic<int> served{0};
+  config.machine_info = [&served](kcpc::MachineInfo& info) {
+    info = kcpc_fake::fake_machine();
+    if (served.fetch_add(1) > 0)
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    return Status::kOk;
+  };
+  start(config);
+  TestClient client(server_.port());
+  kcpc::HelloReply hello;
+  expect_hello_ok(client, 1, hello);
+  // In one write, so that the server has read them all when it stops.
+  std::vector<std::uint8_t> requests;
+  for (std::uint32_t id = 2; id < 52; ++id) {
+    std::vector<std::uint8_t> const one = kcpc::encode_frame(
+        kcpc::Kind::kRequest, static_cast<std::uint16_t>(Opcode::kMachineInfo),
+        id, {});
+    requests.insert(requests.end(), one.begin(), one.end());
+  }
+  ASSERT_TRUE(client.send(requests));
+  // Until one of them is being served.
+  auto const give_up = Clock::now() + std::chrono::seconds(10);
+  while (served.load() < 2 && Clock::now() < give_up)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  auto const begin = Clock::now();
+  server_.stop();
+  EXPECT_LT(Clock::now() - begin, std::chrono::seconds(2));
+  EXPECT_GE(served.load(), 2) << "no request was being served";
+  EXPECT_LT(served.load(), 10);
 }
 
 // Acceptance 5: stop() returns promptly whatever the clients are doing, and a
@@ -2649,6 +2713,22 @@ TEST_F(KcpcInputTest, HeldKeysAreReleasedWhenTheControllerDisconnects) {
   // released a second time.
   EXPECT_EQ(input_.count(&FakeInput::releases), 1 + 2);
   EXPECT_EQ(input_.count(&FakeInput::release_alls), 0);
+}
+
+TEST_F(KcpcInputTest, WhatTextLeavesDownIsReleasedWithControl) {
+  start_with_input();
+  kcpc::HelloReply hello;
+  auto controller = join(kcpc::Role::kController, hello);
+  auto observer = join(kcpc::Role::kObserver, hello);
+  kcpc::Writer w;
+  w.str("~+SHIFT~a");
+  ASSERT_TRUE(controller->request(Opcode::kText, 2, w.take()));
+  Frame reply;
+  ASSERT_TRUE(controller->receive(reply));
+  EXPECT_EQ(input_.count(&FakeInput::text_releases), 0);
+  controller->close();
+  await_free_control(*observer);
+  EXPECT_EQ(input_.count(&FakeInput::text_releases), 1);
 }
 
 TEST_F(KcpcInputTest, HeldKeysAreReleasedWhenControlIsGivenUp) {

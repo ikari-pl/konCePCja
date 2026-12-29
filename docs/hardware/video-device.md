@@ -85,11 +85,17 @@ lasts six characters or more. An HSYNC longer than 14 reaches into the canvas an
 black there. Below six, each character less moves the picture right by half of one
 (ACCC 14.4); the canvas steps by whole characters, so 5 stands like 6 and 3 like 4.
 
+Vertically the canvas begins 36 lines after VSYNC begins (`kVBackPorch`) and has 272. A
+frame shorter than 308 lines does not reach the canvas's end: the rest is black. With no
+VSYNC for 352 lines (`kFreeRunLines`) the beam goes back to the top by itself, as a
+monitor whose vertical oscillator runs free does, so the picture rolls and stays live.
+352 is a choice, longer than any frame a program uses, not a measurement.
+
 ## Batch contract (RunTier::Fast)
 
 - **Catch-up renderer**: keeps `rendered_until`; renders CRTC characters in
-  scanline batches via vid_render_line / vid_decode_lut (already built and
-  byte-identity proven). THE INVARIANT: every GA/CRTC/ASIC register write
+  scanline batches through the same cell painters and the same decode table
+  (`vid_lut`) as the per-cycle path. THE INVARIANT: every GA/CRTC/ASIC register write
   catches rendering up to the write's timestamp BEFORE the write applies —
   that is what keeps µs-level raster tricks (mode/ink splits, RUPTURE-class
   demos) pixel-exact at instruction granularity. Scanline-lazy alone is NOT
@@ -119,4 +125,4 @@ after char j's CRTC advance, before cell j's render. Cell k paints at master
 pending char-j view (level + edge), mirroring the mid-µs beam reset.
 ORACLES: `FastVideoRender.*` — static screen, 300 Hz ink/mode raster bands,
 and ~19 µs sub-scanline ink flips, all pixel-identical vs the per-cycle
-device. The Plus compositor batches in F7.
+device. A plugged ASIC's cells go through `render_cell_plus` in both shapes.

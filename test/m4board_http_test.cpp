@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -512,6 +513,22 @@ TEST_F(M4HttpTest, UploadThatCannotBeStoredIsAnErrorAndLeavesNothing) {
     EXPECT_EQ(std::string::npos, e.path().filename().string().find(".upload"))
         << e.path();
 }
+
+#ifndef _WIN32  // Windows needs a privilege to create a link
+TEST_F(M4HttpTest, UploadStaysInsideTheSdFolder) {
+  auto const outside = sd_dir_.parent_path() / "m4_http_outside.txt";
+  std::ofstream(outside) << "mine";
+  std::filesystem::create_symlink(outside, sd_dir_ / "link.txt");
+  auto resp =
+      http_post(port_, "/", kMultipartType, multipart("link.txt", "data"));
+  EXPECT_NE(200, extract_status(resp));
+  std::string content;
+  std::ifstream(outside) >> content;
+  EXPECT_EQ("mine", content);
+  std::filesystem::remove(sd_dir_ / "link.txt");
+  std::filesystem::remove(outside);
+}
+#endif
 
 // cpcxfer ends its Content-Length line with CR CR LF.
 TEST_F(M4HttpTest, UploadFromCpcxferIsAccepted) {

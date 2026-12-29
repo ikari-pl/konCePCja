@@ -104,74 +104,13 @@ inline int find_sample_rate_index(unsigned int rate) {
 }
 
 // ─────────────────────────────────────────────────
-// Memory display formatting
-// ─────────────────────────────────────────────────
-
-// Format memory line into stack buffer - zero heap allocations
-// format: 0 = hex only, 1 = hex + ASCII, 2 = hex + decimal
-// Returns number of characters written (excluding null terminator)
-// Requires: pbRAM pointer to be valid 64KB memory
-inline int format_memory_line(char* buf, size_t buf_size,
-                              unsigned int base_addr, int bytes_per_line,
-                              int format, const byte* ram) {
-  if (buf_size == 0 || !ram) return 0;
-
-  int offset = 0;
-  int remaining = static_cast<int>(buf_size);
-
-  // Helper to safely advance after snprintf
-  auto advance = [&](int written) {
-    if (written < 0) return false;
-    int const actual = (written < remaining) ? written : remaining - 1;
-    offset += actual;
-    remaining -= actual;
-    return remaining > 1;
-  };
-
-  // Address
-  if (!advance(
-          snprintf(buf + offset, remaining, "%04X : ", base_addr & 0xFFFF))) {
-    buf[offset] = '\0';
-    return offset;
-  }
-
-  // Hex bytes
-  for (int j = 0; j < bytes_per_line && remaining > 1; j++) {
-    if (!advance(snprintf(buf + offset, remaining, "%02X ",
-                          ram[(base_addr + j) & 0xFFFF])))
-      break;
-  }
-
-  // Extended formats
-  if (format == 1 && remaining > 1) {  // Hex & char
-    if (advance(snprintf(buf + offset, remaining, " | "))) {
-      for (int j = 0; j < bytes_per_line && remaining > 1; j++) {
-        byte const b = ram[(base_addr + j) & 0xFFFF];
-        buf[offset++] = (b >= 32 && b < 127) ? static_cast<char>(b) : '.';
-        remaining--;
-      }
-    }
-  } else if (format == 2 && remaining > 1) {  // Hex & u8
-    if (advance(snprintf(buf + offset, remaining, " | "))) {
-      for (int j = 0; j < bytes_per_line && remaining > 1; j++) {
-        if (!advance(snprintf(buf + offset, remaining, "%3u ",
-                              ram[(base_addr + j) & 0xFFFF])))
-          break;
-      }
-    }
-  }
-
-  buf[offset] = '\0';
-  return offset;
-}
-
-// ─────────────────────────────────────────────────
 // MRU (recent files) list management
 // ─────────────────────────────────────────────────
 
 #include <algorithm>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -301,11 +240,20 @@ inline DebugStepControls debug_step_controls(bool paused, bool walk_running,
   } else {
     c.run_pause_label = paused ? "Resume" : "Pause";
   }
-  c.step_in_tooltip = "Step In: one instruction, entering CALLs (F7)";
+  // The buttons of a running machine are greyed out: say what to do first.
+  bool const running = !paused && !walk_running;
+  c.step_in_tooltip = running
+                          ? "Step In: one instruction, entering CALLs (F7).\n"
+                            "Pause first (F5)."
+                          : "Step In: one instruction, entering CALLs (F7)";
   c.step_over_tooltip =
-      "Step Over: one instruction, over CALLs/RSTs (Shift+F7)";
+      running ? "Step Over: one instruction, over CALLs/RSTs (Shift+F7).\n"
+                "Pause first (F5)."
+              : "Step Over: one instruction, over CALLs/RSTs (Shift+F7)";
   c.step_out_tooltip =
-      "Step Out: run until this subroutine returns (Shift+F11)";
+      running ? "Step Out: run until this subroutine returns (Shift+F11).\n"
+                "Pause first (F5)."
+              : "Step Out: run until this subroutine returns (Shift+F11)";
   c.run_pause_tooltip = "Run / halt the CPU (F5)";
   return c;
 }
@@ -433,6 +381,7 @@ void options_revert_settings(Settings& live, const Settings& saved) {
   live.style_fallback = saved.style_fallback;  // belongs to scr_style
   live.scr_scale = saved.scr_scale;
   live.scr_crt_aspect = saved.scr_crt_aspect;
+  live.ui_text_size = saved.ui_text_size;
   live.scr_tube = saved.scr_tube;
   live.scr_intensity = saved.scr_intensity;
   live.scr_scanlines = saved.scr_scanlines;
@@ -443,6 +392,8 @@ void options_revert_settings(Settings& live, const Settings& saved) {
   // Audio
   live.snd_enabled = saved.snd_enabled;
   live.snd_volume = saved.snd_volume;
+  live.snd_stereo_width = saved.snd_stereo_width;
+  live.snd_channel_b = saved.snd_channel_b;
   live.snd_pp_device = saved.snd_pp_device;
   // Input
   live.keyboard = saved.keyboard;
@@ -455,6 +406,37 @@ void options_revert_settings(Settings& live, const Settings& saved) {
   // M4 Board
   live.m4_http_port = saved.m4_http_port;
   live.m4_bind_ip = saved.m4_bind_ip;
+}
+
+// ── Text size ([video] text_size, percent) ─────────────────────────────────
+inline constexpr unsigned kTextSizes[] = {100, 125, 150, 175, 200};
+
+// The entry of kTextSizes nearest `percent`.
+inline int text_size_index(unsigned percent) {
+  int best = 0;
+  auto const off = [percent](int i) {
+    return percent > kTextSizes[i] ? percent - kTextSizes[i]
+                                   : kTextSizes[i] - percent;
+  };
+  for (int i = 1; i < static_cast<int>(std::size(kTextSizes)); ++i) {
+    if (off(i) < off(best)) best = i;
+  }
+  return best;
+}
+inline std::string text_size_label(int index) {
+  return std::to_string(kTextSizes[index]) + "%";
+}
+
+// What to tell the user when DevTools first opens under SDL's video driver
+// `driver`, or nullptr. Wayland does not tell a program where its windows are,
+// so Dear ImGui keeps them inside the main one there.
+inline const char* devtools_confined_hint(const char* driver) {
+  if (driver == nullptr || std::string_view(driver) != "wayland") {
+    return nullptr;
+  }
+  return "On Wayland the DevTools windows stay inside this window. To move "
+         "them "
+         "out, start konCePCja with SDL_VIDEODRIVER=x11.";
 }
 
 // ── Light gun: which mouse buttons get past the UI ─────────────────────────
@@ -488,6 +470,17 @@ inline bool disc_tools_listing_stale(const DiscToolsMediaKey& listed,
 // either way is off, wherever it is.
 inline bool asic_sprite_drawn(int mag_x, int mag_y) {
   return mag_x != 0 && mag_y != 0;
+}
+
+// The message for a Settings ▸ Save that could not write `target`, which is
+// empty in a session that found no configuration file.
+inline std::string settings_save_failure_text(const std::string& target) {
+  if (target.empty()) {
+    return "There is no configuration file to save the settings to; start "
+           "with -c <file> to name one. They last until you quit";
+  }
+  return "Could not save the settings to " + target +
+         "; they last until you quit";
 }
 
 // The message for a failed koncpc_rebuild_machine(). A refusal because the

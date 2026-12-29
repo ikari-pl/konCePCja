@@ -32,6 +32,5 @@ TEST(FileUtils, ListdirectoryEmptyStringDoesNotCrash) {
   // Before the fix, directory[directory.size() - 1] was UB when empty.
   std::string directory = "";
   std::vector<std::string> result = listDirectory(directory);
-  // Should not crash — empty directory either returns empty or fails gracefully
-  EXPECT_GE(result.size(), 0u);
+  EXPECT_TRUE(result.empty());
 }

@@ -13,6 +13,7 @@
 
 #include "headless_imgui.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "imgui_state.h"
 #include "imgui_ui.h"
 #include "imgui_ui_testable.h"
@@ -114,4 +115,23 @@ TEST_F(PauseHubRenderTest, EjectAndDevToolsDoNotFireUnclicked) {
   EXPECT_EQ(-1, imgui_state.eject_confirm_drive);
   EXPECT_FALSE(imgui_state.eject_confirm_tape);
   EXPECT_FALSE(imgui_state.show_devtools);
+}
+// It opens over the main window and can be dragged out of it.
+TEST(PauseHubRender, LeavesTheMainWindow) {
+  koncpc_test::HeadlessImGui gui;
+  koncpc_test::DesktopWindow const desktop;
+  auto const frames = [&] {
+    for (int i = 0; i < 4; ++i) {
+      gui.frame([] { imgui_render_menu(); });
+      ImGui::UpdatePlatformWindows();
+    }
+  };
+  frames();
+  ImGuiWindow* const win = ImGui::FindWindowByName("konCePCja");
+  ASSERT_NE(nullptr, win);
+  EXPECT_EQ(ImGui::GetMainViewport(), win->Viewport);
+  ImGui::SetWindowPos(win, ImVec2(20.0f, 20.0f));  // left of the main window
+  frames();
+  EXPECT_NE(ImGui::GetMainViewport(), win->Viewport);
+  EXPECT_FLOAT_EQ(20.0f, win->Pos.x);
 }

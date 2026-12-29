@@ -10,13 +10,17 @@
 #include "argparse.h"
 
 #include <cctype>
+#include <charconv>
+#include <cstdint>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "config_location.h"
@@ -132,7 +136,8 @@ void usage(std::ostream& os, const char* progPath, int errcode) {
   os << "\nExample: " << progname << " sorcery.dsk\n";
   os << "\nPress F1 when the emulator is running to show the in-application "
         "option menu.\n";
-  os << "\nSee https://github.com/ikari/konCePCja or check the man page (man "
+  os << "\nSee https://github.com/ikari-pl/konCePCja or check the man page "
+        "(man "
         "koncepcja) for more extensive information.\n";
   exit(errcode);
 }
@@ -229,6 +234,11 @@ void applyOption(char name, const std::string& value, char* progname,
       args.debug = true;
       break;
     case 'E':
+      if (ExitAfter limit; !koncpc_parse_exit_after(value, limit)) {
+        LOG_ERROR("Invalid --exit-after: '" << value
+                                            << "' (use 100f, 5s or 3000ms)");
+        usage(std::cerr, progname, 1);
+      }
       args.exitAfter = value;
       break;
     case 'F':
@@ -398,6 +408,25 @@ void parseArguments(int argc, char** argv, std::vector<std::string>& slot_list,
   LOG_DEBUG("slot_list: " << stringutils::join(slot_list, ","))
 }
 
+bool koncpc_parse_exit_after(const std::string& text, ExitAfter& limit) {
+  uint32_t count = 0;
+  const char* const end = text.data() + text.size();
+  auto const [rest, error] = std::from_chars(text.data(), end, count);
+  if (error != std::errc{}) return false;
+  std::string const unit(rest, end);
+  if (unit.empty() || unit == "f") {
+    limit = {true, count};
+  } else if (unit == "ms") {
+    limit = {false, count};
+  } else if (unit == "s" &&
+             count <= std::numeric_limits<uint32_t>::max() / 1000) {
+    limit = {false, count * 1000};
+  } else {
+    return false;
+  }
+  return true;
+}
+
 bool koncpc_parse_port(const std::string& text, int& port) {
   char* end = nullptr;
   long const value = std::strtol(text.c_str(), &end, 10);
@@ -458,6 +487,7 @@ void koncpc_absolutize_launch_paths(std::vector<std::string>& slot_list,
                                     CapriceArgs& args,
                                     const std::filesystem::path& base) {
   for (std::string& slot : slot_list) slot = koncpc_launch_path(slot, base);
+  args.cfgFilePath = koncpc_launch_path(args.cfgFilePath, base);
   args.binFile = koncpc_launch_path(args.binFile, base);
   args.symFilePath = koncpc_launch_path(args.symFilePath, base);
   // `-O file.snap_path=snaps` names a folder where it was typed, too. "~/"

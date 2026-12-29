@@ -670,7 +670,7 @@ class Resetter:
     server only raises a flag; the core's main loop then calls
     emulator_reset(), which takes a pause lease of its own. It is the one
     lease holder a test can aim at a text IPC command that is still running:
-    the text IPC serves one connection at a time."""
+    the text IPC runs one command at a time, whoever sent it."""
 
     def __init__(self, port: int):
         self.port = port
@@ -4466,6 +4466,8 @@ def test_configuration_is_read_set_and_applied() -> None:
                 c.config_set, 'no_such_key', '1')
         refused(kc.BAD_PAYLOAD, 'a model that does not exist', c.config_set,
                 'model', '9')
+        refused(kc.BAD_PAYLOAD, 'an M4 folder outside the working one',
+                c.config_set, 'm4_sd_path', '../sd')
         refused(kc.BAD_PAYLOAD, 'a model that is no number', c.config_set,
                 'model', 'plus')
         refused(kc.BAD_PAYLOAD, 'a RAM size that does not exist',

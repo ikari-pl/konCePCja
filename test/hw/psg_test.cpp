@@ -88,6 +88,27 @@ TEST(Psg, LatchWriteReadRoundTrip) {
   EXPECT_EQ(r.sel, 4) << "selected register persists after a read";
 }
 
+// The register number is 8 bits, and its high four are the chip select: with
+// &18 latched nothing is written to register 8, and nothing answers a read.
+TEST(Psg, ARegisterNumberAboveFifteenSelectsNoRegister) {
+  PsgRig rig;
+  make_psg(rig);
+  ay_write(rig, 8, 0x0A);
+  ay_write(rig, 0x18, 0x05);
+  EXPECT_EQ(ay_read(rig, 0x18), 0xFF);
+  EXPECT_EQ(ay_read(rig, 8), 0x0A);
+  psg_fast_lines(&rig.dev, 1, 1, 0x18);
+  psg_fast_lines(&rig.dev, 1, 0, 0x05);
+  EXPECT_EQ(psg_fast_read(&rig.dev, 0, 0xFF), 0xFF);
+  EXPECT_EQ(psg_take_scanned_rows(&rig.dev), 0);
+  // A saved state keeps it.
+  std::vector<uint8_t> blob(rig.dev.state_size(rig.dev.self));
+  rig.dev.save(rig.dev.self, blob.data());
+  ay_cycle(rig, true, true, 8);
+  rig.dev.load(rig.dev.self, blob.data());
+  EXPECT_EQ(psg_fast_read(&rig.dev, 0, 0xFF), 0xFF);
+}
+
 TEST(Psg, KeyboardReadOnRegister14) {
   PsgRig rig;
   make_psg(rig);

@@ -26,15 +26,23 @@ The \fBrom_path\fR entry in the configuration file is used by the emulator to fi
 .PP
 \fBConfiguration\fR
 .RS
-When launched, konCePCja will look for a configuration file in several locations. If a configuration file was specified using the \fB\-\-cfg_file\fR command line switch, konCePCja will try and use it. If no configuration file was specified, or the configuration file specified does not exist, konCePCja will try and open, in this order:
+When launched, konCePCja will look for a configuration file in several locations. If a configuration file was specified using the \fB\-\-cfg_file\fR command line switch, konCePCja will try and use it. If it does not exist yet, the settings are read from the locations below and saved to the file specified. If no configuration file was specified, konCePCja will try and open, in this order:
 .br
-  - \fB$CWD/koncepcja.cfg\fR ($CWD being the directory where the koncepcja executable resides)
+  - \fB$XDG_CONFIG_HOME/koncepcja/koncepcja.cfg\fR
 .br
-  - \fBkoncepcja.cfg\fR file in the location pointed to by the XDG_CONFIG_HOME environment variable. If XDG_CONFIG_HOME is undefined, it will look at $HOME/.config/ as default XDG_CONFIG_HOME directory.
+  - \fB$HOME/.config/koncepcja/koncepcja.cfg\fR
 .br
-  - \fB$HOME/.koncepcja.cfg\fR for compatibility.
+  - \fB$XDG_CONFIG_HOME/koncepcja.cfg\fR, \fB$HOME/.config/koncepcja.cfg\fR and \fB$HOME/.koncepcja.cfg\fR, the places older versions used.
+.br
+  - \fB%APPDATA%\ekonCePCja\ekoncepcja.cfg\fR (Windows only).
+.br
+  - \fBkoncepcja.cfg\fR in the directory konCePCja was started from.
+.br
+  - \fBkoncepcja.cfg\fR beside the koncepcja executable.
 .br
   - \fB/etc/koncepcja.cfg\fR.
+.br
+  - \fBkoncepcja.cfg\fR in the Resources folder of the application bundle (macOS only).
 .br
 konCePCja will use the first valid file it finds. If no configuration file is found, a default configuration will be used.
 .PP
@@ -147,7 +155,7 @@ Launches koncepcja, loads the content of ./disk/sorcery.dsk in the drive A slot,
 .SH BUGS
 CPC6128+ emulation is incomplete: vectored & DMA interrupts, analog joysticks and 8 bit printer are not emulated.
 .PP
-See https://github.com/ikari/konCePCja/issues for the list of reported bugs.
+See https://github.com/ikari-pl/konCePCja/issues for the list of reported bugs.
 
 .SH AUTHOR
 .PP
@@ -163,6 +171,6 @@ $HOME/.koncepcja.cfg
 /etc/koncepcja.cfg
 
 .SH SEE ALSO
-https://github.com/ikari/konCePCja
+https://github.com/ikari-pl/konCePCja
 .br
 https://github.com/driedfruit/SDL_SavePNG

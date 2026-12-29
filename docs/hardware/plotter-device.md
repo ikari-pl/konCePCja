@@ -8,9 +8,8 @@ preview, SVG/PNG export) exactly as the video plugin renders the CRT — an
 interpretation of Device state, never behavior.
 
 Precedent: the tape DECK is a Device (beyond-the-connector hardware with
-machine-coupled real-time behavior). Baseline oracle: the legacy
-`plotter.cpp` HpglPlotter parser + `PlotterBackend` response protocol,
-proven e2e against the CP/M Plus GSX driver DDHP7470.PRL (retrofun article
+machine-coupled real-time behavior). The first version was a host-side parser
+and response protocol, since deleted, proven e2e against the CP/M Plus GSX driver DDHP7470.PRL (retrofun article
 plots). Together with the RS232 card this retires the BDOS serial hooks —
 a Wave-1 S3 deletion blocker for z80.cpp.
 
@@ -30,7 +29,7 @@ completed frame time — the parser is never the bottleneck, but the buffer
 is real so ENQ answers are honest).
 
 - **ENQ ($05)** — buffer-space query, answered immediately (bypasses the
-  buffer): decimal free space + CR. Legacy oracle answered a constant
+  buffer): decimal free space + CR. The first version answered a constant
   `"128\r"`; the Device answers `min(free, 128)` formatted the same way —
   identical on the wire in the GSX flow, honest under stress.
 - **XON/XOFF**: transmit XOFF ($13) when free space drops below 32,
@@ -39,17 +38,18 @@ is real so ENQ answers are honest).
   plotter emits after processing each command burst. V1 acid test 3 settles
   the exact expectation from the driver's byte log.
 
-## 3. HP-GL parser (V1 command set = the legacy oracle's)
+## 3. HP-GL parser (V1 command set)
 
 7-bit ASCII (`byte & 0x7F`). Two-letter mnemonics; commas, spaces or a sign
 (`10-20`) separate the numeric parameters; `;` or the first letter of the next
 mnemonic ends an instruction. Separators are also allowed before and between
-the two letters. The parser is the host's `HpglPlotter` (`src/plotter.cpp`),
-flattened; both take the parameter format, the clipping and the layout of
-labels from `src/hw/plotter_page.h`:
+the two letters. The parameter format, the clipping and the layout of labels
+are in `src/hw/plotter_page.h`:
 
 - Motion: `PU` `PD` `PA` `PR` (pen up/down, absolute/relative moves — each
-  coordinate pair emits a Line segment when the pen is down)
+  coordinate pair emits a Line segment when the pen is down). There is no limit
+  on the pairs: once the 256-byte command buffer is half full, those that are
+  complete are plotted and the instruction goes on with the rest
 - Geometry: `CI` (circle) `AA` `AR` (arcs; more than one turn is stored as one,
   the pen still ends where the whole sweep takes it) `EA` `ER` (edge rectangles)
 - Pen/line: `SP` (select 0–2) `LT` (line type: none = solid, 0 = dots at the
@@ -61,12 +61,12 @@ labels from `src/hw/plotter_page.h`:
   `SI` (char size, cm) `DI` (label direction). CR returns to the start of the
   line, LF moves a line (two character heights) down, BS a character back; the
   text on each side becomes a segment of its own. Other control characters
-  print nothing
+  print nothing. A segment holds 63 characters; a longer line of text becomes
+  several that follow each other, plotted as the text comes in
 - Setup: `IN` (initialize) `DF` (defaults) `IP` (P1/P2) `SC` (user scaling)
   `IW` (clip window)
 - Device control `ESC.` sequences (`ESC.(`, `ESC.)`, `ESC.I`, `ESC.@` …):
-  consumed and ignored in V1 (the legacy oracle's behavior — the GSX init
-  sends them; they configure handshake modes the in-band XON/XOFF already
+  consumed and ignored in V1 (the GSX init sends them; they configure handshake modes the in-band XON/XOFF already
   covers).
 
 Geometry: plotter units, 0.025 mm; hard-clip 0,0–10900,7650 (A4 landscape).
@@ -84,11 +84,17 @@ Output commands queue a response into the TX path, transmitted on
 read-until-CR loop at PRL+$1A32 polls until CR arrives, authentic pacing
 included):
 
-| Query | Response (legacy oracle, byte-exact) |
-|-------|--------------------------------------|
-| `OS;` | `16\r` (Ready; bit3 Initialized not modeled — oracle constant) |
+| Query | Response |
+|-------|----------|
+| `OS;` | `16\r` (ready), `48\r` while an error waits for `OE;` or `IN;`; the other bits are not modeled |
 | `OD;` | `0,0,10900,7650\r` |
 | `OI;` | `7470A\r` |
+| `OA;` | pen position in plotter units and 1 when it is down: `x,y,p\r` |
+| `OC;` | the same; under SC in user units with four decimals |
+| `OE;` | error number, then cleared: 0 none, 1 unknown instruction, 2 too few parameters |
+| `OF;` | `40,40\r` (plotter units per mm) |
+| `OO;` | `0,1,0,0,1,0,0,0\r` (selects pens, draws arcs and circles) |
+| `OP;`, `OW;` | P1 and P2, the window: `x1,y1,x2,y2\r` |
 | ENQ   | free-space decimal + `\r` (§2) |
 
 A query is answered when it ends: at `;`, the next mnemonic, CR, LF or `:`.
@@ -127,9 +133,9 @@ it while a frame runs.
 
 ## 7. Acid tests
 
-1. **Parser oracle** — feed the identical HP-GL byte corpus to the legacy
-   `HpglPlotter` and the Device; segment lists must match field-for-field
-   (the clean-room parity proof, per ledger practice).
+1. **Parser** — HP-GL texts against recorded pages, field for field. The pages
+   came from a second, independent parser (the first, host-side version),
+   which the Device matched on every text before it was deleted.
 2. **Response protocol** — `OS;`/`OD;`/`OI;`/ENQ answer byte-exactly per §4,
    framed on the wire at the configured baud.
 3. **GSX e2e** — CP/M Plus + DDHP7470.PRL under engine=1 produces the

@@ -9,7 +9,7 @@ if ! command -v "$PYTHON" >/dev/null 2>&1; then
   # Fail closed, same reasoning as ../ipc/test.sh.
   if [ "${KONCPC_ALLOW_SKIP_IPC:-0}" = "1" ]; then
     echo "SKIP: no $PYTHON on PATH (KONCPC_ALLOW_SKIP_IPC=1)"
-    exit 0
+    exit 77
   fi
   echo "FAIL: no $PYTHON on PATH -- the update IPC test cannot run"
   exit 1

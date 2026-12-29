@@ -90,6 +90,20 @@ typedef struct FluxTrack {
   FluxSector sec[FLUX_TRACK_MAX_SECTORS];
 } FluxTrack;
 
+/* Where a usable SCP keeps its side-0 tracks: what the writers need to copy
+ * them. flux_scp_info returns 0, *out untouched, for one flux_scp_probe
+ * refuses. */
+typedef struct FluxScpInfo {
+  uint32_t scale; /* length of a tick in units of 25 ns                    */
+  int cyls;       /* highest side-0 cylinder present + 1                   */
+  uint8_t revs;   /* revolutions captured per track                        */
+  uint8_t legacy; /* old single-sided layout: slot = cyl (doc §1.2)        */
+} FluxScpInfo;
+int flux_scp_info(const uint8_t* scp, size_t len, FluxScpInfo* out);
+/* Byte offset of side 0 of `cyl` in an SCP flux_scp_info took; 0 = none. */
+uint32_t flux_scp_track_offset(const uint8_t* scp, const FluxScpInfo* info,
+                               int cyl);
+
 /* Revolutions captured per track in this SCP (0 = not a usable SCP). */
 int flux_scp_revolutions(const uint8_t* scp, size_t len);
 /* Highest side-0 cylinder present + 1 (0 = not a usable SCP). */

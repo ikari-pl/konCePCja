@@ -122,7 +122,7 @@ int a2r_to_scp(const uint8_t* a2r, size_t len, std::vector<uint8_t>& out) {
   for (size_t off = 8; off + 8 <= len;) {
     const uint8_t* id = a2r + off;
     const uint32_t sz = rd32(a2r + off + 4);
-    if (off + 8 + static_cast<size_t>(sz) > len) return A2R_E_TRUNCATED;
+    if (sz > len - off - 8) return A2R_E_TRUNCATED;
     if (std::memcmp(id, "RWCP", 4) == 0) {
       rwcp = a2r + off + 8;
       rwcp_size = sz;

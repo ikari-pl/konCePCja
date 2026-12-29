@@ -36,6 +36,10 @@ int dir(t_zip_info* zi);
 /* Decompress the entry whose LOCAL header sits at zi.dwOffset into a fresh
  * temporary file (rewound, caller closes). Stored and deflated entries are
  * supported. Returns 0 or ERR_FILE_UNZIP_FAILED. */
-int extract(const t_zip_info& zi, FILE** pfileOut);
+// An entry that inflates to more than `max_size` bytes is refused: no medium
+// the loaders take comes near the default.
+constexpr unsigned long long kMaxExtracted = 256ULL << 20;
+int extract(const t_zip_info& zi, FILE** pfileOut,
+            unsigned long long max_size = kMaxExtracted);
 
 }  // namespace zip

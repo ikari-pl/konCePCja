@@ -131,6 +131,33 @@ TEST_F(SnapshotLeaseTest, QuickLoadFindsTheLastSnapshotOfAnEarlierSession) {
   EXPECT_EQ(0x55, probe());
 }
 
+int g_resets = 0;
+
+// A frontend shows another program from here on, so it is told, whichever
+// way the snapshot came.
+TEST_F(SnapshotLeaseTest, EveryLoadIsAnnouncedAsAReset) {
+  std::string const sna = path("state.sna");
+  std::string const ksr = path("state.ksr");
+  ASSERT_EQ(0, snapshot_save_alone(sna));
+  ASSERT_EQ(SessionStart::Ok, session_start_recording(ksr));
+  g_session.record_frame_sync();
+  ASSERT_TRUE(session_stop());
+
+  g_resets = 0;
+  cpc_set_run_state_observer([](const CpcRunEvent& event) {
+    if (event.kind == CpcRunEventKind::Reset) ++g_resets;
+  });
+  EXPECT_EQ(0, snapshot_load_alone(sna));
+  EXPECT_EQ(1, g_resets);
+  EXPECT_EQ(0, snapshot_insert(sna));
+  EXPECT_EQ(2, g_resets);
+  EXPECT_EQ(SessionStart::Ok, session_start_playback(ksr));
+  EXPECT_EQ(3, g_resets);
+  EXPECT_NE(0, snapshot_load_alone(ksr));
+  EXPECT_EQ(3, g_resets) << "nothing was loaded";
+  cpc_set_run_state_observer(nullptr);
+}
+
 TEST_F(SnapshotLeaseTest, TheHelpersFailClosedAndPutTheRunStateBack) {
   std::string const sna = path("state.sna");
   set_probe(0x11);

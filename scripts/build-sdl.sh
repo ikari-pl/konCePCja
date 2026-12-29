@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
+# Builds vendor/SDL, patched, and installs it where the makefile links it from:
+# vendor/SDL/install. Arguments go to CMake's configure step. JOBS sets how many
+# files compile at once (default: one per core).
 set -euo pipefail
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
-SDL_DIR="$ROOT/vendor/SDL"
-BUILD_DIR="$SDL_DIR/build"
+cd "$(dirname "$0")/.."
+JOBS=${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu)}
 
-if [ ! -d "$SDL_DIR" ]; then
-  echo "SDL submodule not found at $SDL_DIR" >&2
-  exit 1
-fi
+scripts/apply-sdl-patches.sh
 
-"$ROOT/scripts/apply-sdl-patches.sh"
-
-cmake -S "$SDL_DIR" -B "$BUILD_DIR" \
-  -DSDL_SHARED=ON \
-  -DSDL_STATIC=ON \
-  -DSDL_TEST=OFF \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
-
-cmake --build "$BUILD_DIR" -j
-
+options=(-DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF
+         -DCMAKE_INSTALL_PREFIX="$PWD/vendor/SDL/install")
+case "$(uname -s)" in
+  Darwin)
+    # The makefile's target: a newer SDL would stop the app from loading on the
+    # oldest macOS it claims.
+    options+=(-DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}") ;;
+  Linux)
+    # GCC 14 and newer refuse a harmless pointer type in SDL's PipeWire code.
+    options+=(-DCMAKE_C_FLAGS="${CFLAGS:-} -Wno-error=incompatible-pointer-types") ;;
+esac
+cmake -S vendor/SDL -B vendor/SDL/build "${options[@]}" "$@"
+cmake --build vendor/SDL/build -j "$JOBS"
+cmake --install vendor/SDL/build

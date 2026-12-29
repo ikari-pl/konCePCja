@@ -75,6 +75,14 @@ struct tape_state {
   // The deck let go of PLAY by itself (the tape ended, a stop block, a block
   // it cannot play): the host lifts its own button when it sees this.
   uint8_t ended = 0;
+
+  // The call block (0x26) being played: where it is, its ordinal, and which of
+  // its `calls` calls is running. Not saved, as there is no room left: after a
+  // snapshot the 0x27 at the end of the called blocks plays on.
+  uint32_t call_pos = 0;
+  uint32_t call_block = 0;
+  uint16_t calls = 0;
+  uint16_t call_idx = 0;
 };
 static_assert(offsetof(tape_state, cdt) == 56,
               "the saved part of the state keeps its size, or older snapshots "
@@ -100,8 +108,15 @@ uint32_t block_len(const tape_state* t, uint32_t pos) {
 }
 
 void load_pulse(tape_state* t, uint16_t ts) {
-  t->sub_remaining = static_cast<int32_t>(ts) * kSubPerTs;
+  // The cycle that ended the last pulse reached up to 6 sub-units into this
+  // one. Anything else is no remainder: this pulse follows a pause or a stop.
+  int32_t late = t->sub_remaining;
+  if (late > 0 || late <= -kSubPerCycle) late = 0;
+  t->sub_remaining = late + (static_cast<int32_t>(ts) * kSubPerTs);
 }
+
+// How many bits of the last byte count, 1..8: a file's 0 or 9 and up mean all.
+uint8_t used_bits(uint8_t n) { return n == 0 || n > 8 ? 8 : n; }
 
 // Record one decoded data bit for the host scope's BITS view (drained by
 // tape_drain_bits). uint8_t indices wrap mod 256; if the ring is full the
@@ -149,6 +164,45 @@ void loop_back(tape_state* t) {
   t->block = to_block;
 }
 
+// Go to the block with this ordinal, or to the end of the tape right after the
+// last one. False when the tape has no such place.
+bool go_to_block(tape_state* t, int64_t ordinal) {
+  if (ordinal < 0) return false;
+  uint32_t pos = 10, block = 0;  // 10 = past "ZXTape!\x1A" + version
+  for (; block < ordinal; ++block) {
+    if (pos >= t->len) return false;
+    const uint32_t sz = block_len(t, pos);
+    if (sz == 0 || sz > t->len - pos) return false;
+    pos += sz;
+  }
+  t->pos = pos;
+  t->block = block;
+  return true;
+}
+
+// The next of a call block's calls, or on to the block after it.
+bool next_call(tape_state* t) {
+  if (t->call_idx >= t->calls) {
+    t->calls = 0;
+    return go_to_block(t, int64_t{t->call_block} + 1);
+  }
+  const auto step =
+      static_cast<int16_t>(rd16(t, t->call_pos + 3 + (t->call_idx * 2u)));
+  t->call_idx++;
+  return go_to_block(t, int64_t{t->call_block} + step);
+}
+
+// The first bit of a data block.
+void start_data(tape_state* t) {
+  const uint8_t bit = rd8(t, t->data_off) >> 7;
+  t->phase = PH_DATA;
+  t->byte_idx = 0;
+  t->bit_idx = 0;
+  t->pulse_half = 0;
+  push_bit(t, bit);
+  load_pulse(t, bit ? t->t_bit1 : t->t_bit0);
+}
+
 // A pause: the line is low, but the edge that ended the last pulse is a real
 // one, so its level holds for 1 ms first (TZX specification). A direct
 // recording ends in a level, not an edge.
@@ -167,6 +221,9 @@ void start_block(tape_state* t) {
   }
   // Since the last loop start or jump back, no block has made a signal.
   bool silent_loop = false;
+  // Jumps and calls taken since then: a ring of them would never end.
+  int silent_jumps = 0;
+  constexpr int kMaxSilentJumps = 256;
   for (;;) {
     if (t->pos >= t->len) {
       run_out(t);
@@ -200,12 +257,12 @@ void start_block(tape_state* t) {
         t->t_bit0 = rd16(t, body + 6);
         t->t_bit1 = rd16(t, body + 8);
         t->pulses_left = rd16(t, body + 10);
-        t->last_used = rd8(t, body + 12);
+        t->last_used = used_bits(rd8(t, body + 12));
         t->pause_ms = rd16(t, body + 13);
         t->data_len = rd24(t, body + 15);
         t->data_off = body + 18;
-        t->phase = PH_PILOT;
-        load_pulse(t, t->t_pilot);
+        t->phase = t->pulses_left ? PH_PILOT : PH_SYNC1;
+        load_pulse(t, t->pulses_left ? t->t_pilot : t->t_sync1);
         t->byte_idx = 0;
         t->bit_idx = 0;
         t->pulse_half = 0;
@@ -214,6 +271,11 @@ void start_block(tape_state* t) {
       case 0x12:  // pure tone
         t->t_pilot = rd16(t, body);
         t->pulses_left = rd16(t, body + 2);
+        if (t->pulses_left == 0) {  // no pulse at all
+          t->pos = body + 4;
+          t->block++;
+          continue;
+        }
         t->phase = PH_PILOT;
         // Pure tone ends without sync: reuse PILOT with a "no data" marker.
         t->data_len = 0;
@@ -224,6 +286,11 @@ void start_block(tape_state* t) {
         return;
       case 0x13:  // pulse sequence
         t->pulses_left = rd8(t, body);
+        if (t->pulses_left == 0) {
+          t->pos = body + 1;
+          t->block++;
+          continue;
+        }
         t->seq_idx = 0;
         t->data_off = body + 1;  // pulse table
         t->phase = PH_PULSESEQ;
@@ -233,28 +300,37 @@ void start_block(tape_state* t) {
       case 0x14:  // pure data
         t->t_bit0 = rd16(t, body);
         t->t_bit1 = rd16(t, body + 2);
-        t->last_used = rd8(t, body + 4);
+        t->last_used = used_bits(rd8(t, body + 4));
         t->pause_ms = rd16(t, body + 5);
         t->data_len = rd24(t, body + 7);
         t->data_off = body + 10;
-        t->phase = PH_DATA;
-        t->byte_idx = 0;
-        t->bit_idx = 0;
-        t->pulse_half = 0;
-        push_bit(t, (rd8(t, t->data_off) & 0x80) ? 1 : 0);  // first data bit
-        load_pulse(t, (rd8(t, t->data_off) & 0x80) ? t->t_bit1 : t->t_bit0);
         t->pos = t->data_off + t->data_len;
+        if (t->data_len == 0) {
+          if (t->pause_ms == 0) {
+            t->block++;
+            continue;
+          }
+          start_pause(t, t->pause_ms);
+          t->pause_ms = 0;
+          return;
+        }
+        start_data(t);
         return;
       case 0x15: {  // direct recording: each bit IS the level, no pulse pairs
         t->t_bit0 = rd16(t, body);  // t-states per sample
         t->pause_ms = rd16(t, body + 2);
-        t->last_used = rd8(t, body + 4);
+        t->last_used = used_bits(rd8(t, body + 4));
         t->data_len = rd24(t, body + 5);
         t->data_off = body + 8;
         t->pos = t->data_off + t->data_len;
-        if (t->data_len == 0) {  // degenerate: nothing to play
-          t->block++;
-          continue;
+        if (t->data_len == 0) {
+          if (t->pause_ms == 0) {
+            t->block++;
+            continue;
+          }
+          start_pause(t, t->pause_ms);
+          t->pause_ms = 0;
+          return;
         }
         t->phase = PH_DIRECT;
         t->byte_idx = 0;
@@ -292,6 +368,32 @@ void start_block(tape_state* t) {
           loop_back(t);
         } else {
           set_loops_left(t, 0);
+        }
+        continue;
+      }
+      case 0x23:    // jump: this many blocks forward or back
+      case 0x26:    // call: play other blocks, each up to its 0x27
+      case 0x27: {  // return
+        bool there = true;
+        if (id == 0x23) {
+          there = go_to_block(
+              t, int64_t{t->block} + static_cast<int16_t>(rd16(t, body)));
+        } else if (id == 0x26) {
+          t->call_pos = t->pos;
+          t->call_block = t->block;
+          t->calls = rd16(t, body);
+          t->call_idx = 0;
+          there = next_call(t);
+        } else if (t->calls != 0) {
+          there = next_call(t);
+        } else {  // a return with no call: play on
+          t->pos = body;
+          t->block++;
+        }
+        if (!there || ++silent_jumps > kMaxSilentJumps) {
+          t->error = 1;
+          run_out(t);
+          return;
         }
         continue;
       }
@@ -379,10 +481,11 @@ void pulse_done(tape_state* t) {
       load_pulse(t, t->t_sync2);
       return;
     case PH_SYNC2:
-      t->phase = PH_DATA;
-      t->pulse_half = 0;
-      push_bit(t, (rd8(t, t->data_off) & 0x80) ? 1 : 0);  // first data bit
-      load_pulse(t, (rd8(t, t->data_off) & 0x80) ? t->t_bit1 : t->t_bit0);
+      if (t->data_len == 0) {
+        next_block(t);
+        return;
+      }
+      start_data(t);
       return;
     case PH_DATA: {
       if (t->pulse_half == 0) {  // second half of the same bit
@@ -493,6 +596,8 @@ void tape_load(void* self, const void* buf) {
   // count (byte >> (7 - bit_idx)).
   tape_state* t = static_cast<tape_state*>(self);
   if (t->bit_idx > 7) t->bit_idx = 0;
+  t->last_used = used_bits(t->last_used);
+  t->calls = 0;
   t->ended = 0;  // the deck that ran out is gone
 }
 
@@ -631,6 +736,7 @@ void tape_rewind(const Device* dev) {
   t->error = 0;
   t->ended = 0;
   set_loops_left(t, 0);
+  t->calls = 0;
   t->bit_wr = t->bit_rd = 0;  // clear the decoded-bit scope ring
   t->playing = 0;
   if (was_playing) tape_play(dev, 1);
@@ -658,6 +764,7 @@ void tape_seek(const Device* dev, uint32_t block_ordinal) {
   t->error = 0;
   t->ended = 0;
   set_loops_left(t, 0);
+  t->calls = 0;
   t->bit_wr = t->bit_rd = 0;  // clear the decoded-bit scope ring
   t->playing = 0;
   if (was_playing) tape_play(dev, 1);  // start_block enters block_ordinal

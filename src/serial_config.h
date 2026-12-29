@@ -11,12 +11,12 @@
 
 // Serial backend types
 enum class SerialBackendType : std::uint8_t {
-  Null,        // Drop all data
-  File,        // Input/output files
-  HostSerial,  // Physical serial port
-  NullModem,   // Loopback
-  TcpSocket,   // TCP client
-  Plotter      // HP-GL plotter (HP 7470A)
+  Null = 0,        // Drop all data
+  File = 1,        // Input/output files
+  HostSerial = 2,  // Physical serial port
+  // 3 is not used: the numbers are in config files and on the text IPC.
+  TcpSocket = 4,  // TCP client
+  Plotter = 5     // HP-GL plotter (HP 7470A)
 };
 
 // Serial configuration

@@ -19,19 +19,19 @@ a hw-layer compromise — it is the hardware-honest model.
 
 ## 1. Port decode and the command accumulator
 
-Two write-only ports on the expansion I/O space. The golden master registers
-both by **high address byte** (`m4board_register_io`, `src/m4board.cpp:2941`);
-the data port additionally decodes the low byte, the execute port does not.
+Two write-only ports on the expansion I/O space, both decoded by **high address
+byte**; the data port additionally decodes the low byte, the execute port does
+not.
 
-| Port | Access | Effect | Golden master |
-|---|---|---|---|
-| `&FE00` (hi `0xFE`, lo `0x00`) | OUT | append the byte to the command accumulator | `m4board_out_handler_fe`, `:2925` (rejects lo≠0x00) |
-| `&FCxx` (hi `0xFC`, any lo) | OUT | latch + execute the accumulated command | `m4board_out_handler_fc`, `:2931` (ignores lo) |
-| upper-ROM read `&E800..` | IN | read the response window (§2) | serviced by the memory Device's ROM decode |
+| Port | Access | Effect |
+|---|---|---|
+| `&FE00` (hi `0xFE`, lo `0x00`) | OUT | append the byte to the command accumulator |
+| `&FCxx` (hi `0xFC`, any lo) | OUT | latch + execute the accumulated command |
+| upper-ROM read `&E800..` | IN | read the response window (§2), serviced by the memory Device's ROM decode |
 
-- **Edge semantics per access.** Each OUT to `&FE00` pushes exactly one byte
-  (`m4board_data_out`, `:2585`); each OUT to `&FCxx` fires exactly one execute
-  (`m4board_execute`, `:2587`). As with the FDC data register and the Symbiface
+- **Edge semantics per access.** Each OUT to `&FE00` pushes exactly one byte;
+  each OUT to `&FCxx` fires exactly one execute (`m4board_execute()` in
+  `src/m4board.cpp`, called by the bridge). As with the FDC data register and the Symbiface
   IDE/mouse pops (symbiface-device.md §1), a write is honoured **once per I/O
   access** — the Device must gate on the rising edge of `iorq && wr` with the
   decoded address, not on the level, so a WAIT-stretched OUT held across many
@@ -65,7 +65,7 @@ serves it from Device RAM rather than by mutating the attached image (below).
 **The response window.** Command results appear in a **2.5 KB** region
 (`RESPONSE_SIZE = 0xA00`) at ROM offset **`0x2800`**, which maps to CPC
 **`&E800`** when the M4 ROM is paged in; the ROM's link table at `&FF02` points
-there (`m4board_write_response`, `:2786`; `rom_base + 0x2800`). The ROM reads
+there. The ROM reads
 command-specific data from window offset **+3** (`respond_ok`, `:169`); the
 response layout is `[status, len_lo, len_hi, data…]` with `status = 0x00` OK /
 `0xFF` error at +0 and a command-level marker at +3. The size matters: the

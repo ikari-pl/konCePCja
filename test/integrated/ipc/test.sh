@@ -19,7 +19,7 @@ if ! command -v "$PYTHON" >/dev/null 2>&1; then
   # KONCPC_ALLOW_SKIP_IPC=1 to opt out deliberately.
   if [ "${KONCPC_ALLOW_SKIP_IPC:-0}" = "1" ]; then
     echo "SKIP: no $PYTHON on PATH (KONCPC_ALLOW_SKIP_IPC=1)"
-    exit 0
+    exit 77
   fi
   echo "FAIL: no $PYTHON on PATH -- the IPC suite cannot run"
   exit 1

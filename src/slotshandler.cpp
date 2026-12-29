@@ -5,12 +5,17 @@
 
 #include "slotshandler.h"
 
+#ifdef KONCPC_ULTRA
+#include "ultra_ports.h"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -100,14 +105,17 @@ file_loader files_loader_list[] = {
      },
      [](FILE* file) -> int { return ipf_load(file, &driveB); }},
 
-    // Native flux containers (drive-A only — the FDC's flux capture is
-    // side-0/drive-A-only). They carry no legacy t_drive sector view; the
+    // Native side-0 flux containers carry no legacy t_drive sector view. The
     // flux itself is transcoded to SCP by flux::to_scp in the mirror branch
     // below, so the loader is a validated no-op that just lets dispatch
     // reach that branch.
     {DRIVE::DSK_A, ".scp", [](const std::string&) -> int { return 0; },
      [](FILE*) -> int { return 0; }},
     {DRIVE::DSK_A, ".hfe", [](const std::string&) -> int { return 0; },
+     [](FILE*) -> int { return 0; }},
+    {DRIVE::DSK_B, ".scp", [](const std::string&) -> int { return 0; },
+     [](FILE*) -> int { return 0; }},
+    {DRIVE::DSK_B, ".hfe", [](const std::string&) -> int { return 0; },
      [](FILE*) -> int { return 0; }},
     {DRIVE::DSK_A, ".a2r", [](const std::string&) -> int { return 0; },
      [](FILE*) -> int { return 0; }},
@@ -1190,7 +1198,7 @@ int snapshot_save_machine(subcycle::Machine& m, const std::string& filename,
     dword dwFlags = 0;
     if (cr.vsync) dwFlags |= 1;
     if (cr.hsync) dwFlags |= 2;
-    if (cr.vta) dwFlags |= 0x80;
+    if (cr.in_vta) dwFlags |= 0x80;
     sh.crtc_flags[0] = dwFlags & 0xFF;
     sh.crtc_flags[1] = (dwFlags >> 8) & 0xFF;
   }
@@ -1245,6 +1253,9 @@ int snapshot_load(FILE* pfile, SnapshotSiliconDisc silicon_disc) {
   // machine not up yet: nothing to restore into
   if (m == nullptr) return ERR_SNA_INVALID;
   int const rc = snapshot_load_machine(*m, pfile, silicon_disc);
+#ifdef KONCPC_ULTRA
+  if (rc == 0) subcycle_bridge_disconnect_ultra();
+#endif
   // Restore is the replay's own load. One that failed changed nothing.
   if (rc == 0 && silicon_disc == SnapshotSiliconDisc::Keep)
     session_end_playback();
@@ -1263,8 +1274,20 @@ int snapshot_load(const std::string& filename,
   return rc;
 }
 
+namespace {
+// Runs `load` with the machine held. A snapshot is another program: frontends
+// are told, as of a reset, so that they read again what they show.
+int load_and_announce(const std::function<int()>& load) {
+  return cpc_with_machine_held([&] {
+    int const rc = load();
+    if (rc == 0) cpc_announce_reset({});
+    return rc;
+  });
+}
+}  // namespace
+
 int snapshot_load_alone(const std::string& filename) {
-  return cpc_with_machine_held([&] { return snapshot_load(filename); });
+  return load_and_announce([&] { return snapshot_load(filename); });
 }
 
 int snapshot_save_alone(const std::string& filename) {
@@ -1276,7 +1299,7 @@ int slot_insert(t_slot& slot, const std::string& path);  // defined below
 }  // namespace
 
 int snapshot_insert(const std::string& path) {
-  return cpc_with_machine_held([&] { return slot_insert(CPC.snapshot, path); });
+  return load_and_announce([&] { return slot_insert(CPC.snapshot, path); });
 }
 
 int tape_insert(FILE* pfile) {
@@ -1411,13 +1434,33 @@ int cartridge_load(FILE* file) {
   return ERR_FILE_UNSUPPORTED;
 }
 
+bool drive_takes_image(uint8_t unit) {
+#ifdef KONCPC_ULTRA
+  return UltraPorts::accepts_image(unit);
+#else
+  return unit < 2;
+#endif
+}
+
+bool drive_takes_flux(uint8_t unit) {
+  if (!drive_takes_image(unit)) return false;
+  if (unit == 0) return true;
+#ifdef KONCPC_ULTRA
+  const char* b = std::getenv("KONCPC_ULTRA_DRIVE_B");
+  return b && std::string_view(b) == "image";
+#else
+  return false;
+#endif
+}
+
 std::string drive_extensions(const DRIVE drive) {
   switch (drive) {
     case DRIVE::DSK_A:
-      // Flux containers are drive-A-only (side-0/drive-A flux capture).
+      if (!drive_takes_image(0)) return {};
       return ".dsk.ipf.raw.scp.hfe.a2r";
     case DRIVE::DSK_B:
-      return ".dsk.ipf.raw";
+      if (!drive_takes_image(1)) return {};
+      return drive_takes_flux(1) ? ".dsk.ipf.raw.scp.hfe" : ".dsk.ipf.raw";
     case DRIVE::TAPE:
       return ".cdt.voc";
     case DRIVE::SNAPSHOT:
@@ -1526,7 +1569,10 @@ int disc_image_check(DRIVE drive, const std::string& extension, bool from_file,
   int rc = 0;
   if (extension == ".dsk") {
     rc = dsk_load_bytes(bytes.data(), bytes.size(), scratch.get());
-  } else if (drive == DRIVE::DSK_A) {
+  } else if (drive == DRIVE::DSK_A || extension == ".hfe" ||
+             extension == ".scp") {
+    if (drive == DRIVE::DSK_B && !drive_takes_flux(1))
+      return ERR_FILE_UNSUPPORTED;
     scp = flux::to_scp(bytes.data(), bytes.size(), extension);
     if (scp.empty()) rc = ERR_DSK_INVALID;
   } else {
@@ -1568,6 +1614,12 @@ int disc_insert_next(t_slot& slot) {
 }
 
 int file_load(t_slot& slot) {
+  if ((slot.drive == DRIVE::DSK_A && !drive_takes_image(0)) ||
+      (slot.drive == DRIVE::DSK_B && !drive_takes_image(1))) {
+    if (!slot.file.empty())
+      LOG_ERROR("Drive is reserved for Ultra or disabled");
+    return ERR_FILE_UNSUPPORTED;
+  }
   if (slot.file.empty()) {
     // Special casing because this is not an error if called from loadSlots
     LOG_VERBOSE("Ignoring empty filename passed to file_load.")
@@ -1655,10 +1707,15 @@ int file_load(t_slot& slot) {
     int ret = file ? loader.load_from_file(file)
                    : loader.load_from_filename(slot.file);
     if (file) fclose(file);
-    // The tape loaders read and check the whole file before they touch the
-    // deck: a tape that is refused leaves the one there, and is no change.
-    if (ret != 0 && slot.drive == DRIVE::TAPE) {
-      LOG_ERROR("Refused " << slot.file << ": the deck keeps its tape");
+    // The tape and cartridge loaders read and check the whole file before they
+    // touch the deck or the port: one that is refused leaves what is there,
+    // and is no change.
+    if (ret != 0 &&
+        (slot.drive == DRIVE::TAPE || slot.drive == DRIVE::CARTRIDGE)) {
+      LOG_ERROR("Refused " << slot.file << ": the "
+                           << (slot.drive == DRIVE::TAPE
+                                   ? "deck keeps its tape"
+                                   : "port keeps its cartridge"));
       return ret;
     }
     // Whatever the outcome, the drive no longer holds what it held: a zip
@@ -1718,20 +1775,20 @@ int file_load(t_slot& slot) {
       // content-sniffing dispatcher (flux::to_scp) into an in-memory SCP
       // capture. For .ipf/.raw the loader above ran ipf_load into driveA (the
       // sector view disc-tools/DSK-export need), and to_scp falls back to that
-      // mirror only for CAPS-encoder IPFs. Flux is drive-A-only (fdc.cpp
-      // sel_media), so drive B keeps the legacy path.
-      if (slot.drive == DRIVE::DSK_A) {
+      // mirror only for CAPS-encoder IPFs. IPF/RAW in B retain the sector view.
+      if (slot.drive == DRIVE::DSK_A || !disc_scp.empty()) {
         // Transcoded by the check above: no flux, no load, and nothing
         // changed.
-        subcycle_bridge_insert_media(std::move(disc_scp), true, 0, slot.file,
-                                     zip_inner, saves_seen, &as_read);
+        subcycle_bridge_insert_media(
+            std::move(disc_scp), true, slot.drive == DRIVE::DSK_B ? 1 : 0,
+            slot.file, zip_inner, saves_seen, &as_read);
         announce(true);
         return 0;  // flux transcode is the authority: a successful decode is a
                    // successful load even when the sector-view loader
                    // (ipf_load) failed or was stubbed out in a clean build.
       }
       LOG_INFO(
-          "subcycle engine: flux is drive-A-only — IPF/RAW in "
+          "subcycle engine: IPF/RAW in "
           "drive B keeps the host sector view");
       announce(ret == 0);
     } else if (slot.drive == DRIVE::CARTRIDGE) {

@@ -1,26 +1,19 @@
 #include <gtest/gtest.h>
 
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#endif
-
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "ipc_test_client.h"
 #include "koncepcja.h"
 #include "koncepcja_ipc_server.h"
+#include "net_socket.h"
 #include "z80_view.h"
 
 extern t_z80regs z80;
@@ -39,82 +32,12 @@ constexpr size_t kBankSize = 16 * 1024;
 // Forward-declare the server so send_command can query its actual port
 static KoncepcjaIpcServer* g_test_server = nullptr;
 
-// The port the server has bound, or 0 if it has not within 10 s.  port() is
-// 0 until the listener thread is up, so this waits for that signal rather
-// than trusting a fixed delay: a slow Windows runner has taken more than
-// 200 ms to bind (beads-00tl).
-int listening_port(const KoncepcjaIpcServer& server) {
-  for (int i = 0; i < 400; i++) {
-    if (int const port = server.port(); port > 0) return port;
-    std::this_thread::sleep_for(std::chrono::milliseconds(25));
-  }
-  return 0;
-}
-
 std::string send_command(const std::string& command) {
-  int port = g_test_server ? listening_port(*g_test_server) : 6543;
-  EXPECT_GT(port, 0) << "test IPC server never bound a port";
-  if (port <= 0) return "";
-#ifdef _WIN32
-  SOCKET fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  EXPECT_NE(fd, INVALID_SOCKET);
-  if (fd == INVALID_SOCKET) return "";
-#else
-  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  EXPECT_GE(fd, 0);
-  if (fd < 0) return "";
-#endif
-
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(static_cast<uint16_t>(port));
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-  bool connected = false;
-  for (int attempt = 0; attempt < 100 && !connected; attempt++) {
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
-      connected = true;
-      break;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  EXPECT_TRUE(connected);
-  if (!connected) {
-#ifdef _WIN32
-    closesocket(fd);
-#else
-    ::close(fd);
-#endif
+  if (g_test_server == nullptr) {
+    ADD_FAILURE() << "send_command called with no test server running";
     return "";
   }
-
-  std::string line = command + "\n";
-#ifdef _WIN32
-  int written = send(fd, line.data(), static_cast<int>(line.size()), 0);
-  EXPECT_EQ(written, static_cast<int>(line.size()));
-  shutdown(fd, SD_SEND);
-#else
-  ssize_t written = ::write(fd, line.data(), line.size());
-  EXPECT_EQ(written, static_cast<ssize_t>(line.size()));
-  shutdown(fd, SHUT_WR);
-#endif
-
-  std::string response;
-  char buffer[4096];
-#ifdef _WIN32
-  int n = 0;
-  while ((n = recv(fd, buffer, sizeof(buffer), 0)) > 0) {
-    response.append(buffer, buffer + n);
-  }
-  closesocket(fd);
-#else
-  ssize_t n = 0;
-  while ((n = ::read(fd, buffer, sizeof(buffer))) > 0) {
-    response.append(buffer, buffer + n);
-  }
-  ::close(fd);
-#endif
-  return response;
+  return ipc_send_command(*g_test_server, command);
 }
 
 // Create a valid CPC ROM file (16K, type byte 0x01 = background ROM)
@@ -138,23 +61,18 @@ std::string create_test_rom(const std::filesystem::path& dir,
 class RomSlotsTest : public testing::Test {
  protected:
   static void SetUpTestSuite() {
-#ifdef _WIN32
-    WSADATA wsa;
-    WSAStartup(MAKEWORD(2, 2), &wsa);
-#endif
+    net::startup();
     CPC.snd_enabled = 0;
     g_test_server = &server;
     server.start();
-    ASSERT_GT(listening_port(server), 0)
+    ASSERT_GT(ipc_listening_port(server), 0)
         << "test IPC server never bound a port";
   }
 
   static void TearDownTestSuite() {
     server.stop();
     g_test_server = nullptr;
-#ifdef _WIN32
-    WSACleanup();
-#endif
+    net::cleanup();
   }
 
   void SetUp() override {
@@ -339,33 +257,24 @@ TEST_F(RomSlotsTest, RomInfoRejectsSlot32) {
   EXPECT_TRUE(resp.find("ERR 400 slot must be 0-31") != std::string::npos);
 }
 
-TEST_F(RomSlotsTest, ArraySizeIsMaxRomSlots) {
-  for (int i = 0; i < MAX_ROM_SLOTS; i++) {
-    CPC.rom_file[i] = "slot_" + std::to_string(i);
-  }
-  for (int i = 0; i < MAX_ROM_SLOTS; i++) {
-    EXPECT_EQ(CPC.rom_file[i], "slot_" + std::to_string(i));
-  }
-  for (int i = 0; i < MAX_ROM_SLOTS; i++) {
-    CPC.rom_file[i] = "";
-  }
-}
-
+// A config written when there were 16 slots leaves the others empty.
 TEST_F(RomSlotsTest, BackwardCompatibility16SlotConfig) {
+  std::filesystem::path const cfg = tmp_dir / "old.cfg";
+  {
+    std::ofstream f(cfg);
+    f << "[rom]\n";
+    for (int i = 0; i < 16; i++) {
+      f << "slot" << (i < 10 ? "0" : "") << i << "=old" << i << ".rom\n";
+    }
+  }
+  auto const loaded = std::make_unique<t_CPC>();
+  loaded->rom_file[16] = "stale.rom";
+  loadConfiguration(*loaded, cfg.string());
   for (int i = 0; i < 16; i++) {
-    CPC.rom_file[i] = "legacy_rom_" + std::to_string(i);
+    EXPECT_EQ(loaded->rom_file[i], "old" + std::to_string(i) + ".rom");
   }
   for (int i = 16; i < MAX_ROM_SLOTS; i++) {
-    CPC.rom_file[i] = "";
-  }
-  for (int i = 0; i < 16; i++) {
-    EXPECT_EQ(CPC.rom_file[i], "legacy_rom_" + std::to_string(i));
-  }
-  for (int i = 16; i < MAX_ROM_SLOTS; i++) {
-    EXPECT_EQ(CPC.rom_file[i], "");
-  }
-  for (int i = 0; i < MAX_ROM_SLOTS; i++) {
-    CPC.rom_file[i] = "";
+    EXPECT_EQ(loaded->rom_file[i], "") << i;
   }
 }
 

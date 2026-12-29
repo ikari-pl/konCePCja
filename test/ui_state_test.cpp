@@ -158,17 +158,6 @@ TEST_F(UIStateTest, VirtualKeyboardCapsLockIsSticky) {
   EXPECT_FALSE(imgui_state.vkeyboard_caps_lock);
 }
 
-// ─── Memory tool ──────────────────────────────────
-
-TEST_F(UIStateTest, MemoryToolStartsClosed) {
-  EXPECT_FALSE(imgui_state.show_memory_tool);
-}
-
-TEST_F(UIStateTest, OpeningMemoryToolSetsFlag) {
-  imgui_state.show_memory_tool = true;
-  EXPECT_TRUE(imgui_state.show_memory_tool);
-}
-
 // ─── About dialog ─────────────────────────────────
 
 TEST_F(UIStateTest, AboutStartsClosed) { EXPECT_FALSE(imgui_state.show_about); }
@@ -327,17 +316,6 @@ TEST_F(UIStateTest, DriveLEDsStartOff) {
   EXPECT_FALSE(host_status().drive_b_led);
 }
 
-// ─── Memory tool defaults ────────────────────────
-
-TEST_F(UIStateTest, MemoryToolDefaultBytesPerLine) {
-  EXPECT_EQ(imgui_state.mem_bytes_per_line, 16);
-}
-
-TEST_F(UIStateTest, MemoryToolDefaultFilterOff) {
-  EXPECT_EQ(imgui_state.mem_filter_value, -1);
-  EXPECT_EQ(imgui_state.mem_display_value, -1);
-}
-
 // ─── Tape state ──────────────────────────────────
 
 TEST_F(UIStateTest, TapeBlocksStartEmpty) {
@@ -375,7 +353,6 @@ TEST_F(UIStateTest, AllDialogsCanBeClosed) {
   imgui_state.show_about = true;
   imgui_state.show_quit_confirm = true;
   imgui_state.show_devtools = true;
-  imgui_state.show_memory_tool = true;
   imgui_state.show_vkeyboard = true;
 
   imgui_state.show_menu = false;
@@ -383,7 +360,6 @@ TEST_F(UIStateTest, AllDialogsCanBeClosed) {
   imgui_state.show_about = false;
   imgui_state.show_quit_confirm = false;
   imgui_state.show_devtools = false;
-  imgui_state.show_memory_tool = false;
   imgui_state.show_vkeyboard = false;
 
   EXPECT_FALSE(imgui_state.show_menu);
@@ -391,7 +367,6 @@ TEST_F(UIStateTest, AllDialogsCanBeClosed) {
   EXPECT_FALSE(imgui_state.show_about);
   EXPECT_FALSE(imgui_state.show_quit_confirm);
   EXPECT_FALSE(imgui_state.show_devtools);
-  EXPECT_FALSE(imgui_state.show_memory_tool);
   EXPECT_FALSE(imgui_state.show_vkeyboard);
 }
 

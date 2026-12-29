@@ -1,5 +1,4 @@
-/* record_replay.h — deterministic input record/replay for the sub-cycle CPC
- * (Gate B2, beads-icz0).
+/* record_replay.h — deterministic input record/replay for the sub-cycle CPC.
  *
  * WHY: the differential harness (test/hw/diff_harness.h) needs to replay a
  * frozen input trace as a CI corpus — "apply input event at cycle N", exactly,

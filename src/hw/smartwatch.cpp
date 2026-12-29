@@ -119,8 +119,7 @@ void sw_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
 
 void sw_dev_reset(void* self) {
   sw_state* w = self_of(self);
-  // The golden master's smartwatch_reset: FSM to idle; plugged and the
-  // host-fed clock persist.
+  // FSM to idle; plugged and the host-fed clock persist.
   w->state = SW_IDLE;
   w->bit_index = 0;
   w->shift = 0;

@@ -19,6 +19,7 @@
 #include "host_surface.h"
 #include "keyboard.h"
 #include "koncepcja.h"
+#include "koncepcja_ipc_server.h"
 #include "log.h"
 #include "remote_input.h"
 #include "vjoystick_map.h"
@@ -68,6 +69,12 @@ void input_notice(const std::string& why) {
 #else
   LOG_INFO("--connect: " << why);
 #endif
+}
+
+// What a person tried needs a machine in this process: said, so the key or
+// the drop does not look broken.
+void not_in_connect(const std::string& what) {
+  input_notice(what + " needs a machine in this window: do it on the core");
 }
 
 remote::RemoteInputSink& remote_input() {
@@ -476,7 +483,10 @@ void koncpc_connect_debug_frame() {
 }
 
 bool koncpc_connect_menu_action(int action) {
-  if (!koncpc_action_available(action)) return false;
+  if (!koncpc_action_available(action)) {
+    not_in_connect("This action");
+    return false;
+  }
   switch (action) {
     case KONCPC_GUI:
       // F1 pauses a local machine and opens its menu; that menu acts on a
@@ -557,8 +567,7 @@ std::optional<std::string> koncpc_connect_ipc(
   if (cmd == "screenshot" && parts.size() == 3 && parts[1] == "window") {
     // The whole window, chrome included, as the next present draws it.
     const std::string& path = parts[2];
-    std::error_code ec;
-    std::filesystem::remove(path, ec);
+    if (!ipc_is_safe_path(path)) return "ERR 403 path-traversal-blocked\n";
     std::uint64_t const before = video_window_screenshots_taken();
     video_request_window_screenshot(path);
     auto const deadline =
@@ -566,7 +575,7 @@ std::optional<std::string> koncpc_connect_ipc(
     // Done when the flip served the request: the file is whole (or failed).
     while (std::chrono::steady_clock::now() < deadline) {
       if (video_window_screenshots_taken() != before) {
-        return std::string(std::filesystem::exists(path, ec)
+        return std::string(video_window_screenshot_written()
                                ? "OK\n"
                                : "ERR 500 write-failed\n");
       }
@@ -576,10 +585,14 @@ std::optional<std::string> koncpc_connect_ipc(
   }
 #endif
   if (cmd == "screenshot" && parts.size() == 1) {
-    dumpScreen();
-    return std::string("OK\n");
+    kcpc::Status const saved = dumpScreen();
+    if (saved == kcpc::Status::kNotPresent)
+      return std::string("ERR 503 no-frame\n");
+    return std::string(saved == kcpc::Status::kOk ? "OK\n"
+                                                  : "ERR 500 write-failed\n");
   }
   if (cmd == "screenshot" && parts.size() == 2) {
+    if (!ipc_is_safe_path(parts[1])) return "ERR 403 path-traversal-blocked\n";
     std::vector<std::uint8_t> rgb;
     std::uint64_t seq = 0;
     bool paused = false;
@@ -683,12 +696,12 @@ void handle_event(const SDL_Event& event) {
         break;
       }
       // The host's chords (Cmd/Ctrl+K/O/S) are the frontend's and never
-      // reach the CPC, as locally; their actions need a local machine or the
-      // machine-control slice (beads-3sp.5), so they do nothing here yet.
+      // reach the CPC, as locally; their actions need a local machine.
       bool const ctrl = (event.key.mod & SDL_KMOD_CTRL) != 0;
       bool const cmd_key = (event.key.mod & SDL_KMOD_GUI) != 0;
       if (host_chord_for(event.key.key, ctrl, cmd_key, kHostChordApple,
                          CPC.host_chords != 0) != HostChord::None) {
+        if (!event.key.repeat) not_in_connect("This shortcut");
         break;
       }
       CPCScancode const scancode =
@@ -732,6 +745,9 @@ void handle_event(const SDL_Event& event) {
     case SDL_EVENT_JOYSTICK_BUTTON_UP:
     case SDL_EVENT_JOYSTICK_AXIS_MOTION:
       koncpc_handle_controller_event(event);
+      break;
+    case SDL_EVENT_DROP_FILE:
+      not_in_connect("Dropping a file");
       break;
     case SDL_EVENT_QUIT:
       koncpc_quit_from_sdl_event();
