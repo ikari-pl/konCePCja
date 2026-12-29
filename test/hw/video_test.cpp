@@ -968,6 +968,9 @@ std::vector<std::pair<int, int>> sprite_write_mid_line(int id, int extra,
                                                        Write write) {
   PlusRig rig(0);
   bus_set_palette(&rig.board, 17, 0x0, 0xF, 0xF);  // sprite pen 1: cyan
+  // Set a uniform background behind the sprites.
+  for (int pen = 0; pen < 16; ++pen)
+    bus_set_palette(&rig.board, pen, 0xF, 0xF, 0x0);
   for (int i = 0; i < 10 * 256; ++i)
     bus_pgwrite(&rig.board, static_cast<uint16_t>(0x4000 + i), 1);
   for (int i = 0; i < 10; ++i) {
@@ -993,7 +996,11 @@ std::vector<std::pair<int, int>> sprite_write_mid_line(int id, int extra,
       last = x;
     }
     for (int x = first; first >= 0 && x <= last; ++x)
-      if (rig.px(x, y) != kCyan) lost.emplace_back(x, y);
+      if (rig.px(x, y) != kCyan) {
+        EXPECT_EQ((x - first) / 64, id) << "x=" << x << " y=" << y;
+        EXPECT_EQ(rig.px(x, y), kYellow);
+        lost.emplace_back(x, y);
+      }
   }
   return lost;
 }
@@ -1005,6 +1012,9 @@ void expect_lost_quarter(const std::vector<std::pair<int, int>>& lost,
   if (lost.empty()) return;
   ++*hits;
   ASSERT_EQ(lost.size(), 4u);
+  // 640 master cycles from HSYNC at column -14 is character 26.
+  EXPECT_EQ(lost.front().first, 26 * 16 + 4);
+  EXPECT_EQ(lost.front().second, 100);
   for (const auto& p : lost) {
     EXPECT_EQ(p.second, lost[0].second) << "one line";
     EXPECT_EQ(p.first % 16, 4 + (&p - lost.data())) << "pixels 4 to 7";
