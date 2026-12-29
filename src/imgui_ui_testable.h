@@ -183,6 +183,11 @@ inline void restore_toggle_values(bool* const* toggles, const bool* old_values,
 }
 
 // ── Pause hub: the media row ────────────────────────────────────────────────
+// The deck and KCPC report the block count itself at end of tape.
+inline int tape_display_block(int ordinal, int blocks) {
+  return ordinal < blocks ? ordinal + 1 : blocks;
+}
+
 // The hub's Eject buttons, in the order they are drawn: Disk A, Disk B, Tape.
 // A button is enabled only while something is in that drive/deck — the same
 // presence the Media menu's Eject items key on. Pure so the enable logic is

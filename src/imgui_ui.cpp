@@ -2808,7 +2808,9 @@ void render_connect_status() {
     const auto tape = koncpc_connect_debug_target().tape_scope();
     if (tape && tape->blocks > 0) {
       ImGui::SameLine();
-      ImGui::Text("TAPE %d/%d", tape->current_block + 1, tape->blocks);
+      ImGui::Text("TAPE %d/%d",
+                  tape_display_block(tape->current_block, tape->blocks),
+                  tape->blocks);
       draw_tape_scope(*tape, tape->motor && tape->playing, true);
     }
   } else {
@@ -3081,7 +3083,8 @@ void imgui_render_statusbar() {
       if (tape_loaded && tape_blocks > 0) {
         ImGui::SameLine(0, ui_dpi_px(4));
         char blockStr[32];
-        snprintf(blockStr, sizeof(blockStr), "%d/%d", scope.current_block + 1,
+        snprintf(blockStr, sizeof(blockStr), "%d/%d",
+                 tape_display_block(scope.current_block, tape_blocks),
                  tape_blocks);
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.60f, 0.60f, 1.0f));
         ImGui::AlignTextToFramePadding();

@@ -15,6 +15,13 @@
 #include "imgui_ui_testable.h"
 #include "koncepcja.h"
 
+TEST(TapeDisplayBlock, CountsFromOneAndStopsAtTheFinalBlock) {
+  EXPECT_EQ(0, tape_display_block(0, 0));
+  EXPECT_EQ(1, tape_display_block(0, 260));
+  EXPECT_EQ(260, tape_display_block(259, 260));
+  EXPECT_EQ(260, tape_display_block(260, 260));
+}
+
 // ── Debugger step group ─────────────────────────────────────────────────────
 
 TEST(DebugStepControls, StepsOnlyWhilePausedAndNoWalkIsRunning) {
