@@ -1262,7 +1262,7 @@ working directory.
 
 | Command | Description |
 |---------|-------------|
-| `plotter status` | `OK pen=<n> pen_down=0\|1 x=<x> y=<y> segments=<n>`. `ERR 409 z80-not-idle` when the machine could not be read between two frames (also for `plotter clear`) |
+| `plotter status` | `OK pen=<n> pen_down=0\|1 x=<x> y=<y> segments=<n> page_overflow=0\|1`. The page holds 16,384 segments. The first segment that does not fit sets `page_overflow=1`. The preview and SVG contain only the stored portion. Use `plotter clear` to start a fresh page and reset the flag. `ERR 409 z80-not-idle` when the machine could not be read between two frames (also for `plotter clear`) |
 | `plotter export [path]` | Write the current drawing as SVG (default `plotter_output.svg`). Reply `OK exported to <path>`. Errors: `ERR 403 path-traversal-blocked` (absolute path or `..`); `ERR 500 export-failed cannot-open <reason>` (the file could not be created); `ERR 500 export-failed write-error <reason>` (opened, but a write or the final flush failed, e.g. disk full); `ERR 500 export-failed machine-busy <reason>` (the machine could not be read between two frames; no file is written). The token after `export-failed` is stable; for the first two `<reason>` is the OS's `strerror` text (locale-dependent, for humans) and runs to the end of the line |
 | `plotter clear` | Discard all drawn segments. `OK` |
 | `plotter` (no or unknown subcommand) | `ERR 400 usage: plotter (status\|export [path]\|clear)` |
