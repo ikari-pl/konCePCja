@@ -10,8 +10,8 @@
 // inside its process:
 //
 //   kill -USR1 <pid>   ->  save the CRTC, drmDropMaster, stop on success
-//   kill -CONT <pid>   ->  resume the launcher before asking it to reacquire
-//   kill -USR2 <pid>   ->  drmSetMaster, restore the CRTC (panel is back)
+//   kill -USR2 <pid>   ->  queue drmSetMaster and CRTC restoration
+//   kill -CONT <pid>   ->  resume the launcher with the restore pending
 //
 // This is a working stand-in for lv_linux_drm_release()/acquire() upstream.
 #define _GNU_SOURCE

@@ -3,7 +3,7 @@
 # then hand it back — the way the vendor UI's own apps would if they were
 # separate DRM clients.
 #
-# Why stopping the launcher is unavoidable: DRM allows exactly one master per
+# The stock launcher holds the display. DRM allows exactly one master per
 # device, and k230_phone_ui never calls drmDropMaster (verified: no such symbol
 # in its binary). So drmSetMaster returns EBUSY and drmModeSetPlane returns
 # EACCES while it runs — even as root, and even for the five idle overlay
@@ -66,7 +66,11 @@ stop_launcher() {
 
 start_launcher() { "$LAUNCHER" start >/dev/null 2>&1; }
 
-if yield_display; then
+if [ "${1:-}" = --display-released ]; then
+  # The parent called lv_linux_drm_release() and will reacquire after exit.
+  # Never signal or restart that launcher, even when starting the app fails.
+  shift
+elif yield_display; then
   trap 'reclaim_display' EXIT INT TERM
 else
   trap 'start_launcher' EXIT INT TERM

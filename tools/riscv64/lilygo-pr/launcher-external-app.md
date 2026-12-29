@@ -45,10 +45,14 @@ static int launch_external_app(const char * cmd)
 Then an app entry, e.g.:
 
 ```c
-launch_external_app("/root/koncepcja/koncepcja-app.sh");
+launch_external_app("/root/koncepcja/koncepcja-app.sh --display-released");
 ```
 
 ## Notes
+
+- Pass `--display-released` first when the parent has released DRM master.
+  The wrapper then leaves the parent running and lets it restore the panel.
+  Omit the flag for a standalone launch from the stock system.
 
 - `system()` blocks, which is what we want: one full-screen app at a time, and
   the UI is not running while the panel belongs to someone else.
