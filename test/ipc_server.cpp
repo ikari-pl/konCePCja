@@ -1594,6 +1594,10 @@ TEST_F(IpcServerTest, PauseLeaseFailsFastWhileTheZ80ThreadIsKnownStuck) {
 // thread is stuck: ERR 409 z80-not-idle (the code `step` always used), no
 // change, and the machine handed back running.
 TEST_F(IpcServerTest, LeaseTakingCommandsFailClosedOnAStuckZ80Thread) {
+  // A missing board makes reset wait up to a second for a rebuild before
+  // it even asks for a lease. Only the frame runner should be stuck here.
+  TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
+  ASSERT_TRUE(rom.started());
   std::filesystem::path const bin = "test/.ipc_stuck_z80.bin";
   {
     std::ofstream(bin, std::ios::binary) << std::string(16, '\x5A');
