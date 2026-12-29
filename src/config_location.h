@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -268,6 +269,85 @@ struct UserFileMoves {
   std::vector<std::string> moved;   // "<from> -> <to>"
   std::vector<std::string> kept;    // left in place: the destination exists
   std::vector<std::string> failed;  // "<path>: <error>"
+};
+
+// Only the live session uses a relocated path until all its files are
+// safe. Keep the original INI key for a retry, and keep Sparkle from
+// replacing the bundle while any migration (including sidecars) is pending.
+class BundleMigration {
+ public:
+  void record(const UserFileMoves& report, const std::string& key = {},
+              const std::filesystem::path& source = {}) {
+    if (report.kept.empty() && report.failed.empty()) return;
+    if (problem_.empty()) {
+      problem_ =
+          report.failed.empty() ? report.kept.front() : report.failed.front();
+    }
+    if (!key.empty()) retry_.insert(key);
+    if (!source.empty()) sources_.insert(source);
+  }
+
+  // A later launch can use a different -c or omit an -O. Remember custom
+  // sources outside the bundle, independently of any one config. Only check
+  // for leftovers here: a saved name never authorizes moving a file.
+  void check_sources(const std::filesystem::path& contents,
+                     const std::filesystem::path& user) {
+    namespace fs = std::filesystem;
+    if (contents.empty() || user.empty()) return;
+    const auto file = user / ".pending-bundle-moves";
+    std::error_code ec;
+    const auto status = fs::symlink_status(file, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+      problem_ = file.string() + ": " + ec.message();
+      return;
+    }
+    if (fs::exists(status)) {
+      std::ifstream in;
+      if (fs::is_regular_file(status)) in.open(file, std::ios::binary);
+      if (!in.is_open()) {
+        problem_ = "Cannot read " + file.string();
+        return;
+      }
+      std::string name;
+      while (std::getline(in, name, '\0')) {
+        const auto relative = fs::path(name).lexically_normal();
+        if (in.eof() || relative.empty() ||
+            (*relative.begin() != "Resources" &&
+             *relative.begin() != "MacOS")) {
+          problem_ = "Invalid entry in " + file.string();
+          return;
+        }
+        const auto source = contents / relative;
+        sources_.erase(source);
+        const auto st = fs::symlink_status(source, ec);
+        if (ec == std::errc::no_such_file_or_directory) continue;
+        if (fs::is_directory(st) && fs::is_empty(source, ec) && !ec) continue;
+        if (problem_.empty()) problem_ = source.string();
+      }
+      if (!in.eof()) {
+        problem_ = "Cannot read " + file.string();
+        return;
+      }
+    }
+    if (sources_.empty()) return;
+    fs::create_directories(user, ec);
+    std::ofstream out(file, std::ios::binary | std::ios::app);
+    for (const auto& source : sources_) {
+      out << source.lexically_relative(contents).generic_string() << '\0';
+    }
+    out.close();
+    if (!out)
+      problem_ += " (cannot record for next launch in " + file.string() + ")";
+  }
+
+  bool pending() const { return !problem_.empty(); }
+  const std::string& problem() const { return problem_; }
+  bool retry(const std::string& key) const { return retry_.count(key) != 0; }
+
+ private:
+  std::set<std::string> retry_;
+  std::set<std::filesystem::path> sources_;
+  std::string problem_;
 };
 
 // Moves `src` to `dst` by copying, then deleting the original. A file moves

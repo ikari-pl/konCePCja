@@ -370,6 +370,77 @@ TEST(MoveUserFiles, NeverReplacesAFileAtTheDestination) {
   EXPECT_EQ(1u, r.moved.size());
 }
 
+TEST(MoveUserFiles, OnlyCompletedRelocationsCanBeSavedBeforeAnUpdate) {
+  TempTree t;
+  t.write("app/custom/a.sna", "original");
+  t.write("app/custom/b.sna", "second");
+  t.write("user/custom/a.sna", "existing");
+  auto const migrate = [&] {
+    BundleMigration migration;
+    UserFileMoves report;
+    move_user_files(t.root / "app/custom", t.root / "user/custom", report);
+    migration.record(report, "snap_path");
+    return migration;
+  };
+  auto const first = migrate();
+  EXPECT_TRUE(first.pending());
+  EXPECT_TRUE(first.retry("snap_path"));
+  EXPECT_FALSE(first.retry("cart_path"));
+  EXPECT_EQ("original", t.read("app/custom/a.sna"));
+  EXPECT_EQ("existing", t.read("user/custom/a.sna"));
+  EXPECT_EQ("second", t.read("user/custom/b.sna"));
+  fs::rename(t.root / "user/custom/a.sna", t.root / "user/custom/other.sna");
+  auto const second = migrate();
+  EXPECT_FALSE(second.pending());
+  EXPECT_FALSE(second.retry("snap_path"));
+  EXPECT_EQ("original", t.read("user/custom/a.sna"));
+}
+
+TEST(MoveUserFiles, SwitchingConfigsDoesNotHideStrandedFiles) {
+  TempTree t;
+  const auto contents = t.root / "app/Contents";
+  const auto user = t.root / "user";
+  const auto source = contents / "Resources/my snaps";
+  t.write(source / "one.sna", "original");
+  t.write(user / "my snaps/one.sna", "existing");
+  UserFileMoves report;
+  move_user_files(source, user / "my snaps", report);
+  BundleMigration first;
+  first.record(report, "snap_path", source);
+  first.check_sources(contents, user);
+  ASSERT_TRUE(first.pending());
+
+  BundleMigration other;
+  other.check_sources(contents, user);
+  EXPECT_TRUE(other.pending());
+  EXPECT_FALSE(other.retry("snap_path"));
+  EXPECT_EQ("original", t.read(source / "one.sna"));
+  fs::rename(source / "one.sna", user / "recovered.sna");
+  BundleMigration resolved;
+  resolved.check_sources(contents, user);
+  EXPECT_FALSE(resolved.pending());
+}
+
+TEST(MoveUserFiles, AnUnreadableOrTruncatedRecordKeepsUpdatesOff) {
+  TempTree t;
+  const auto contents = t.root / "app/Contents";
+  const auto user = t.root / "user";
+  const auto record = user / ".pending-bundle-moves";
+  BundleMigration clean;
+  clean.check_sources(contents, user);
+  EXPECT_FALSE(clean.pending());
+  EXPECT_FALSE(fs::exists(record));
+  fs::create_directories(record);
+  BundleMigration unreadable;
+  unreadable.check_sources(contents, user);
+  EXPECT_TRUE(unreadable.pending());
+  fs::remove(record);
+  t.write(record, "Resources/part");
+  BundleMigration truncated;
+  truncated.check_sources(contents, user);
+  EXPECT_TRUE(truncated.pending());
+}
+
 TEST(MoveUserFiles, RunningAgainIsANoOp) {
   TempTree t;
   t.write("app/MacOS/printer.dat", "P");
@@ -496,6 +567,10 @@ TEST(MoveUserFiles, AFailedCopyLeavesNothingAtTheDestination) {
   EXPECT_EQ(1u, r.failed.size());
   EXPECT_FALSE(fs::exists(t.root / "user/snap/a.sna"));
   EXPECT_FALSE(fs::exists(t.root / "user/snap/a.sna.koncepcja-tmp"));
+  BundleMigration migration;
+  migration.record(r, "snap_path");
+  EXPECT_TRUE(migration.pending());
+  EXPECT_TRUE(migration.retry("snap_path"));
   EXPECT_EQ("A", t.read("app/snap/a.sna"));  // still there, to try again
   // The next launch moves it once it can be read.
   UserFileMoves again;

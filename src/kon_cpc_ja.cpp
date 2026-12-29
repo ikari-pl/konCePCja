@@ -3456,6 +3456,8 @@ std::string bundle_user_data_dir() {
   return macos_user_data_dir(getenv("HOME"));
 }
 
+BundleMigration g_bundle_migration;
+
 void log_bundle_moves(const UserFileMoves& report) {
   for (const std::string& m : report.moved) {
     LOG_INFO("Moved out of the app bundle: " << m);
@@ -3484,6 +3486,7 @@ void koncpc_move_user_files_out_of_bundle() {
        bundle_user_file_moves(bundle, bundle_user_data_dir(), profile_dir)) {
     move_user_files(from, to, report);
   }
+  g_bundle_migration.record(report);
   log_bundle_moves(report);
 }
 
@@ -3967,6 +3970,7 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
       if (bundle_user_source(source, bundle)) {
         UserFileMoves report;
         move_user_files(source, moved, report);
+        g_bundle_migration.record(report, key, source);
         log_bundle_moves(report);
       }
       LOG_INFO(section << "." << key << ": '" << value
@@ -4268,6 +4272,7 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
         n.value);
   }
   for (const TextSetting& t : text_settings(CPC, "")) {
+    if (t.path && g_bundle_migration.retry(t.key)) continue;
     conf.setStringValue(t.section, t.key, *t.value);
   }
 
@@ -6598,6 +6603,18 @@ void start_updater() {
   // The updater: after the window is up (and the launch counted), before
   // any machine runs. Every mode calls it; the gate turns it off for -H,
   // --connect, scripted runs and KONCPC_NO_DIALOGS/KONCPC_NO_UPDATE_CHECK.
+  g_bundle_migration.check_sources(
+      std::filesystem::path(bundle_resources_dir()).parent_path(),
+      bundle_user_data_dir());
+  if (g_bundle_migration.pending()) {
+    std::string const message =
+        "Updates disabled. Move the remaining files out of the app bundle "
+        "and restart. First problem: " +
+        g_bundle_migration.problem();
+    LOG_ERROR(message);
+    if (!g_headless) ui_host().toast(UiToastLevel::Error, message);
+    return;
+  }
   UpdaterLaunch launch;
   launch.headless = g_headless;
   launch.connect_frontend = koncpc_connect_mode();
