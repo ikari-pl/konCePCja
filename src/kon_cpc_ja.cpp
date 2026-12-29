@@ -6723,9 +6723,8 @@ void release_every_key() {
   // Headless is immune (it feeds 0xFF explicitly), which is why the pin-level
   // PlusCartBoot tests always pass while the GUI raced. Publish released first.
   kbd_matrix_release_all(keyboard_matrix);
-  for (int i = 0; i < 16; ++i) {
-    keyboard_matrix_live[i].store(0xFF, std::memory_order_relaxed);
-  }
+  for (auto& row : keyboard_matrix_live)
+    row.store(0xFF, std::memory_order_relaxed);
 }
 
 void start_machine(const std::string& config_file) {
