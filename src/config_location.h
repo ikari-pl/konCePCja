@@ -217,7 +217,7 @@ inline std::filesystem::file_status bundle_path_status(
 
 // Only move custom entries below Resources or MacOS. A missing entry or
 // shipped payload needs no move. An unsafe or unreadable path needs a retry.
-enum class BundleSource { Skip, Move, Pending };
+enum class BundleSource : std::uint8_t { Skip, Move, Pending };
 
 inline BundleSource bundle_user_source(const std::filesystem::path& source,
                                        const std::filesystem::path& resources) {
