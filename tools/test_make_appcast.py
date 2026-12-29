@@ -149,6 +149,21 @@ class MakeAppcastTest(unittest.TestCase):
         self.assertEqual([], versions(build([rel],
                                             {"v6.2.0": sig_line(1, 1000)})))
 
+    def test_both_zsync_files_required_after_last_legacy_release(self):
+        old = release("v6.14.0")
+        new = release("v6.14.1")
+        sigs = {r["tag_name"]: sig_line(1, 1000) for r in (old, new)}
+        for arch in ("x86_64", "aarch64"):
+            asset = {"name": f"konCePCja-6.14.1-{arch}.AppImage.zsync",
+                     "size": 0, "state": "uploaded"}
+            new["assets"].append(asset)
+            self.assertEqual(["6.14.0"], versions(build([new, old], sigs)))
+            asset["size"] = 100
+            asset["state"] = "starter"
+            self.assertEqual(["6.14.0"], versions(build([new, old], sigs)))
+            asset["state"] = "uploaded"
+        self.assertEqual(["6.14.1", "6.14.0"], versions(build([new, old], sigs)))
+
     def test_last_upload_on_any_platform_unlocks_the_release(self):
         old = release("v6.1.0")
         new = release("v6.2.0")

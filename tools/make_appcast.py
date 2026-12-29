@@ -99,11 +99,13 @@ def pub_date(iso):
 
 def required_assets(version):
     """Match the filenames in the three platform publish jobs."""
+    # Releases through 6.14.0 predate AppImageUpdate.
+    suffixes = ("", ".zsync") if tuple(map(int, version.split("."))) > (6, 14, 0) else ("",)
     return {
         DMG, EDSIG,
         *(f"koncepcja-windows-{arch}.zip" for arch in ("Win32", "x64", "ARM64")),
-        *(f"konCePCja-{version}-{arch}.AppImage"
-          for arch in ("x86_64", "aarch64")),
+        *(f"konCePCja-{version}-{arch}.AppImage{suffix}"
+          for arch in ("x86_64", "aarch64") for suffix in suffixes),
         *(f"koncepcja_{version}-1_{arch}.deb" for arch in ("amd64", "arm64")),
     }
 
