@@ -607,7 +607,7 @@ void Session::serve(std::string& why) {
   int service_wait_ms = options_.service != nullptr ? 0 : -1;
   std::int64_t retry_state_ns = 0;
   while (true) {
-    std::deque<std::shared_ptr<Job>> jobs;
+    std::size_t job_count = 0;
     std::uint32_t wanted = 1;
     bool resync = false;
     {
@@ -617,14 +617,16 @@ void Session::serve(std::string& why) {
       // Frames are the pump's: it wakes this thread (wake_pending_) when
       // its pacing wants another EVT_FRAME interval.
       cv_.wait_for(lock, std::chrono::milliseconds(wait_ms), [this] {
-        return stopping_ || !jobs_.empty() || !input_.empty() || wake_pending_;
+        // Deferred commands must not spin the loop during a busy retry.
+        return stopping_ || wake_pending_ ||
+               (!resync_pending_ && (!jobs_.empty() || !input_.empty()));
       });
       wake_pending_ = false;
       if (stopping_) {
         why = "the frontend is closing";
         return;
       }
-      jobs.swap(jobs_);
+      job_count = jobs_.size();
       wanted = wanted_interval_;
       if (resync_pending_ && now_ns() >= retry_state_ns)
         resync = std::exchange(resync_pending_, false);
@@ -650,7 +652,16 @@ void Session::serve(std::string& why) {
       }
     }
     send_input();
-    for (const auto& job : jobs) {
+    for (std::size_t i = 0; i < job_count; ++i) {
+      std::shared_ptr<Job> job;
+      {
+        // An overrun can arrive during the refresh or any earlier command.
+        // Leave the remaining jobs queued until the state is current.
+        std::scoped_lock const lock(mutex_);
+        if (resync_pending_) break;
+        job = std::move(jobs_.front());
+        jobs_.pop_front();
+      }
       run_job(*job);
       {
         std::scoped_lock const lock(mutex_);
@@ -895,6 +906,7 @@ void Session::send_input() {
   std::deque<InputOp> ops;
   {
     std::scoped_lock const lock(mutex_);
+    if (resync_pending_) return;
     ops.swap(input_);
   }
   if (ops.empty()) return;
