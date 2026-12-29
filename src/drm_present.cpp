@@ -43,6 +43,7 @@ struct DumbFb {
   uint32_t handle = 0, pitch = 0, fb_id = 0;
   uint64_t size = 0;
   uint8_t* map = nullptr;
+  int cleared_w = -1, cleared_h = -1;
 };
 
 struct DrmState {
@@ -62,7 +63,6 @@ struct DrmState {
   bool failed = false;
   std::vector<int> xmap;    // destination column -> source column
   int xmap_src_w = -1, xmap_dst_w = -1;
-  int cleared_w = -1, cleared_h = -1;
   double last_submit_ms = 0;
   int last_flip_errno = 0;
   // instrumentation
@@ -311,12 +311,11 @@ void drm_present_frame(SDL_Renderer* renderer) {
   g.drain_ms += t_blit0 - t_drain0;
 
   DumbFb& back = g.fb[g.next];
-  // Clear only when the letterbox geometry changes; a full 2.7 MB memset every
-  // frame is pure cost once the bars are already black.
-  if (g.cleared_w != dw || g.cleared_h != dh) {
-    std::memset(g.fb[0].map, 0, g.fb[0].size);
-    std::memset(g.fb[1].map, 0, g.fb[1].size);
-    g.cleared_w = dw; g.cleared_h = dh;
+  // Each buffer keeps its own bars. Clear it only once it is safe to draw.
+  if (back.cleared_w != dw || back.cleared_h != dh) {
+    std::memset(back.map, 0, back.size);
+    back.cleared_w = dw;
+    back.cleared_h = dh;
   }
   for (int dy = 0; dy < dh; dy++) {
     auto const* srow = reinterpret_cast<uint32_t const*>(
@@ -337,8 +336,9 @@ void drm_present_frame(SDL_Renderer* renderer) {
 
   g.blit_ms += now_ms() - t_blit0;
   // Diagnostic: dump the first N composed frames exactly as handed to the
-  // panel, as raw BGRA. Separates "what we submit" from "what the display
-  // does with it" -- if these are stable and correct, the fault is downstream.
+  // panel, as raw RGB565 or BGRX. Separates "what we submit" from "what the
+  // display does with it" -- if these are stable and correct, the fault is
+  // downstream.
   {
     static int dump_left = -1;
     static int dump_idx = 0;
@@ -348,13 +348,19 @@ void drm_present_frame(SDL_Renderer* renderer) {
     }
     if (dump_left > 0) {
       char path[128];
-      snprintf(path, sizeof(path), "/tmp/drmdump_%03d.bgra", dump_idx++);
+      snprintf(path, sizeof(path), "/tmp/drmdump_%03d.%s", dump_idx++,
+               fb_bpp() == 16 ? "rgb565" : "bgra");
       FILE* f = fopen(path, "wb");
       if (f) {
         for (int y = 0; y < g.fb_h; y++) {
-          fwrite(back.map + (size_t)y * back.pitch, 4, (size_t)g.fb_w, f);
+          auto const width = static_cast<size_t>(g.fb_w);
+          if (fwrite(back.map + static_cast<size_t>(y) * back.pitch,
+                     fb_bpp() == 16 ? 2 : 4, width, f) != width) {
+            LOG_ERROR("Could not write " << path);
+            break;
+          }
         }
-        fclose(f);
+        if (fclose(f) != 0) LOG_ERROR("Could not close " << path);
       }
       dump_left--;
     }
