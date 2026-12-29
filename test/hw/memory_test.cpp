@@ -1041,6 +1041,21 @@ TEST(PicoGx, ReadModeServesTheSaveAndABlankSaveReadsZeros) {
   }
 }
 
+TEST(PicoGx, OpcodeLookaheadDefersToSaveReadsWithoutConsumingCommands) {
+  PgxRig x(PgxPath::Fast);
+  uint8_t op = 0;
+  ASSERT_TRUE(mem_peek_opcode(&x.rig.dev, 0x123, &op));
+  EXPECT_EQ(op, 0xB0);
+  x.read(0x133C);
+  x.read(0x25C4);
+  EXPECT_FALSE(mem_peek_opcode(&x.rig.dev, 7, &op));
+  x.read(5);  // the peek must leave the read command intact
+  EXPECT_FALSE(mem_peek_opcode(&x.rig.dev, 0x123, &op));
+  EXPECT_EQ(x.read(0x123), 0xEE);
+  ASSERT_TRUE(mem_peek_opcode(&x.rig.dev, 0xC123, &op));
+  EXPECT_EQ(op, 0xB1);  // bank 1 still serves ROM
+}
+
 // The write position wraps inside the 16K save.
 TEST(PicoGx, TheWritePositionWrapsInside16K) {
   for (PgxPath p : kPgxPaths) {

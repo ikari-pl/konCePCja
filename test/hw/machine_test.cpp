@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "hw/crtc.h"
 #include "hw/fdc.h"
 #include "hw/gate_array.h"
 #include "hw/memory.h"
@@ -465,6 +466,41 @@ TEST(SubcycleMachine, EachPsgChannelReachesItsSideOfTheStereoPair) {
   EXPECT_LT(c.left, 50);
   EXPECT_NEAR(b.left, 4340, 200);
   EXPECT_NEAR(b.left, b.right, 1);
+}
+
+// Bank zero serves DD at &3FFD, then selects block 2. Only that block
+// holds the ED at &3FFE that makes &3FFF another opcode fetch.
+TEST(SubcycleMachine, FastBreakpointFollowsXprBlockSwitchDuringPrefixes) {
+  using Tier = subcycle::Machine::RunTier;
+  std::vector<uint8_t> cart(96 * 0x4000);
+  cart[0x200] = 0xC3;  // NOPs, then JP &3FFD
+  cart[0x201] = 0xFD;
+  cart[0x202] = 0x3F;
+  cart[0x3FFD] = 0xDD;
+  cart[64 * 0x4000 + 0x3FFE] = 0xED;
+  cart[32 * 0x4000 + 0x3FFF] = 0x44;
+  uint64_t stopped = 0;
+  for (const auto tier : {Tier::Wake, Tier::Fast}) {
+    SCOPED_TRACE(static_cast<int>(tier));
+    subcycle::Machine machine;
+    ASSERT_TRUE(machine.build(cart.data(), 0x8000));
+    machine.attach_cartridge(cart.data(), cart.size());
+    machine.set_asic(true);
+    // Give both tiers a full frame before the first VSYNC.
+    const uint8_t regs[] = {63, 40, 46, 0x8E, 38, 0, 25, 30, 0, 7};
+    for (uint8_t i = 0; i < 10; ++i) crtc_poke_reg(machine.crtc(), i, regs[i]);
+    machine.set_run_tier(tier);
+    ASSERT_EQ(machine.effective_run_tier(), tier);
+    ASSERT_EQ(probe_add_exec(machine.probe(), 0x3FFF), 0);
+    machine.run_frame();
+    ProbeHit hit{};
+    ASSERT_TRUE(machine.probe_hit(&hit));
+    EXPECT_EQ(hit.addr, 0x3FFF);
+    if (tier == Tier::Wake)
+      stopped = machine.master_cycle();
+    else
+      EXPECT_EQ(machine.master_cycle(), stopped);
+  }
 }
 
 // Breakpoints keep the Fast tier: its batch hands over before an instruction

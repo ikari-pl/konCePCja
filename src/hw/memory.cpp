@@ -787,6 +787,19 @@ uint8_t mem_peek_cpu(const Device* dev, uint16_t addr) {
   return mem_read(static_cast<mem_state*>(dev->self), addr);
 }
 
+int mem_peek_opcode(const Device* dev, uint16_t addr, uint8_t* op) {
+  const auto* m = static_cast<const mem_state*>(dev->self);
+  if (m->cart) {
+    const bool switches =
+        m->cart_banks > kXprBlockBanks && (addr & 0x3FFF) >= 0x3FFD;
+    const bool saving = m->pgx_save && (m->pgx_mode != PgxMode::Normal ||
+                                        m->pgx_seq != PgxSeq::Idle);
+    if ((switches || saving) && cart_bank_of(m, addr) == 0) return 0;
+  }
+  *op = mem_peek_cpu(dev, addr);
+  return 1;
+}
+
 void mem_poke_cpu(const Device* dev, uint16_t addr, uint8_t val) {
   // The banked RAM byte, never ROM — exactly like a real mreq write.
   *banked_ptr(static_cast<mem_state*>(dev->self), addr) = val;

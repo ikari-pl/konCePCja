@@ -1713,7 +1713,13 @@ bool Machine::fs_fetches_exec_bp(uint16_t pc) const {
     if (fs_asic_on_ && a >= 0x4000 && a < 0x8000 &&
         asic_page_armed(&adev_) != 0)
       return true;
-    const uint8_t op = mem_peek_cpu(&mdev_, a);  // no read side effects
+    // A cartridge read can change the block serving the next prefix.
+    uint8_t op = 0;
+    if (!mem_peek_opcode(&mdev_, a, &op)) return true;
+    // The SmartWatch can override D0. All four prefixes are odd, so
+    // assuming D0 high covers both possibilities. Any extra candidate
+    // is checked by the real fetch before a breakpoint can fire.
+    if (a >= 0xC000 && (wk_exp_on_ & kExpSmartwatch) != 0) op |= 1;
     if (op == 0xDD || op == 0xFD) {
       indexed = true;
       continue;
