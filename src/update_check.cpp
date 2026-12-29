@@ -52,7 +52,7 @@ void UpdateChecker::start(update::Consent consent, int64_t last_check,
   started_ = true;
   consent_ = consent;
   status_.last_check = last_check;
-  skipped_ = skipped;
+  status_.skipped = skipped;
   const int64_t launch = now_unix_() + std::max(0, startup_delay_sec);
   schedule_.emplace(launch, next_midnight_);
   worker_ = std::thread(&UpdateChecker::run, this);
@@ -82,18 +82,30 @@ void UpdateChecker::set_consent(update::Consent consent) {
 
 void UpdateChecker::skip(update::Version v) {
   const std::scoped_lock lock(mu_);
-  skipped_ = v;
-  if (status_.state == UpdateStatus::State::Offer) {
+  if (status_.skipped && *status_.skipped == v) return;
+  status_.skipped = v;
+  refresh_after_skip();
+}
+
+void UpdateChecker::clear_skip() {
+  const std::scoped_lock lock(mu_);
+  if (!status_.skipped) return;
+  status_.skipped.reset();
+  refresh_after_skip();
+}
+
+void UpdateChecker::refresh_after_skip() {
+  // A recheck still in flight may fail. Refresh the offer it would keep
+  // without reporting that the recheck has finished.
+  const auto before = status_.generation;
+  if (status_.state == UpdateStatus::State::Checking) {
+    status_.offer = update::newest_offer(items_, running_, status_.skipped);
+  } else if (!items_.empty()) {
     publish_offer();
-  } else if (status_.offer) {
-    // The offer is kept while a recheck runs; drop it there too, or a
-    // failed recheck would bring it back.
-    const update::Version was = status_.offer->version;
-    status_.offer = update::newest_offer(items_, running_, skipped_);
-    if (!status_.offer || !(status_.offer->version == was)) {
-      ++status_.generation;
-    }
+    status_.error.clear();
   }
+  // Even when the offer stayed the same, Settings shows a new skip.
+  if (status_.generation == before) ++status_.generation;
 }
 
 void UpdateChecker::stop() {
@@ -212,7 +224,7 @@ void UpdateChecker::apply(const FetchResult& r) {
 
 void UpdateChecker::publish_offer() {
   const std::optional<update::FeedItem> before = status_.offer;
-  status_.offer = update::newest_offer(items_, running_, skipped_);
+  status_.offer = update::newest_offer(items_, running_, status_.skipped);
   const auto next = status_.offer ? UpdateStatus::State::Offer
                                   : UpdateStatus::State::UpToDate;
   const bool same_offer =

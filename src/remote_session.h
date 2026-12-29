@@ -144,9 +144,9 @@ struct Status {
   std::uint64_t input_sent = 0;  // input requests the core took, all time
   std::uint64_t input_dropped = 0;  // input not sent (see "Input"), all time
   DropReason last_drop = DropReason::kNone;  // why input was last dropped
-  // Why the link is down, why there is no ring, or the last refusal. With
-  // `ring` set it can only be a refusal made since the ring opened.
+  // Link or frame-ring failure. A command can fail independently of it.
   std::string why;
+  std::string command_error;  // cleared by a successful command or disconnect
 
   bool is_controller() const {
     return link == Link::kConnected && client_id != 0 &&
@@ -338,7 +338,7 @@ class Session {
   // Notes why the ring is not open, logged only when the reason changes.
   void ring_down(const std::string& why);
   void run_job(Job& job);
-  kcpc::Result run_command(Command command);
+  kcpc::Result run_command(Command command, bool paused);
   // Reads the ring's latest frame into shown_ and hands it to the sink;
   // `force` shows it even when it is the frame already shown. False when no
   // whole frame was read (none yet, lapped, no ring). Takes frame_mutex_.
@@ -419,6 +419,7 @@ class Session {
   // read by the session thread, which subscribes with it.
   std::uint32_t wanted_interval_ = 1;
   // What on_event() and the pump noted for the session thread.
+  bool resync_pending_ = false;   // RUN_STATE after lost events
   bool wake_pending_ = false;     // wake(): the service has work
   std::uint64_t run_events_ = 0;  // EVT_STOPPED and EVT_RESUMED seen
   // The one frame buffer the sink is handed (its address never changes once

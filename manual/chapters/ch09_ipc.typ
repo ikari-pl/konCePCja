@@ -11,23 +11,30 @@
   testing. This chapter is the working reference.
 ]
 
-#figure(image("../images/topology.svg", width: 92%), caption: [konCePCja exposes three TCP services; this chapter covers the IPC interface on port 6543])
+#figure(image("../images/topology.svg", width: 92%), caption: [konCePCja exposes three TCP services; this chapter covers IPC (default port 6543)])
 
 == Connecting
 
-#idx("IPC")The server listens on #port[localhost:6543]. The protocol is plain
-text: one command per line, newline-terminated. Several commands may be
-chained on one line, separated by `;`; each gets its own response. Every
-response begins with #cmd[OK] (followed by any result) or #cmd[ERR] #arg[code]
-#arg[reason]. Any tool that speaks TCP works:
+#idx("IPC")Start `koncepcja -H` in a terminal. Find the block beginning
+`--- # koncepcja` in its output. Under `ports`, copy the number beside
+`ipc`. Each running copy can have a different number. Use `binary` for
+a second window with `--connect` and `telnet` for BASIC (Chapter 10).
 
-```bash
-echo "ping" | nc -w 1 localhost 6543      # → OK pong
-nc localhost 6543                         # interactive
-```
+If the IPC port is 6543, open another terminal and run
+`nc 127.0.0.1 6543`. Send `ping` and check for `OK pong`. Then send
+`version` to confirm which copy answered. The following examples use
+6543. Substitute the port of your own instance.
 
-Numbers may be given in decimal, hexadecimal (`0x`, `#`, or `&` prefix), or
-binary (`0b` or `%` prefix) throughout.
+Send one command per line. A reply starts with `OK` or `ERR`. Some
+replies continue on further lines. To read a complete reply in a script,
+send `disconnect` on the following line and read until the socket closes.
+This leaves the machine running. The `quit` command ends the emulator
+without a prompt for unsaved discs.
+
+Use decimal or prefix hexadecimal values with `0x`. Quote a path containing
+spaces, as in `load "My Games/demo.dsk"`. Commands that type text keep
+the quotes. A semicolon separates commands even in typed text, so send
+`~SEMICOLON~` for that key. Each command gets its own reply.
 
 == Lifecycle and loading
 
@@ -71,9 +78,18 @@ chips' live state:
 )
 
 #idx("memory banking")By default reads see the standard Z80 view, with ROM
-overlaid at #port[0x0000]. Two options change that: `--view=write` exposes the
-underlying RAM beneath the ROM, and `--bank=N` reads a raw physical 16 KB bank,
-ignoring the current mapping --- useful for inspecting paged-out memory.
+overlaid at #port[0x0000]. Use `--view=ram` to see the
+underlying RAM. Use `--bank=N` to read a physical 16 KB bank even when it
+is paged out. For example, on a 6128, pause and compare these two reads.
+
+```
+mem read 0x4123 1 --bank=1
+mem read 0x4123 1 --bank=5
+```
+
+Both read offset `0x0123` within the selected page. In the standard RAM
+configuration the CPU sees page 1 there. Configuration 5 maps page 5
+there instead (Chapter 5). Neither read changes the mapping.
 
 == Breakpoints
 
@@ -175,9 +191,13 @@ PC >= #8000 and PC < #C000
   [`wait vbl <count> [ms]`], [Wait N vertical blanks (~20 ms each)],
 )
 
-The `wait` commands resume emulation, block until their condition or a timeout
-(default 5000 ms, then `ERR 408 timeout`), and pause again --- the building block
-for deterministic test scripts.
+`wait pc`, `wait mem` and `wait vbl` resume emulation and pause again
+when done. `wait bp` leaves the run state alone. Send `run` first if
+the machine is paused and you want to catch the next hit.
+
+The default timeout is 5000 ms. For `wait vbl`, add 20 ms per frame,
+so `wait vbl 150` allows 8000 ms. An explicit timeout replaces the
+whole allowance. Expiry returns `ERR 408 timeout`.
 
 == Inspecting code and memory
 
@@ -200,12 +220,18 @@ for deterministic test scripts.
 (keys take a friendly name or a single character):
 
 ```
-input keydown SHIFT      # press and hold
-input key RETURN         # tap (press, hold, release)
-input type "mode 1"      # type literal text
-input joy 0 F1           # joystick 0, fire 1
-input mouse move 10 -4   # relative mouse motion (needs a mouse device)
+input keydown SHIFT
+input key RETURN
+input keyup SHIFT
+input type mode 1~RETURN~
+input joy 0 F1
+input joy 0 0
+input mouse move 10 -4
 ```
+
+Use `input chord SHIFT+RETURN` to tap both keys together. Release a
+held key with `keyup` and clear all joystick buttons with `input joy 0 0`.
+Mouse motion is relative and requires an emulated mouse.
 
 #note[
   `input type` and `autotype` share one typing path: both understand WinAPE
@@ -224,29 +250,59 @@ single comparable value:
 #table(
   columns: (auto, 1fr), stroke: 0.4pt + rule-grey, inset: 4.5pt,
   [*Command*], [*Description*],
-  [`hash vram`], [CRC32 of the visible screen],
+  [`hash frame`], [CRC32 of the 768 × 272 RGB frame before scaling, with frame number and dimensions],
+  [`hash vram`], [Same frame CRC32 alone],
   [`hash mem <addr> <len>`], [CRC32 of a memory range],
   [`hash regs`], [CRC32 of the packed register state],
 )
 
-== A worked example
+== Run BASIC and check the result
 
-Type and run a one-line BASIC program, wait for it to settle, then assert on the
-result by hashing the screen:
+#idx("scripted testing")Start a fresh headless 6128 before trying this
+example. The script resets it and writes to RAM at `&6000`. It waits for
+BASIC to write a marker there. The readback distinguishes a command that
+entered the queue from one the CPC actually executed.
 
-```bash
-echo 'reset'                              | nc -w 1 localhost 6543
-echo 'wait vbl 150'                       | nc -w 10 localhost 6543
-echo 'input type "10 PRINT CHR$(42)~RETURN~"' | nc -w 1 localhost 6543
-echo 'autotype "run~RETURN~"'             | nc -w 1 localhost 6543
-# Typing takes a while: run until the queue is empty, then let it finish
-until echo 'autotype status' | nc -w 1 localhost 6543 | grep -q 'OK idle'; do
-  echo 'step frame 50' | nc -w 5 localhost 6543
-done
-echo 'step frame 50'                      | nc -w 5 localhost 6543
-echo 'hash vram'                          | nc -w 1 localhost 6543
+Save this as `check.py` and run `python3 check.py 6543`, substituting your
+IPC port. The script leaves the emulator paused so you can inspect it.
+
+```python
+import socket
+import sys
+
+def ask(command):
+    with socket.create_connection(
+        ("127.0.0.1", int(sys.argv[1])), timeout=15
+    ) as sock:
+        sock.sendall((command + "\ndisconnect\n").encode())
+        reply = sock.makefile("rb").read().decode().strip()
+    if not reply.startswith("OK"):
+        raise RuntimeError(command + " -> " + reply)
+    return reply
+
+ask("reset")
+ask("wait vbl 150 10000")
+ask("mem write 0x6000 00")
+ask("autotype POKE &6000,91~RETURN~")
+ask("wait mem 0x6000 91 255 10000")
+print(ask("mem read 0x6000 1 --view=ram"))
 ```
 
-Run the emulator headless (no window) for CI with the #cmd[--headless] flag; the
-protocol is identical in headless and windowed modes. A Python test harness built
-on these commands lives in the project's `test/integrated` directory.
+The last byte should be `5B`, hexadecimal for 91. The mask 255 compares all
+eight bits. The two waits have a 10,000 millisecond limit. A timeout is a
+reason to inspect the screen with `screenshot` and the input queue with
+`autotype status`. Send `run` to resume.
+
+== Diagnosing a stop
+
+A successful `ping` tells you the server is listening. Machine commands
+can still wait up to ten seconds during startup. If the reply is
+`ERR 409 machine-not-ready`, check the startup log for missing ROMs.
+Window queries can wait up to three seconds for a GUI launch. In a
+headless run, `config get window` returns `ERR 503 no-window` immediately.
+
+Use `wait pc 0x6000 5000` when you know the target. Reaching it succeeds
+even if a breakpoint already exists there. If a different breakpoint wins,
+`ERR 409 stopped-elsewhere` tells you why. Read `regs`, `bp list` and
+`wp list` before resuming. Use `wait bp 5000` to wait for any armed
+breakpoint on a running machine.

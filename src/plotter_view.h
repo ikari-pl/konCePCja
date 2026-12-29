@@ -20,6 +20,7 @@ struct PlotterViewStatus {
   bool pen_down = false;
   float x = 0, y = 0;
   size_t segments = 0;
+  bool page_overflow = false;  // at least one segment did not fit
 };
 
 struct PlotterPage {

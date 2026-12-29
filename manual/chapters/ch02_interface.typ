@@ -88,7 +88,22 @@ LOCK] stays on and changes letters only, as on the CPC.
 
 == Screenshots
 
-Press #fkey[F3] to save a PNG screenshot of the current CPC display.
+Press #fkey[F3] to save a PNG of the current CPC display. It contains
+the 768 × 544 picture with each scanline doubled. Window borders, the
+menus, DevTools and display filters stay out of the picture. To show a
+debugger window in a bug report, take a desktop screenshot as well.
+
+For a reproducible picture from BASIC, type the following lines, pressing
+Return after each. The first selects 40 columns and clears the display.
+The second positions the message near the centre.
+
+```basic
+MODE 1
+LOCATE 16,12:PRINT "FIRST CPC"
+```
+
+With the cursor back at the prompt, press #fkey[F3]. For a sequence of
+pictures or a capture with sound, see Chapter 12.
 
 == Command palette
 

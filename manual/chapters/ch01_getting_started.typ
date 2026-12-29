@@ -215,12 +215,20 @@ downloads by hand.
 == Command-line options
 
 #idx("command-line options")Run #cmd[koncepcja --help] for the full list. The
-options you will reach for most:
+following options can be combined unless they exit immediately.
 
 #table(
   columns: (auto, 1fr), stroke: 0.4pt + rule-grey, inset: 5pt,
   [*Option*], [*Effect*],
   [`-a`, `--autocmd=<cmd>`], [Run a BASIC command once the CPC has booted],
+  [`-B`, `--exit-on-break`], [Exit with status 1 when a breakpoint fires],
+  [`-C`, `--connect=<port>`], [Open a window for an existing machine using its `ports.binary` number],
+  [`-D`, `--debug`], [Show frame and audio timings in DevTools],
+  [`-E`, `--exit-after=<spec>`], [Exit after emulated frames (`100f`) or elapsed time (`5s`, `3000ms`)],
+  [`-F`, `--fps`], [Log the frame rate once a second],
+  [`-H`, `--headless`], [Run without a window or sound output. IPC stays available],
+  [`-h`, `--help`], [Print usage and exit],
+  [`-L`, `--list-plugins`], [List renderer numbers and names, then exit],
   [`-c`, `--cfg_file=<file>`], [Use a specific configuration file],
   [`-i`, `--inject=<file>`], [Inject a binary into memory after boot],
   [`-o`, `--offset=<addr>`], [Injection address (default #port[0x6000])],
@@ -245,12 +253,18 @@ almost certainly cloned without submodules. Either re-clone with
 #cmd[git submodule update --init --recursive], then build the vendored SDL3 as
 shown above (or install your distribution's `libsdl3-dev`).
 
-*On macOS, a crash dialog mentions "reopening windows" at startup.* This is
-stale macOS saved-application state, not a konCePCja bug. Clear it:
+*On macOS, the program crashes while reopening windows.* A crash
+report that says `SIGBUS` alone does not identify the cause. Launch the
+app with Shift held to skip window restoration. If that works, quit the app,
+open Finder's Go to Folder and enter `~/Library/Saved Application State/`.
+If present, move just `pl.ikari.koncepcja.savedState` to the Desktop and
+try again. Keep the folder until you have confirmed the fix.
 
-```
-rm -rf ~/Library/Saved\ Application\ State/*koncepcja*
-```
+*The build finds SDL headers but fails at link time.* In the checkout you
+are building, run `scripts/build-sdl.sh` and then rebuild konCePCja. On
+macOS use `scripts/build-macos.sh`. When reporting a build error, include
+the first compiler or linker error, your operating system and the command
+you ran. The final line from `make` usually only names the target that failed.
 
 *The window is black.* The graphics driver may not work with the default
 renderer. Start once with the simplest one:

@@ -9,17 +9,20 @@
       {
         "name": "konCePCja.dmg",
         "size": 25000000,
-        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/latest/konCePCja.dmg"
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/latest/konCePCja.dmg",
+        "state": "uploaded"
       },
       {
         "name": "konCePCja.dmg.edsig",
         "size": 120,
-        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/latest/konCePCja.dmg.edsig"
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/latest/konCePCja.dmg.edsig",
+        "state": "uploaded"
       },
       {
         "name": "koncepcja-macos.zip",
         "size": 9000000,
-        "browser_download_url": "x"
+        "browser_download_url": "x",
+        "state": "uploaded"
       }
     ]
   },
@@ -33,17 +36,20 @@
       {
         "name": "konCePCja.dmg",
         "size": 25000001,
-        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.12.0/konCePCja.dmg"
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.12.0/konCePCja.dmg",
+        "state": "uploaded"
       },
       {
         "name": "konCePCja.dmg.edsig",
         "size": 120,
-        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.12.0/konCePCja.dmg.edsig"
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.12.0/konCePCja.dmg.edsig",
+        "state": "uploaded"
       },
       {
         "name": "koncepcja-macos.zip",
         "size": 9000000,
-        "browser_download_url": "x"
+        "browser_download_url": "x",
+        "state": "uploaded"
       }
     ]
   },
@@ -57,17 +63,20 @@
       {
         "name": "konCePCja.dmg",
         "size": 25000002,
-        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.11.0-rc1/konCePCja.dmg"
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.11.0-rc1/konCePCja.dmg",
+        "state": "uploaded"
       },
       {
         "name": "konCePCja.dmg.edsig",
         "size": 120,
-        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.11.0-rc1/konCePCja.dmg.edsig"
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.11.0-rc1/konCePCja.dmg.edsig",
+        "state": "uploaded"
       },
       {
         "name": "koncepcja-macos.zip",
         "size": 9000000,
-        "browser_download_url": "x"
+        "browser_download_url": "x",
+        "state": "uploaded"
       }
     ]
   },
@@ -81,17 +90,55 @@
       {
         "name": "konCePCja.dmg",
         "size": 24681357,
-        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.10.0/konCePCja.dmg"
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.10.0/konCePCja.dmg",
+        "state": "uploaded"
       },
       {
         "name": "konCePCja.dmg.edsig",
         "size": 120,
-        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.10.0/konCePCja.dmg.edsig"
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.10.0/konCePCja.dmg.edsig",
+        "state": "uploaded"
       },
       {
         "name": "koncepcja-macos.zip",
         "size": 9000000,
-        "browser_download_url": "x"
+        "browser_download_url": "x",
+        "state": "uploaded"
+      },
+      {
+        "name": "koncepcja-windows-Win32.zip",
+        "size": 9000000,
+        "state": "uploaded"
+      },
+      {
+        "name": "koncepcja-windows-x64.zip",
+        "size": 9000000,
+        "state": "uploaded"
+      },
+      {
+        "name": "koncepcja-windows-ARM64.zip",
+        "size": 9000000,
+        "state": "uploaded"
+      },
+      {
+        "name": "konCePCja-6.10.0-x86_64.AppImage",
+        "size": 9000000,
+        "state": "uploaded"
+      },
+      {
+        "name": "konCePCja-6.10.0-aarch64.AppImage",
+        "size": 9000000,
+        "state": "uploaded"
+      },
+      {
+        "name": "koncepcja_6.10.0-1_amd64.deb",
+        "size": 9000000,
+        "state": "uploaded"
+      },
+      {
+        "name": "koncepcja_6.10.0-1_arm64.deb",
+        "size": 9000000,
+        "state": "uploaded"
       }
     ]
   },
@@ -105,12 +152,14 @@
       {
         "name": "konCePCja.dmg",
         "size": 24000000,
-        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.9.1/konCePCja.dmg"
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.9.1/konCePCja.dmg",
+        "state": "uploaded"
       },
       {
         "name": "koncepcja-macos.zip",
         "size": 9000000,
-        "browser_download_url": "x"
+        "browser_download_url": "x",
+        "state": "uploaded"
       }
     ]
   },
@@ -124,17 +173,55 @@
       {
         "name": "konCePCja.dmg",
         "size": 24000123,
-        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.9.0/konCePCja.dmg"
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.9.0/konCePCja.dmg",
+        "state": "uploaded"
       },
       {
         "name": "konCePCja.dmg.edsig",
         "size": 120,
-        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.9.0/konCePCja.dmg.edsig"
+        "browser_download_url": "https://github.com/ikari-pl/konCePCja/releases/download/v6.9.0/konCePCja.dmg.edsig",
+        "state": "uploaded"
       },
       {
         "name": "koncepcja-macos.zip",
         "size": 9000000,
-        "browser_download_url": "x"
+        "browser_download_url": "x",
+        "state": "uploaded"
+      },
+      {
+        "name": "koncepcja-windows-Win32.zip",
+        "size": 9000000,
+        "state": "uploaded"
+      },
+      {
+        "name": "koncepcja-windows-x64.zip",
+        "size": 9000000,
+        "state": "uploaded"
+      },
+      {
+        "name": "koncepcja-windows-ARM64.zip",
+        "size": 9000000,
+        "state": "uploaded"
+      },
+      {
+        "name": "konCePCja-6.9.0-x86_64.AppImage",
+        "size": 9000000,
+        "state": "uploaded"
+      },
+      {
+        "name": "konCePCja-6.9.0-aarch64.AppImage",
+        "size": 9000000,
+        "state": "uploaded"
+      },
+      {
+        "name": "koncepcja_6.9.0-1_amd64.deb",
+        "size": 9000000,
+        "state": "uploaded"
+      },
+      {
+        "name": "koncepcja_6.9.0-1_arm64.deb",
+        "size": 9000000,
+        "state": "uploaded"
       }
     ]
   }

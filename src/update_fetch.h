@@ -31,8 +31,8 @@ using FetchFn = std::function<FetchResult(const std::string& url,
 FetchResult update_fetch_https(const std::string& url,
                                const std::atomic<bool>& cancel);
 
-// Cuts short every update_fetch_https() running with `cancel`: closes the
-// handle its current blocking step waits on, so the step fails at once.
+// Cuts short every update_fetch_https() running with `cancel`: wakes the
+// worker waiting for WinHTTP to complete so it can close its own request.
 // Call after setting `cancel`. Does nothing when no such fetch runs (and on
 // libcurl, which checks `cancel` from its progress callback instead).
 void update_fetch_abort(const std::atomic<bool>& cancel);

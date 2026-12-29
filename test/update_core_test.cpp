@@ -264,18 +264,27 @@ TEST(UpdateCore, GateEachSwitchTurnsItOff) {
 
   Gate g = base;
   g.headless = true;
+  EXPECT_STREQ("Disabled in headless mode", update::updates_disabled_reason(g));
   EXPECT_FALSE(update::updates_allowed(g));
   g = base;
   g.scripted_exit = true;
+  EXPECT_STREQ("Disabled for a scripted exit",
+               update::updates_disabled_reason(g));
   EXPECT_FALSE(update::updates_allowed(g));
   g = base;
   g.no_dialogs = true;
+  EXPECT_STREQ("Disabled by KONCPC_NO_DIALOGS",
+               update::updates_disabled_reason(g));
   EXPECT_FALSE(update::updates_allowed(g));
   g = base;
   g.connect_frontend = true;
+  EXPECT_STREQ("Disabled in --connect mode",
+               update::updates_disabled_reason(g));
   EXPECT_FALSE(update::updates_allowed(g));
   g = base;
   g.env_no_update = true;
+  EXPECT_STREQ("Disabled by KONCPC_NO_UPDATE_CHECK",
+               update::updates_disabled_reason(g));
   EXPECT_FALSE(update::updates_allowed(g));
 
   g = base;

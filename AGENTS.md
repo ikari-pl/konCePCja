@@ -67,7 +67,7 @@ written by people and is kept when the guides are regenerated.
 - **Gate Array** — Palette, screen mode, ROM banking, interrupt generation
 - **CRTC** — Types 0-3 (HD6845S, UM6845R, MC6845, AMS40489)
 - **PPI 8255** — Keyboard matrix, PSG control, tape motor
-- **PSG AY-3-8912** — 3-channel sound + envelope generator. Output stage (`src/subcycle/psg_output.h`): the AY's measured volume curve (`kPsgDac`), A left, C right, B both (`psg_mix()`; `[sound] stereo_width` and `channel_b` move them), resampled from 1 MHz to 44.1 kHz with band-limited steps
+- **PSG AY-3-8912** — 3-channel sound + envelope generator. Output stage (`src/subcycle/psg_output.h`): the AY's measured volume curve (`kPsgDac`), A left, C right, B both at 45 % (the boards' 10K and 22K resistors; `psg_mix()`; `[sound] stereo_width` and `channel_b` move them), resampled from 1 MHz to 44.1 kHz with band-limited steps
 - **FDC uPD765A** — Floppy disk controller with standard/extended DSK support
 - **ASIC (6128+)** — Plus-specific features: DMA, programmable raster, sprites
 
@@ -508,9 +508,11 @@ through one seam, `input_sink()` (`src/input_sink.h`): a local machine's sink
 is the keyboard manager (`applyKeypress()`) and the AutoTypeQueue, a
 frontend's (`src/remote_input.{h,cpp}`) queues KCPC `KEY`/`TEXT`/
 `KEYS_RELEASE` on the session, which sends them in order from its own thread
-(beads-3sp.4; the mouse and light gun are not sent yet). Everything else
-that acts on a machine (media, Settings, DevTools) is greyed out or refused;
-the frontend's own text IPC is listed in `docs/ipc-protocol.md` ("--connect
+(beads-3sp.4; the mouse and light gun are not sent yet). Audio State and the tape
+scopes read cached `SCOPE_READ` snapshots on the frontend. The session thread
+refreshes them at 10 Hz while visible. `src/devtools_windows.h` lists the
+DevTools windows available over KCPC. Media and Settings still need the core.
+The frontend's own text IPC is listed in `docs/ipc-protocol.md` ("--connect
 frontends"). E2E: `test/integrated/kcpc/test_connect_video.py`,
 `test/integrated/kcpc/test_connect_input.py`.
 

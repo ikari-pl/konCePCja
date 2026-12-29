@@ -731,7 +731,8 @@ std::string cmd_plotter(const Words& parts, const std::string& /*line*/) {
     PlotterViewStatus pv;
     if (!plotter_view_status(pv)) return err_with_context(409, "z80-not-idle");
     ss << "OK pen=" << pv.pen << " pen_down=" << (pv.pen_down ? 1 : 0)
-       << " x=" << pv.x << " y=" << pv.y << " segments=" << pv.segments << "\n";
+       << " x=" << pv.x << " y=" << pv.y << " segments=" << pv.segments
+       << " page_overflow=" << (pv.page_overflow ? 1 : 0) << "\n";
     return ss.str();
   }
   if (parts[1] == "export") {
@@ -1120,7 +1121,8 @@ void register_hardware_commands() {
       "plotter status | plotter export [path] | plotter clear",
       "HP-GL plotter emulation",
       "Query and control the HP 7470A plotter emulation.\n"
-      "  status: Show pen position, pen up/down, selected pen, segment count.\n"
+      "  status: Show pen position, pen up/down, selected pen, segment count "
+      "and page_overflow (1 if drawing was truncated).\n"
       "  export: Export current drawing to SVG (default: plotter_output.svg).\n"
       "          On failure: ERR 500 export-failed "
       "<cannot-open|write-error|machine-busy> <reason>.\n"

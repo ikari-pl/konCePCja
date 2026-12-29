@@ -97,7 +97,22 @@ com_err=$(ldconfig -p | awk '$1 == "libcom_err.so.2" {print $NF; exit}')
 test -n "$com_err"
 cp -L "$com_err" "$APPDIR/usr/lib/libcom_err.so.2"
 
-rm -f "$OUT"
-ARCH=$ARCH "$TOOLS/appimagetool" --no-appstream --runtime-file "$TOOLS/runtime" \
-  "$APPDIR" "$OUT"
-ls -l "$OUT"
+# Pages advances this stable URL with the appcast, after all uploads finish.
+update="zsync|https://koncepcja.link/konCePCja-$ARCH.AppImage.zsync"
+image_url="https://github.com/ikari-pl/konCePCja/releases/download/v$VERSION/${OUT##*/}"
+rm -f "$OUT" "$OUT.zsync"
+# zsyncmake writes the control file in its working directory.
+(
+  appdir=$PWD/$APPDIR
+  tools=$(realpath "$TOOLS")
+  cd "$OUT_DIR"
+  ARCH=$ARCH "$tools/appimagetool" --no-appstream --runtime-file "$tools/runtime" \
+    -u "$update" "$appdir" "${OUT##*/}"
+  # The image lives on GitHub, not beside the control file on Pages.
+  zsyncmake -u "$image_url" -o "${OUT##*/}.zsync" "${OUT##*/}"
+)
+test -s "$OUT.zsync" || { echo "Missing .zsync file (install zsync)" >&2; exit 1; }
+test "$(env -u APPIMAGE_EXTRACT_AND_RUN "$OUT" --appimage-updateinformation)" = "$update"
+grep -aFx "URL: $image_url" "$OUT.zsync"
+grep -aFx "Length: $(stat -c %s "$OUT")" "$OUT.zsync"
+ls -l "$OUT" "$OUT.zsync"

@@ -75,6 +75,28 @@ state with #fkey[Shift+F3]; load one through
 #menu-path("Media", "Load Snapshot...") or on the command line. Snapshots are ideal for resuming a game exactly where you left it,
 or for sharing a precise machine state.
 
+=== Check a restore
+
+Use a fresh 6128 for this example. Wait for BASIC, then send these IPC
+commands (Chapter 9), one at a time. Replace `check.sna` with a new
+absolute filename in a writable folder in both places.
+
+```
+pause
+mem write 0x6000 5B
+snapshot save check.sna
+mem write 0x6000 00
+mem read 0x6000 1
+snapshot load check.sna
+mem read 0x6000 1
+run
+```
+
+The two reads should return `OK 00` and `OK 5B`. Check the save reply
+before changing memory. An error there means you have no new checkpoint.
+Keep a separate copy of any disc image you edit. Restoring RAM cannot
+undo a write already saved to a file on your computer.
+
 == ZIP archives
 
 #idx("ZIP archive")Much CPC software is distributed as `.zip` archives.

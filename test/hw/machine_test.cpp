@@ -424,7 +424,7 @@ TEST(SubcycleMachine, BulkReadsMatchThePerByteAccessors) {
 }
 
 // The stereo wiring through the output stage: channel A is heard on the left
-// only, C on the right only, B on both at the same level.
+// only, C on the right only, B on both at 45 % of it.
 TEST(SubcycleMachine, EachPsgChannelReachesItsSideOfTheStereoPair) {
   std::vector<uint8_t> rom = read_file("rom/cpc6128.rom");
   if (rom.size() < 0x8000) rom = read_file("../rom/cpc6128.rom");
@@ -463,6 +463,6 @@ TEST(SubcycleMachine, EachPsgChannelReachesItsSideOfTheStereoPair) {
   EXPECT_LT(a.right, 50);
   EXPECT_NEAR(c.right, 4340, 200);
   EXPECT_LT(c.left, 50);
-  EXPECT_NEAR(b.left, 4340, 200);
+  EXPECT_NEAR(b.left / a.left, 10.0 / 22.0, 0.01);  // 22K against 10K
   EXPECT_NEAR(b.left, b.right, 1);
 }

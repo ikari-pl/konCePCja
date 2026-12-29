@@ -762,6 +762,13 @@ Result Client::input_state(KeyMatrix& rows) {
   });
 }
 
+Result Client::scope_read(const ScopeRequest& request, ScopeReply& out) {
+  Writer w;
+  write_scope_request(w, request);
+  return exchange(Opcode::kScopeRead, w.data(),
+                  [&](Reader& r) { return read_scope_reply(r, request, out); });
+}
+
 Result Client::chip_get(Chip chip, ChipState& out, std::uint16_t& layout) {
   Writer w;
   w.u8(static_cast<std::uint8_t>(chip));

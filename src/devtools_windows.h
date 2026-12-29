@@ -29,7 +29,7 @@ inline constexpr DevToolsWindowInfo kDevToolsWindows[] = {
     {"session_recording", "Session Rec", false},
     {"gfx_finder", "GFX Finder", false},
     {"video_state", "Video State", false},
-    {"audio_state", "Audio State", false},
+    {"audio_state", "Audio State", true},
     {"recording_controls", "Recording", false},
     {"assembler", "Assembler", false},
     {"drive_sound_lab", "Drive Sound Lab", false},

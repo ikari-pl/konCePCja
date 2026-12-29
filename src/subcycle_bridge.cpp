@@ -2,6 +2,8 @@
 
 #include "subcycle_bridge.h"
 
+#include "chip_view.h"
+
 #ifdef KONCPC_ULTRA
 #include "session_recording.h"
 #include "ultra_ports.h"
@@ -623,6 +625,7 @@ bool subcycle_bridge_start(const unsigned char* power_on_ram,
   // The Machine outlives a rebuild: a Silicon Disc the last one had must go
   // when it is off now, or its banks stay in place of the RAM there.
   if (!g_silicon_disc.enabled) b.machine.enable_silicon_disc(false);
+  audio_scope_reset();
   if (!b.machine.build(b.rom.data(), b.rom.size())) {
     LOG_ERROR("subcycle engine: cannot load system ROM "
               << rom_file << " (" << b.rom.size() << " bytes)");
@@ -2089,18 +2092,6 @@ int subcycle_bridge_debug_sync() {
 
   subcycle_bridge_sync_chip_views();
 
-  PsgRegs ps{};
-  psg_peek(b.machine.psg(), &ps);
-
-  // Feed the DevTools PSG oscilloscope. One sample per debug-sync (per frame),
-  // not per PSG tick: this is a cheap "is it making noise, and roughly how
-  // loud" strip, and the sync seam is the only place that already holds a
-  // coherent PSG peek. Amplitudes are the per-channel level the chip is
-  // actually driving (0..31), sign-extended to the scope's int16 so the plot
-  // has something to scale.
-  g_psg_scope.push(ps.chan_level[0], ps.chan_level[1], ps.chan_level[2],
-                   ps.env_level);
-
   auto commit_real_stop = [&](const ProbeHit& hit) {
     if (!b.pending_real_stop) return true;  // a KONCPC_WAITBREAK
     // What the stop is announced as: the hit itself. An execution breakpoint
@@ -3014,6 +3005,8 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
 
   apply_tier_policy(b);
 
+  auto* trace = audio_scope_begin(host_ticks_ms());
+  b.machine.set_psg_trace(trace);
   // The probe stops run_frame EARLY on every candidate hit. Acknowledge the
   // hits the condition rejects and run on within this frame, or each would
   // cost a whole host frame.
@@ -3066,6 +3059,9 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
                              segment.end());
     }
   }
+
+  b.machine.set_psg_trace(nullptr);
+  if (trace) audio_scope_end(b.machine.psg(), completed);
 
   // Every whole frame goes to the frame ring, read or not (beads-0ir.2): the
   // canonical frame as the machine drew it, before the host blit, so a reader

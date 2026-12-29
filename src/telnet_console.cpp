@@ -173,21 +173,25 @@ void TelnetConsole::run() {
     client_connected.store(false);
   };
 
+  telnet_keys::InputFilter input;
   auto const attach = [&](net::Socket accepted) {
+    input = {};
     net::close_socket(client);
     client = accepted;
     client_connected.store(true);
     unsent = kBanner;
     first_read = true;
   };
-  auto const type = [&](std::string_view text) {
+  auto const type = [&](const std::string& keys) {
+    if (keys.empty()) return;
     first_read = false;
+    LOG_VERBOSE("Telnet input: " << keys.size() << " bytes after negotiation")
     std::scoped_lock const lock(input_mutex);
     static constexpr size_t MAX_PENDING_INPUT = 4096;
     size_t const space = (pending_input.size() < MAX_PENDING_INPUT)
                              ? MAX_PENDING_INPUT - pending_input.size()
                              : 0;
-    pending_input.append(text.substr(0, space));
+    pending_input.append(keys, 0, space);
   };
   // A new connection replaces the client, but only once it is known not to be
   // a web request: a refused one must not cost the user the session. The
@@ -216,9 +220,12 @@ void TelnetConsole::run() {
         net::IoResult const r = net::recv_some(newcomer, buf, sizeof(buf));
         std::string_view const text(reinterpret_cast<const char*>(buf),
                                     r.bytes);
-        if (r.status == net::IoStatus::kOk && !is_web_request(text)) {
+        telnet_keys::InputFilter next;
+        const auto keys = next.filter(text);
+        if (r.status == net::IoStatus::kOk && !is_web_request(keys)) {
           attach(newcomer);
-          type(text);
+          input = next;
+          type(keys);
           newcomer = net::kInvalidSocket;
         } else if (r.status != net::IoStatus::kWouldBlock) {
           net::close_socket(newcomer);
@@ -239,11 +246,14 @@ void TelnetConsole::run() {
       if (r.status == net::IoStatus::kOk) {
         std::string_view const text(reinterpret_cast<const char*>(buf),
                                     r.bytes);
-        if (first_read && is_web_request(text)) {
+        // Window-size subnegotiation contains NULs. Check the first
+        // actual payload, even when negotiation took several reads.
+        const auto keys = input.filter(text);
+        if (first_read && is_web_request(keys)) {
           drop_client();
           continue;
         }
-        type(text);
+        type(keys);
       } else if (r.status != net::IoStatus::kWouldBlock) {
         drop_client();
         continue;

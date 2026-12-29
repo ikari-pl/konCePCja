@@ -192,6 +192,9 @@ class DevToolsUI {
   bool show_disasm_export_ = false;
   bool show_video_state_ = false;
   bool show_audio_state_ = false;
+  int scope_timebase_ = 1;
+  bool scope_auto_ = true;
+  bool scope_steps_ = false;
   bool show_recording_controls_ = false;
   bool show_assembler_ = false;
   bool show_drive_sound_lab_ = false;
