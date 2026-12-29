@@ -661,6 +661,8 @@ void Session::serve(std::string& why) {
         if (resync_pending_) break;
         job = std::move(jobs_.front());
         jobs_.pop_front();
+        // Decide a toggle at the same instant as the overrun check.
+        job->paused = status_.paused;
       }
       run_job(*job);
       {
@@ -708,7 +710,7 @@ Session::Subscribed Session::subscribe_interval(std::uint32_t interval) {
 
 void Session::run_job(Job& job) {
   if (!job.refresh) {
-    job.result = run_command(job.command);
+    job.result = run_command(job.command, job.paused);
     return;
   }
   bool ring = false;
@@ -747,26 +749,21 @@ void Session::run_job(Job& job) {
   job.copy_status = kcpc::Status::kOk;
 }
 
-kcpc::Result Session::run_command(Command command) {
+kcpc::Result Session::run_command(Command command, bool paused) {
   kcpc::Result r;
   kcpc::Stamp stamp;
-  bool paused = false;
-  {
-    std::scoped_lock const lock(mutex_);
-    paused = status_.paused;
-  }
   std::uint64_t const asked_at = run_events();
   switch (command) {
     case Command::kTogglePause:
-      return run_command(paused ? Command::kRun : Command::kPause);
     case Command::kPause:
-      r = client_.pause(stamp);
+    case Command::kRun: {
+      bool const pause = command == Command::kTogglePause
+                             ? !paused
+                             : command == Command::kPause;
+      r = pause ? client_.pause(stamp) : client_.run(stamp);
       if (r.ok()) apply_run_state_reply(stamp.paused, asked_at);
       break;
-    case Command::kRun:
-      r = client_.run(stamp);
-      if (r.ok()) apply_run_state_reply(stamp.paused, asked_at);
-      break;
+    }
     case Command::kTakeControl: {
       kcpc::ControlReply reply;
       r = client_.acquire_control(/*force=*/true, reply);
@@ -903,13 +900,12 @@ bool Session::show_latest_locked(bool force) {
 }
 
 void Session::send_input() {
-  std::deque<InputOp> ops;
+  std::size_t count = 0;
   {
     std::scoped_lock const lock(mutex_);
-    if (resync_pending_) return;
-    ops.swap(input_);
+    count = input_.size();
   }
-  if (ops.empty()) return;
+  if (count == 0) return;
   std::uint64_t sent = 0;
   std::uint64_t dropped = 0;
   bool lost_release = false;  // a release that may not have reached the core
@@ -926,7 +922,20 @@ void Session::send_input() {
     if (!notice.empty()) notice += "; ";
     notice += how;
   };
-  for (const InputOp& op : ops) {
+  for (std::size_t i = 0; i < count; ++i) {
+    InputOp op;
+    std::uint64_t epoch = 0;
+    {
+      std::scoped_lock const lock(mutex_);
+      // A KEY reply can arrive behind an overrun. Leave unsent lines at
+      // the front, except for a batch or paste we already have to discard.
+      if (resync_pending_ && !abandoned &&
+          (cut_paste == 0 || input_.front().paste != cut_paste))
+        break;
+      op = std::move(input_.front());
+      input_.pop_front();
+      epoch = control_epoch_;
+    }
     bool const connected = client_.connected();
     if (abandoned || !connected || !client_.is_controller() ||
         (op.paste != 0 && op.paste == cut_paste)) {
@@ -949,11 +958,6 @@ void Session::send_input() {
         }
       }
       continue;
-    }
-    std::uint64_t epoch = 0;
-    {
-      std::scoped_lock const lock(mutex_);
-      epoch = control_epoch_;
     }
     kcpc::Result r;
     switch (op.kind) {

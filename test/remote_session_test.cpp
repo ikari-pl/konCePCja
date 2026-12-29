@@ -1329,6 +1329,8 @@ class ScriptedCore {
   std::function<void()> on_busy;
   std::atomic<bool> overrun_on_read{false};
   std::atomic<Opcode> toggle{Opcode::kHello};
+  std::atomic<int> keys{0};
+  std::atomic<bool> stale_key{false};
   std::atomic<bool> refuse_state_once{false};
 
   // Pushes EVT_FRAME for `frame` to the connection, if there is one.
@@ -1369,6 +1371,7 @@ class ScriptedCore {
   }
 
   void serve() {
+    bool state_current = false;
     while (!stop_ && !drop_connection.exchange(false)) {
       if (!net::wait_readable(peer_, 50)) continue;
       kcpc::FrameHeader header;
@@ -1416,6 +1419,17 @@ class ScriptedCore {
           if (on_busy) on_busy();
         } else {
           kcpc::write_run_state(w, state);
+          state_current = state.stamp.paused;
+        }
+      } else if (op == Opcode::kKey) {
+        if (!state_current) stale_key = true;
+        if (++keys == 1) {
+          // A second loss between two KEYs from the same input batch.
+          state_current = false;
+          kcpc::Event event;
+          event.opcode = Opcode::kEvtOverrun;
+          event.dropped = 1;
+          send_event(event);
         }
       } else if (op == Opcode::kRun || op == Opcode::kPause) {
         toggle = op;
@@ -1508,6 +1522,7 @@ TEST(RemoteSessionPacing, ToggleWaitsForBusyAndSupersededStateReplies) {
   remote::Session session;
   core.on_busy = [&] {
     core.overrun_on_read = true;
+    session.post_input({key_op(8, 5, true), key_op(8, 5, false)});
     session.post(remote::Command::kTogglePause);
   };
   session.start(scripted_options(core.port()));
@@ -1519,6 +1534,9 @@ TEST(RemoteSessionPacing, ToggleWaitsForBusyAndSupersededStateReplies) {
   core.send_event(event);
   ASSERT_TRUE(soon([&] { return core.toggle != Opcode::kHello; }));
   EXPECT_EQ(Opcode::kRun, core.toggle.load());
+  ASSERT_TRUE(soon([&] { return session.status().input_sent == 2; }));
+  EXPECT_EQ(2, core.keys.load());
+  EXPECT_FALSE(core.stale_key);
 }
 
 // The session acts on the pacing (decision D-B): frames faster than a paced

@@ -338,7 +338,7 @@ class Session {
   // Notes why the ring is not open, logged only when the reason changes.
   void ring_down(const std::string& why);
   void run_job(Job& job);
-  kcpc::Result run_command(Command command);
+  kcpc::Result run_command(Command command, bool paused);
   // Reads the ring's latest frame into shown_ and hands it to the sink;
   // `force` shows it even when it is the frame already shown. False when no
   // whole frame was read (none yet, lapped, no ring). Takes frame_mutex_.
