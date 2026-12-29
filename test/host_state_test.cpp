@@ -88,18 +88,21 @@ TEST_F(HostStateTest, StatusViewStartsDark) {
   HostStatusView const fresh;
   EXPECT_FALSE(fresh.drive_a_led);
   EXPECT_FALSE(fresh.drive_b_led);
+  EXPECT_FALSE(fresh.disc_altered);
   EXPECT_TRUE(fresh.fps_text.empty());
 }
 
 TEST_F(HostStateTest, StatusPublishReplacesTheWholeStatus) {
-  host_status_publish({true, false, "50FPS 100%"});
+  host_status_publish({true, false, true, "50FPS 100%"});
   HostStatusView got = host_status();
   EXPECT_TRUE(got.drive_a_led);
   EXPECT_FALSE(got.drive_b_led);
+  EXPECT_TRUE(got.disc_altered);
   EXPECT_EQ(got.fps_text, "50FPS 100%");
   host_status_publish({});
   got = host_status();
   EXPECT_FALSE(got.drive_a_led);
+  EXPECT_FALSE(got.disc_altered);
   EXPECT_TRUE(got.fps_text.empty());
 }
 

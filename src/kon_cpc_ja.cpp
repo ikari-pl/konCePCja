@@ -4444,10 +4444,10 @@ void cpc_aim_light_gun(std::optional<float> x, std::optional<float> y,
 }
 
 namespace {
-bool userConfirmsQuitWithoutSaving() {
-  std::string const text = koncpc_quit_unsaved_message(
-                               driveAltered(), subcycle_bridge_ide_altered()) +
-                           " Quit anyway?";
+bool userConfirmsQuitWithoutSaving(unsigned mask) {
+  std::string const message =
+      koncpc_quit_unsaved_message((mask & 3U) != 0, (mask & 4U) != 0);
+  std::string const text = message + " Quit anyway?";
 #ifdef KONCPC_SDL
   // No zenity, kdialog or the like: portable-file-dialogs would answer "ok",
   // which is not "yes", and quitting would do nothing without a word.
@@ -4470,9 +4470,7 @@ bool userConfirmsQuitWithoutSaving() {
     if (warned) return true;
     warned = true;
     ui_host().toast(UiToastLevel::Error,
-                    koncpc_quit_unsaved_message(driveAltered(),
-                                                subcycle_bridge_ide_altered()) +
-                        " Quit again to quit anyway.");
+                    message + " Quit again to quit anyway.");
     return false;
   }
 #endif
@@ -5031,15 +5029,42 @@ void loadSnapshot() {
 }
 }  // namespace
 
-bool driveAltered() { return driveA.altered || driveB.altered; }
-
 namespace {
-// What a quit would lose now, as koncpc_unsaved_mask() spells it.
-unsigned unsavedMask() {
-  return koncpc_unsaved_mask(driveA.altered, driveB.altered,
-                             subcycle_bridge_ide_altered());
+// Only the frame runner or an idle machine's sole reader may inspect the
+// sector views. The bridge rewrites both flags even on a clean frame.
+bool discsAltered() { return driveA.altered || driveB.altered; }
+
+// Take one snapshot for the native dialog and the updater's answer. Release
+// the machine before opening a dialog, and never treat a busy drive as clean.
+std::optional<unsigned> unsavedMask() {
+  CpcPauseLease lease;
+  std::optional<unsigned> mask;
+  lease.read_alone(
+      [&] {
+        mask = koncpc_unsaved_mask(driveA.altered, driveB.altered,
+                                   subcycle_bridge_ide_altered());
+      },
+      100);
+  lease.restore_run_state();
+  if (!mask) {
+    LOG_ERROR("Cannot check for unsaved changes while the machine is busy");
+    ui_host().toast(UiToastLevel::Error, "Drives busy. Try quitting again.");
+  }
+  return mask;
 }
 }  // namespace
+
+bool driveAltered() {
+  // The ImGui popup draws every frame. A save while paused must be visible
+  // immediately, even though no new frame can publish it.
+  if (!g_z80_thread.joinable()) return discsAltered();
+  bool altered = false;
+  if (cpc_announced_stopped() &&
+      cpc_read_while_stopped([&] { altered = discsAltered(); })) {
+    return altered;
+  }
+  return host_status().disc_altered;
+}
 
 bool quitLosesWrites() {
   return koncpc_quit_has_unsaved(driveAltered(), subcycle_bridge_ide_altered());
@@ -5314,20 +5339,24 @@ void cleanExit(int returnCode, bool askIfUnsaved) {
   // The updater's quit the user has just answered is not asked again
   // (koncpc_update_quit_answer_holds() says when an answer still stands).
   // Used once: any other quit forgets it and asks as usual.
-  if (const std::optional<UpdateQuitAnswer> answer =
-          std::exchange(g_update_quit_answered, std::nullopt)) {
+  const auto answer = std::exchange(g_update_quit_answered, std::nullopt);
+  if (!koncpc_quit_can_prompt(g_headless, askIfUnsaved, g_no_dialogs)) {
+    quitNow(returnCode, false);
+  }
+  const auto mask = unsavedMask();
+  if (!mask) return;
+  if (answer) {
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - answer->when);
-    if (koncpc_update_quit_answer_holds(askIfUnsaved, answer->unsaved,
-                                        unsavedMask(), elapsed.count())) {
+    if (koncpc_update_quit_answer_holds(askIfUnsaved, answer->unsaved, *mask,
+                                        elapsed.count())) {
       LOG_INFO("updater: the quit to install, answered " << elapsed.count()
                                                          << " ms ago");
       quitNow(returnCode, answer->asked);
     }
   }
-  const bool asked = koncpc_quit_should_prompt(g_headless, askIfUnsaved,
-                                               quitLosesWrites(), g_no_dialogs);
-  if (asked && !userConfirmsQuitWithoutSaving()) {
+  const bool asked = *mask != 0;
+  if (asked && !userConfirmsQuitWithoutSaving(*mask)) {
     return;
   }
   quitNow(returnCode, asked);
@@ -5337,9 +5366,12 @@ void cleanExitQuitAnyway(int returnCode) { quitNow(returnCode, true); }
 
 bool koncpc_confirm_update_quit() {
   // The question a gesture's quit asks (cleanExit(0) on the main thread).
-  const bool asked = koncpc_quit_should_prompt(g_headless, true,
-                                               quitLosesWrites(), g_no_dialogs);
-  if (asked && !userConfirmsQuitWithoutSaving()) {
+  g_update_quit_answered.reset();
+  if (!koncpc_quit_can_prompt(g_headless, true, g_no_dialogs)) return true;
+  const auto mask = unsavedMask();
+  if (!mask) return false;
+  const bool asked = *mask != 0;
+  if (asked && !userConfirmsQuitWithoutSaving(*mask)) {
     LOG_INFO("updater: quit to install declined at the unsaved-changes dialog");
     return false;
   }
@@ -5350,7 +5382,7 @@ bool koncpc_confirm_update_quit() {
   // The updater quits the app a moment later. If it never does, or the
   // discs change first, the next quit asks again.
   g_update_quit_answered =
-      UpdateQuitAnswer{asked, unsavedMask(), std::chrono::steady_clock::now()};
+      UpdateQuitAnswer{asked, *mask, std::chrono::steady_clock::now()};
   return true;
 }
 
@@ -5950,6 +5982,7 @@ std::optional<EmuFrameResult> emu_headless_turn() {
 void emu_hand_frame_to_render() {
   // Drive LED state and FPS text. The sub-cycle FDC Device is the only FDC.
   HostStatusView status;
+  status.disc_altered = discsAltered();
   subcycle_bridge_disk_leds(status.drive_a_led, status.drive_b_led);
   if (CPC.scr_fps) {
     char chStr[15];

@@ -53,12 +53,13 @@ class LocalDebugTarget final : public IDebugTarget {
   }
 
   t_z80regs& regs() override { return z80; }
-  bool regs_editable() const override { return CPC.paused; }
+  // A temporary pause for an IPC read must not unlock the editors.
+  bool regs_editable() const override { return stopped(); }
   const char* regs_locked_hint() const override {
     return "(pause to edit registers)";
   }
   void commit_regs() override {
-    // CPC.paused only says a pause was asked for: the Z80 thread may still be
+    // Even after a stop has been requested the Z80 thread may still be
     // finishing its frame. The lease waits until it is idle.
     CpcPauseLease lease;
     if (imgui_lease_ready(lease)) {
