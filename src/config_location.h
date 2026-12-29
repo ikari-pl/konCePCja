@@ -304,9 +304,8 @@ class BundleMigration {
     if (!source.empty()) sources_.insert(source);
   }
 
-  // A failed migration may have left a link pointing at this subtree.
-  // Keep the entire tree intact, including when a 6.10 folder was checked
-  // before the custom settings were read.
+  // An earlier move may have left files in a parent folder after a
+  // conflict. Keep all settings for that tree available for a retry.
   bool defer_if_pending(const std::filesystem::path& source,
                         const std::string& key) {
     for (const auto& pending : sources_) {
@@ -322,23 +321,24 @@ class BundleMigration {
   // A later launch can use a different -c or omit an -O. Remember custom
   // sources outside the bundle, independently of any one config. Only check
   // for leftovers here: a saved name never authorizes moving a file.
-  void check_sources(const std::filesystem::path& contents,
-                     const std::filesystem::path& user) {
+  bool read_sources(const std::filesystem::path& contents,
+                    const std::filesystem::path& user,
+                    std::set<std::filesystem::path>& saved) {
     namespace fs = std::filesystem;
-    if (contents.empty() || user.empty()) return;
+    if (contents.empty() || user.empty()) return true;
     const auto file = user / ".pending-bundle-moves";
     std::error_code ec;
     const auto status = fs::symlink_status(file, ec);
     if (ec && ec != std::errc::no_such_file_or_directory) {
       problem_ = file.string() + ": " + ec.message();
-      return;
+      return false;
     }
     if (fs::exists(status)) {
       std::ifstream in;
       if (fs::is_regular_file(status)) in.open(file, std::ios::binary);
       if (!in.is_open()) {
         problem_ = "Cannot read " + file.string();
-        return;
+        return false;
       }
       std::string name;
       while (std::getline(in, name, '\0')) {
@@ -347,20 +347,34 @@ class BundleMigration {
             (*relative.begin() != "Resources" &&
              *relative.begin() != "MacOS")) {
           problem_ = "Invalid entry in " + file.string();
-          return;
+          return false;
         }
-        const auto source = contents / relative;
-        sources_.erase(source);
-        const auto st = bundle_path_status(contents, relative, ec);
-        if (ec == std::errc::no_such_file_or_directory) continue;
-        if (fs::is_directory(st) && fs::is_empty(source, ec) && !ec) continue;
-        if (problem_.empty()) problem_ = source.string();
+        saved.insert(contents / relative);
       }
       if (!in.eof()) {
         problem_ = "Cannot read " + file.string();
-        return;
+        return false;
       }
     }
+    return true;
+  }
+
+  void check_sources(const std::filesystem::path& contents,
+                     const std::filesystem::path& user) {
+    namespace fs = std::filesystem;
+    if (contents.empty() || user.empty()) return;
+    std::set<fs::path> saved;
+    if (!read_sources(contents, user, saved)) return;
+    std::error_code ec;
+    for (const auto& source : saved) {
+      sources_.erase(source);
+      const auto st =
+          bundle_path_status(contents, source.lexically_relative(contents), ec);
+      if (ec == std::errc::no_such_file_or_directory) continue;
+      if (fs::is_directory(st) && fs::is_empty(source, ec) && !ec) continue;
+      if (problem_.empty()) problem_ = source.string();
+    }
+    const auto file = user / ".pending-bundle-moves";
     if (sources_.empty()) return;
     fs::create_directories(user, ec);
     std::ofstream out(file, std::ios::binary | std::ios::app);
@@ -488,20 +502,21 @@ inline void move_entry(const std::filesystem::path& src,
 
 }  // namespace bundle_detail
 
-// Moves `src` to `dst` by copying, then deleting the original. A file moves
-// only when nothing is at `dst`; a folder merges into `dst` entry by entry,
-// so a file already at the destination is never replaced (the original is
-// left where it was and reported as kept), and a source folder left empty
-// is removed. A missing `src` does nothing, so running it again is safe.
-inline void move_user_files(const std::filesystem::path& src,
-                            const std::filesystem::path& dst,
-                            UserFileMoves& out) {
+// Check each path component and the entire subtree without following
+// symbolic links. A missing source needs no move.
+inline void inspect_bundle_source(const std::filesystem::path& root,
+                                  const std::filesystem::path& src,
+                                  UserFileMoves& out) {
   namespace fs = std::filesystem;
-  // Copying a relative link can change its target. Leaving just the link
-  // behind can also break it if we move a sibling it points to. Check the
-  // entire tree before moving any entry. Never follow a link into user data.
   std::error_code ec;
-  if (fs::is_directory(fs::symlink_status(src, ec))) {
+  const auto status =
+      bundle_path_status(root, src.lexically_relative(root), ec);
+  if (ec == std::errc::no_such_file_or_directory) return;
+  if (ec || fs::is_symlink(status)) {
+    out.failed.push_back(src.string() + ": linked or inaccessible path");
+    return;
+  }
+  if (fs::is_directory(status)) {
     for (fs::recursive_directory_iterator it(src, ec), end; !ec && it != end;
          it.increment(ec)) {
       if (it->is_symlink(ec)) {
@@ -516,41 +531,19 @@ inline void move_user_files(const std::filesystem::path& src,
       return;
     }
   }
-  bundle_detail::move_entry(src, dst, out);
 }
 
-// A setting can point at a link itself or through a linked parent.
-// Keep its original INI value and the update guard in either case.
-inline UserFileMoves migrate_bundle_setting(
-    const std::filesystem::path& source, const std::filesystem::path& resources,
-    const std::filesystem::path& user, std::filesystem::path destination,
-    const std::string& key, BundleMigration& migration) {
-  UserFileMoves report;
-  switch (bundle_user_source(source, resources)) {
-    case BundleSource::Skip:
-      return report;
-    case BundleSource::Pending:
-      report.failed.push_back(source.string() +
-                              ": linked or inaccessible path");
-      break;
-    case BundleSource::Move: {
-      // A nested path must not write through an existing linked parent.
-      if (!destination.has_filename()) destination = destination.parent_path();
-      std::error_code ec;
-      const auto status =
-          bundle_path_status(user, destination.lexically_relative(user), ec);
-      if (std::filesystem::is_symlink(status) ||
-          (ec && ec != std::errc::no_such_file_or_directory)) {
-        report.failed.push_back(destination.string() +
-                                ": linked or inaccessible destination");
-      } else {
-        move_user_files(source, destination, report);
-      }
-      break;
-    }
-  }
-  migration.record(report, key, source);
-  return report;
+// Moves `src` to `dst` by copying, then deleting the original. A file moves
+// only when nothing is at `dst`; a folder merges into `dst` entry by entry,
+// so a file already at the destination is never replaced (the original is
+// left where it was and reported as kept), and a source folder left empty
+// is removed. A missing `src` does nothing, so running it again is safe.
+inline void move_user_files(const std::filesystem::path& src,
+                            const std::filesystem::path& dst,
+                            UserFileMoves& out) {
+  const auto failures = out.failed.size();
+  inspect_bundle_source(src.parent_path(), src, out);
+  if (out.failed.size() == failures) bundle_detail::move_entry(src, dst, out);
 }
 
 struct BundleSettingMove {
@@ -559,23 +552,74 @@ struct BundleSettingMove {
   std::string key;
 };
 
-// Normalized paths sort by component, placing parents before descendants.
-// A successful parent move leaves nothing to move below it. A pending
-// parent must keep its descendants in place regardless of INI key order.
+// A link inside one setting can point into *any* other setting, including
+// a legacy folder. Without following it we cannot tell which moves are safe.
+// Check all sources before the first move, even those from a previous -c.
+// Saved names only participate in the check, never in the move list.
 inline std::vector<UserFileMoves> migrate_bundle_settings(
     std::vector<BundleSettingMove> settings,
     const std::filesystem::path& resources, const std::filesystem::path& user,
-    BundleMigration& migration) {
+    BundleMigration& migration, const std::string& profile_dir = {}) {
+  namespace fs = std::filesystem;
+  if (resources.empty()) return {};
+  const auto contents = resources.parent_path();
+  std::set<fs::path> sources;
+  UserFileMoves inspection;
+  if (!migration.read_sources(contents, user, sources)) {
+    inspection.failed.push_back(migration.problem());
+  }
+  settings.erase(std::remove_if(settings.begin(), settings.end(),
+                                [&](const BundleSettingMove& setting) {
+                                  return bundle_user_source(setting.source,
+                                                            resources) ==
+                                         BundleSource::Skip;
+                                }),
+                 settings.end());
+  // Legacy entries have no INI key. They include the profile sidecars.
+  std::vector<BundleSettingMove> moves;
+  for (const auto& [from, to] :
+       bundle_user_file_moves(resources.string(), user.string(), profile_dir)) {
+    std::error_code ec;
+    bundle_path_status(contents, fs::path(from).lexically_relative(contents),
+                       ec);
+    if (ec != std::errc::no_such_file_or_directory)
+      moves.push_back({from, to, {}});
+  }
+  // Parents move before children, so a failed copy cannot be bypassed
+  // by a second setting for a subdirectory.
   std::sort(settings.begin(), settings.end(),
             [](const BundleSettingMove& a, const BundleSettingMove& b) {
               return a.source < b.source;
             });
+  moves.insert(moves.end(), settings.begin(), settings.end());
+  for (const auto& move : moves) sources.insert(move.source);
+  for (const auto& source : sources)
+    inspect_bundle_source(contents, source, inspection);
+  if (!inspection.failed.empty()) {
+    migration.record(inspection);
+    for (const auto& setting : settings)
+      migration.record(inspection, setting.key, setting.source);
+    return {inspection};
+  }
+
   std::vector<UserFileMoves> reports;
-  for (const auto& setting : settings) {
-    if (migration.defer_if_pending(setting.source, setting.key)) continue;
-    reports.push_back(migrate_bundle_setting(setting.source, resources, user,
-                                             setting.destination, setting.key,
-                                             migration));
+  for (auto& [source, destination, key] : moves) {
+    if (migration.defer_if_pending(source, key)) continue;
+    if (!destination.has_filename()) destination = destination.parent_path();
+    const auto root = key.empty() ? destination.parent_path() : user;
+    std::error_code ec;
+    const auto status =
+        bundle_path_status(root, destination.lexically_relative(root), ec);
+    UserFileMoves report;
+    if (fs::is_symlink(status) ||
+        (ec && ec != std::errc::no_such_file_or_directory)) {
+      report.failed.push_back(destination.string() +
+                              ": linked or inaccessible destination");
+    } else {
+      bundle_detail::move_entry(source, destination, report);
+    }
+    migration.record(report, key, source);
+    reports.push_back(std::move(report));
   }
   return reports;
 }

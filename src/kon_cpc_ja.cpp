@@ -3475,22 +3475,6 @@ void log_bundle_moves(const UserFileMoves& report) {
 }
 }  // namespace
 
-void koncpc_move_user_files_out_of_bundle() {
-  const std::string bundle = bundle_resources_dir();
-  if (bundle.empty()) return;
-  const std::string profile = profile_config_path();
-  const std::string profile_dir =
-      profile.empty() ? std::string()
-                      : std::filesystem::path(profile).parent_path().string();
-  for (const auto& [from, to] :
-       bundle_user_file_moves(bundle, bundle_user_data_dir(), profile_dir)) {
-    UserFileMoves report;
-    move_user_files(from, to, report);
-    g_bundle_migration.record(report, {}, from);
-    log_bundle_moves(report);
-  }
-}
-
 std::string koncpc_pref_dir() {
 #ifdef KONCPC_SDL
   if (char* pref = SDL_GetPrefPath("konCePCja", "konCePCja")) {
@@ -3965,8 +3949,7 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
     std::string moved = config_relocate_out_of_bundle(section, key, value,
                                                       bundle, user_dir, cwd);
     if (moved != value) {
-      // The fixed 6.10 paths have already been migrated at startup. A
-      // custom directory must follow the same relocation as its setting.
+      // Inspect these paths together with the legacy 6.10 folders.
       auto source = (cwd / value).lexically_normal();
       if (!source.has_filename()) source = source.parent_path();
       bundle_moves.push_back({source, moved, key});
@@ -4014,8 +3997,13 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
     *t.value = t.path ? read_path(t.section, t.key, t.fallback)
                       : conf.getStringValue(t.section, t.key, t.fallback);
   }
-  for (const auto& report : migrate_bundle_settings(
-           std::move(bundle_moves), bundle, user_dir, g_bundle_migration)) {
+  const auto profile_dir =
+      bundle.empty()
+          ? std::string()
+          : std::filesystem::path(profile_config_path()).parent_path().string();
+  for (const auto& report :
+       migrate_bundle_settings(std::move(bundle_moves), bundle, user_dir,
+                               g_bundle_migration, profile_dir)) {
     log_bundle_moves(report);
   }
   CPC.current_snap_path = CPC.snap_path;
@@ -6493,7 +6481,6 @@ void find_working_folder() {
 // Reads the configuration and opens what it names. Returns the file used.
 std::string load_settings(const std::vector<std::string>& slot_list) {
   std::string const config_file = getConfigurationFilename();
-  koncpc_move_user_files_out_of_bundle();
   // A cartridge named on the command line needs a Plus: this run is one unless
   // the model was named too. An override is not written to the configuration.
   if (!koncpc_connect_mode() && slot_list_has_cartridge(slot_list)) {

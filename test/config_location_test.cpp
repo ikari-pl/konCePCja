@@ -385,8 +385,8 @@ TEST(ConfigLocation, PendingParentProtectsNestedTargetsInEitherOrder) {
     first.check_sources(resources.parent_path(), user);
     EXPECT_TRUE(first.retry("snap_path"));
     EXPECT_TRUE(first.retry("cart_path"));
-    EXPECT_FALSE(first.retry("tape_path"));
-    EXPECT_EQ("other", t.read(user / "foobar/file"));
+    EXPECT_TRUE(first.retry("tape_path"));
+    EXPECT_EQ("other", t.read(resources / "foobar/file"));
     EXPECT_EQ("cart", t.read(foo / "alias/game.cpr"));
     EXPECT_FALSE(fs::exists(user / "foo"));
 
@@ -395,6 +395,7 @@ TEST(ConfigLocation, PendingParentProtectsNestedTargetsInEitherOrder) {
     migrate_bundle_settings(settings, resources, user, next);
     next.check_sources(resources.parent_path(), user);
     EXPECT_FALSE(next.pending());
+    EXPECT_EQ("other", t.read(user / "foobar/file"));
     EXPECT_EQ("cart", t.read(user / "foo/bar/game.cpr"));
   }
 }
@@ -406,15 +407,52 @@ TEST(ConfigLocation, PendingLegacyTreeProtectsNestedCustomSetting) {
   const auto disk = resources / "disk";
   t.write(disk / "games/game.dsk", "disk");
   fs::create_directory_symlink("games", disk / "alias");
-  UserFileMoves report;
-  move_user_files(disk, user / "disk", report);
   BundleMigration migration;
-  migration.record(report, {}, disk);
   migrate_bundle_settings({{disk / "games", user / "disk/games", "dsk_path"}},
                           resources, user, migration);
   EXPECT_TRUE(migration.retry("dsk_path"));
   EXPECT_EQ("disk", t.read(disk / "alias/game.dsk"));
   EXPECT_FALSE(fs::exists(user / "disk"));
+}
+
+TEST(ConfigLocation, LinkedSourceProtectsSeparateTargetsAcrossConfigs) {
+  for (const auto* target : {"data", "disk"}) {
+    TempTree t;
+    const auto resources = t.root / "Contents/Resources";
+    const auto user = t.root / "user";
+    t.write(resources / target / "game.dsk", "game");
+    fs::create_directory_symlink(target, resources / "alias");
+    const BundleSettingMove disk{resources / target, user / target, "dsk_path"};
+    const BundleSettingMove alias{resources / "alias", user / "alias",
+                                  "cart_path"};
+    BundleMigration first;
+    migrate_bundle_settings({disk, alias}, resources, user, first);
+    first.check_sources(resources.parent_path(), user);
+    EXPECT_TRUE(first.retry("dsk_path"));
+    EXPECT_TRUE(first.retry("cart_path"));
+    EXPECT_EQ("game", t.read(resources / "alias/game.dsk"));
+    BundleMigration other;
+    migrate_bundle_settings({disk}, resources, user, other);
+    EXPECT_TRUE(other.retry("dsk_path"));
+    EXPECT_EQ("game", t.read(resources / "alias/game.dsk"));
+    fs::remove(resources / "alias");
+    BundleMigration resolved;
+    migrate_bundle_settings({disk}, resources, user, resolved);
+    resolved.check_sources(resources.parent_path(), user);
+    EXPECT_FALSE(resolved.pending());
+    EXPECT_EQ("game", t.read(user / target / "game.dsk"));
+  }
+}
+
+TEST(ConfigLocation, AbsentLegacySourceDoesNotRequireWritableDestination) {
+  TempTree t;
+  const auto resources = t.root / "Contents/Resources";
+  const auto user = t.root / "user";
+  fs::create_directories(user);
+  fs::create_directory_symlink("elsewhere", user / "disk");
+  BundleMigration migration;
+  migrate_bundle_settings({}, resources, user, migration);
+  EXPECT_FALSE(migration.pending());
 }
 
 TEST(ConfigLocation, LinkedSettingsStayPendingAcrossConfigChanges) {
@@ -430,7 +468,7 @@ TEST(ConfigLocation, LinkedSettingsStayPendingAcrossConfigChanges) {
     const auto dst = config_relocate_out_of_bundle(
         "file", "dsk_path", src.string(), resources.string(), user.string(),
         contents / "MacOS");
-    migrate_bundle_setting(src, resources, user, dst, "dsk_path", first);
+    migrate_bundle_settings({{src, dst, "dsk_path"}}, resources, user, first);
     first.check_sources(contents, user);
     EXPECT_TRUE(first.retry("dsk_path"));
     EXPECT_TRUE(first.pending());
@@ -458,8 +496,8 @@ TEST(ConfigLocation, NestedSettingsNeverMoveThroughALinkedDestination) {
   fs::create_directories(t.root / "other");
   fs::create_directory_symlink(t.root / "other", user / "foo");
   BundleMigration migration;
-  migrate_bundle_setting(src, contents / "Resources", user, user / "foo/bar/",
-                         "cart_path", migration);
+  migrate_bundle_settings({{src, user / "foo/bar/", "cart_path"}},
+                          contents / "Resources", user, migration);
   EXPECT_TRUE(migration.pending());
   EXPECT_TRUE(migration.retry("cart_path"));
   EXPECT_EQ("mine", t.read(src / "cart.cpr"));
@@ -473,8 +511,9 @@ TEST(ConfigLocation, InaccessibleCustomSourceKeepsItsKey) {
   t.write(resources / "private/snap/a.sna", "data");
   fs::permissions(resources / "private", fs::perms::none);
   BundleMigration first;
-  migrate_bundle_setting(resources / "private/snap", resources, t.root / "user",
-                         t.root / "user/snap", "snap_path", first);
+  migrate_bundle_settings(
+      {{resources / "private/snap", t.root / "user/snap", "snap_path"}},
+      resources, t.root / "user", first);
   fs::permissions(resources / "private", fs::perms::owner_all);
   EXPECT_TRUE(first.pending());
   EXPECT_TRUE(first.retry("snap_path"));
