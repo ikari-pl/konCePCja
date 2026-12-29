@@ -1,21 +1,11 @@
 // ImGuiUiHost — concrete IUiHost wired to Dear ImGui and SDL3.
 //
-// Each method delegates to the existing free function or backend call
-// that the rest of the codebase used directly before P1.5.1.  Two
-// things to be careful of:
+// ImGui::GetIO() needs an active ImGui context, which gpu_attach() or
+// renderer_attach() creates. Before that, every method here that touches ImGui
+// returns a safe default, as NullUiHost does.
 //
-//   1. ImGui::GetIO() requires an active ImGui context (created in
-//      imgui_init_ui() during video plugin init).  Before that point
-//      ImGui::GetCurrentContext() is null and any GetIO call segfaults.
-//      Every method here guards with GetCurrentContext() and returns a
-//      safe default if the context isn't up yet — matches NullUiHost
-//      semantics so pre-init code paths don't crash.
-//
-//   2. This file is part of the MODERN_UI build only.  In the future
-//      headless build (P1.5.2) it won't be compiled, and the NullUiHost
-//      stays installed as the default.
-//
-// Phase: P1.5.1 sub-PR 2 (beads-1az).
+// Not compiled in the UI-free build (KONCPC_MODERN_UI=0), where NullUiHost is
+// the only host.
 
 #include "imgui_ui_host.h"
 
@@ -27,6 +17,8 @@
 #include <string>
 
 #include "command_palette.h"
+#include "config_profile.h"
+#include "crtc_types.h"
 #include "devtools_ui.h"
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
@@ -34,8 +26,11 @@
 #include "imgui_impl_sdlrenderer3.h"
 #include "imgui_ui.h"
 #include "koncepcja.h"  // koncpc_config_sidecar_file
+#include "m4board.h"
 #include "menu_bridge.h"
 #include "video_gpu.h"
+
+extern t_CPC CPC;
 
 namespace {
 
@@ -181,6 +176,9 @@ void ImGuiUiHost::toast(UiToastLevel level, const std::string& message) {
 void ImGuiUiHost::set_display_scale(float scale) {
   if (!ImGui::GetCurrentContext()) return;
   if (!(scale > 0.0F)) return;  // also rejects NaN
+  display_scale_ = scale;
+  text_size_ = CPC.ui_text_size;
+  scale *= static_cast<float>(text_size_) / 100.0F;
 
   // Fonts: ImGui 1.92 rasterises on demand at the size actually needed, so
   // FontScaleDpi alone resizes the text.
@@ -205,6 +203,11 @@ void ImGuiUiHost::set_display_scale(float scale) {
 
   style.ScaleAllSizes(scale);
   style.FontScaleDpi = scale;
+}
+
+// Between frames: the style may not change inside one.
+void ImGuiUiHost::follow_text_size() {
+  if (CPC.ui_text_size != text_size_) set_display_scale(display_scale_);
 }
 
 int ImGuiUiHost::topbar_height() const {
@@ -261,6 +264,52 @@ void ImGuiUiHost::settings_baseline_set_scr_window(unsigned scr_window) {
   if (imgui_state.show_options) {
     imgui_state.old_cpc_settings.scr_window = scr_window;
   }
+}
+
+void ImGuiUiHost::settings_baseline_set(SettingsNumber which, int value) {
+  if (!imgui_state.show_options) return;
+  t_CPC& old = imgui_state.old_cpc_settings;
+  auto const number = static_cast<unsigned>(value);
+  switch (which) {
+    case SettingsNumber::CrtcType:
+      imgui_state.options_old_crtc_type = static_cast<unsigned char>(value);
+      break;
+    case SettingsNumber::RamSize:
+      old.ram_size = number;
+      break;
+    case SettingsNumber::M4Enabled:
+      imgui_state.options_old_m4_enabled = value != 0;
+      break;
+    case SettingsNumber::StereoWidth:
+      old.snd_stereo_width = number;
+      break;
+    case SettingsNumber::ChannelB:
+      old.snd_channel_b = number;
+      break;
+    case SettingsNumber::Count:
+      break;
+  }
+}
+
+void ImGuiUiHost::settings_baseline_set_profile(const NamedSettings& named) {
+  if (imgui_state.show_options) {
+    // Only what the profile names: the rest of CPC may be edits.
+    config_profile_overlay(named, imgui_state.old_cpc_settings);
+  }
+}
+
+void ImGuiUiHost::settings_machine_rebuilt() {
+  if (!imgui_state.show_options) return;
+  // Cancel keeps this machine: what it was built with, edits included, and the
+  // chip that belongs in it.
+  MachineBuild const built = cpc_machine_build();
+  t_CPC& old = imgui_state.old_cpc_settings;
+  old.model = built.model;
+  old.ram_size = built.ram_size;
+  old.keyboard = built.keyboard;
+  imgui_state.options_old_m4_enabled = built.m4_enabled;
+  imgui_state.options_old_crtc_type =
+      crtc_type_to_fit(old.crtc_type, built.model);
 }
 
 // -- Main-loop requests ----------------------------------------------
@@ -323,6 +372,7 @@ void ImGuiUiHost::gpu_prepare_frame(SDL_GPUCommandBuffer* cmd) {
   ImGui_ImplSDLGPU3_NewFrame();
   ImGui_ImplSDL3_NewFrame();
   gamepad_moves_menus_only();
+  follow_text_size();
   ImGui::NewFrame();
   imgui_render_ui();
   ImGui::Render();
@@ -372,6 +422,7 @@ bool ImGuiUiHost::renderer_prepare_frame(SDL_Texture* background,
   ImGui_ImplSDLRenderer3_NewFrame();
   ImGui_ImplSDL3_NewFrame();
   gamepad_moves_menus_only();
+  follow_text_size();
   ImGui::NewFrame();
   if (background != nullptr) {
     ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -386,7 +437,13 @@ bool ImGuiUiHost::renderer_prepare_frame(SDL_Texture* background,
 }
 
 void ImGuiUiHost::renderer_draw(SDL_Renderer* renderer) {
-  ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
+  // ImGui lays out in points and the back end passes the vertices on as they
+  // are, so the renderer has to scale them to the window's pixels.
+  ImDrawData* const data = ImGui::GetDrawData();
+  SDL_SetRenderScale(renderer, data->FramebufferScale.x,
+                     data->FramebufferScale.y);
+  ImGui_ImplSDLRenderer3_RenderDrawData(data, renderer);
+  SDL_SetRenderScale(renderer, 1.0F, 1.0F);
 }
 
 void ImGuiUiHost::renderer_detach() {
@@ -403,7 +460,7 @@ void ImGuiUiHost::renderer_detach() {
 // calls this explicitly; see the comment on the declaration in
 // imgui_ui_host.h for why this cannot be a file-scope static ctor.
 //
-// The headless build (P1.5.2) doesn't compile this TU, so the null host
+// The UI-free build does not compile this file, so the null host
 // stays installed there — the call site is guarded by KONCPC_MODERN_UI.
 namespace {
 ImGuiUiHost g_imgui_host_instance;

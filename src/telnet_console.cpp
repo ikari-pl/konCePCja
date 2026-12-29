@@ -116,6 +116,7 @@ namespace {
 // connect: also how often buffered output is flushed.
 constexpr int kPollMs = 50;
 constexpr int kListenBacklog = 4;
+constexpr int kPortAttempts = 10;
 // How long a connection that says nothing waits before it takes the console
 // from the client that has it. A web request sends its first line at once.
 constexpr std::chrono::milliseconds kTakeoverGrace{300};
@@ -151,24 +152,17 @@ std::string TelnetConsole::take_output() {
 void TelnetConsole::run() {
   if (!net::startup()) return;
 
-  net::Socket listener = net::kInvalidSocket;
-  int bound_port = 0;
-  for (int p = base_port_; p < base_port_ + 10; p++) {
-    listener = net::listen_loopback(p, kListenBacklog);
-    if (listener != net::kInvalidSocket) {
-      bound_port = p;
-      break;
-    }
-  }
-  if (bound_port == 0) {
-    LOG_ERROR("Telnet: could not bind to any port in range "
-              << base_port_ << "-" << (base_port_ + 9));
+  net::ListenResult const listening =
+      net::listen_loopback_from(base_port_, kPortAttempts, kListenBacklog);
+  if (listening.status != net::ListenStatus::kOk) {
+    LOG_ERROR("Telnet: could not bind to any port");
     net::cleanup();
     return;
   }
+  net::Socket const listener = listening.socket;
 
-  actual_port.store(bound_port);
-  LOG_INFO("Telnet console: listening on port " << bound_port);
+  actual_port.store(listening.port);
+  LOG_INFO("Telnet console: listening on port " << listening.port);
 
   net::Socket client = net::kInvalidSocket;
   std::string unsent;       // taken from the ring, not yet on the socket
@@ -179,21 +173,25 @@ void TelnetConsole::run() {
     client_connected.store(false);
   };
 
+  telnet_keys::InputFilter input;
   auto const attach = [&](net::Socket accepted) {
+    input = {};
     net::close_socket(client);
     client = accepted;
     client_connected.store(true);
     unsent = kBanner;
     first_read = true;
   };
-  auto const type = [&](std::string_view text) {
+  auto const type = [&](const std::string& keys) {
+    if (keys.empty()) return;
     first_read = false;
+    LOG_VERBOSE("Telnet input: " << keys.size() << " bytes after negotiation")
     std::scoped_lock const lock(input_mutex);
     static constexpr size_t MAX_PENDING_INPUT = 4096;
     size_t const space = (pending_input.size() < MAX_PENDING_INPUT)
                              ? MAX_PENDING_INPUT - pending_input.size()
                              : 0;
-    pending_input.append(text.substr(0, space));
+    pending_input.append(keys, 0, space);
   };
   // A new connection replaces the client, but only once it is known not to be
   // a web request: a refused one must not cost the user the session. The
@@ -222,9 +220,12 @@ void TelnetConsole::run() {
         net::IoResult const r = net::recv_some(newcomer, buf, sizeof(buf));
         std::string_view const text(reinterpret_cast<const char*>(buf),
                                     r.bytes);
-        if (r.status == net::IoStatus::kOk && !is_web_request(text)) {
+        telnet_keys::InputFilter next;
+        const auto keys = next.filter(text);
+        if (r.status == net::IoStatus::kOk && !is_web_request(keys)) {
           attach(newcomer);
-          type(text);
+          input = next;
+          type(keys);
           newcomer = net::kInvalidSocket;
         } else if (r.status != net::IoStatus::kWouldBlock) {
           net::close_socket(newcomer);
@@ -245,11 +246,14 @@ void TelnetConsole::run() {
       if (r.status == net::IoStatus::kOk) {
         std::string_view const text(reinterpret_cast<const char*>(buf),
                                     r.bytes);
-        if (first_read && is_web_request(text)) {
+        // Window-size subnegotiation contains NULs. Check the first
+        // actual payload, even when negotiation took several reads.
+        const auto keys = input.filter(text);
+        if (first_read && is_web_request(keys)) {
           drop_client();
           continue;
         }
-        type(text);
+        type(keys);
       } else if (r.status != net::IoStatus::kWouldBlock) {
         drop_client();
         continue;

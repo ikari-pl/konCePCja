@@ -897,4 +897,30 @@ TEST_F(Z80AssemblerTest, DisassembledSourcePutsTheTargetInTheOperand) {
             "db $ed,$6b,$34,$12  ; ld hl,($1234)");
 }
 
+TEST_F(ExprEvalTest, NestingIsLimited) {
+  auto const nested = [](int levels) {
+    return std::string(levels, '(') + "1" + std::string(levels, ')');
+  };
+  EXPECT_EQ(eval(nested(50)), 1);
+  for (auto const& text :
+       {nested(5000), std::string(60000, '-') + "1",
+        std::string(60000, '~') + "1", std::string(60000, '+') + "1"}) {
+    int32_t result = 0;
+    std::string error;
+    EXPECT_FALSE(Z80Assembler::eval_expr(text, {}, 0, result, error));
+    EXPECT_EQ(error, "expression too deeply nested");
+  }
+}
+
+// The same on every processor: x86 stops the program on &80000000 / -1.
+TEST_F(ExprEvalTest, ArithmeticWrapsAt32Bits) {
+  EXPECT_EQ(eval("&80000000/-1"), INT32_MIN);
+  EXPECT_EQ(eval("&80000000 MOD -1"), 0);
+  EXPECT_EQ(eval("&7FFFFFFF+1"), INT32_MIN);
+  EXPECT_EQ(eval("&80000000-1"), INT32_MAX);
+  EXPECT_EQ(eval("&10000*&10000"), 0);
+  EXPECT_EQ(eval("1<<4"), 16);
+  EXPECT_EQ(eval("&80000000>>4"), -0x8000000);
+}
+
 }  // namespace

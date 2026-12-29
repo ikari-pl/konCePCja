@@ -149,11 +149,13 @@ kcpc::Status kcpc_host_bp_clear(std::uint32_t client, std::uint32_t request,
 // client presses itself.
 kcpc::Status kcpc_host_key(std::uint8_t row, std::uint8_t bit, bool down);
 kcpc::Status kcpc_host_keys_release();
+void kcpc_host_text_release();
 // kBadPayload, with the parser's words in `message`, for text the queue does
-// not parse (an unknown ~KEY~ token); nothing was queued then. `pending` is
+// not parse (an unknown ~KEY~ token), kBusy when it has no room; nothing was
+// queued or dropped then. `replace` drops what was queued before. `pending` is
 // the number of key actions queued afterwards.
-kcpc::Status kcpc_host_text(const std::string& text, std::uint32_t& pending,
-                            std::string& message);
+kcpc::Status kcpc_host_text(const std::string& text, bool replace,
+                            std::uint32_t& pending, std::string& message);
 // kNotPresent when neither the AMX nor the Symbiface mouse is enabled.
 kcpc::Status kcpc_host_mouse(int dx, int dy, bool set_buttons,
                              std::uint8_t buttons);
@@ -191,7 +193,7 @@ kcpc::Status kcpc_host_sym_load(std::uint32_t client, std::uint32_t request,
                                 std::uint64_t& generation,
                                 std::uint32_t& loaded, std::string& message);
 
-// FB_INFO: the machine's canonical frame, with no transport until phase 4.
+// FB_INFO: the machine's canonical frame, and the shared memory it is in.
 kcpc::Status kcpc_host_fb_info(kcpc::FbInfo& info);
 // That frame, copied whole into `rgb` (sized here: RGB24, the width, height
 // and stride FB_INFO gives), for a reader off the frame runner: the text IPC's

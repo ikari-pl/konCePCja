@@ -104,30 +104,11 @@ TEST(VersionSource, CompiledVersionMatchesTheManifest) {
 #endif
 }
 
-// vcpkg.json carries its own version-string, so it is a second copy by
-// construction. release-please is configured to bump it (extra-files in
-// release-please-config.json); this test is what notices if that ever stops
-// working.
-TEST(VersionSource, VcpkgManifestMatchesTheManifest) {
+// vcpkg.json needs no version. One there would be a second copy, and CI keys
+// its cache of built packages on that file: a bump would rebuild them all.
+TEST(VersionSource, VcpkgManifestHoldsNoVersion) {
   std::string const vcpkg = read_file(source_dir() + "/vcpkg.json");
   if (vcpkg.empty()) GTEST_SKIP() << "no vcpkg.json in this tree";
-
-  size_t const key = vcpkg.find("\"version-string\"");
-  if (key == std::string::npos)
-    GTEST_SKIP() << "vcpkg.json declares no version-string — nothing to drift";
-
-  size_t const colon = vcpkg.find(':', key);
-  size_t const open = vcpkg.find('"', colon + 1);
-  size_t const close = vcpkg.find('"', open + 1);
-  ASSERT_NE(close, std::string::npos) << "malformed vcpkg.json version-string";
-  std::string const vcpkg_version = vcpkg.substr(open + 1, close - open - 1);
-
-  std::string const json = read_file(manifest_path());
-  ASSERT_FALSE(json.empty());
-
-  EXPECT_EQ(vcpkg_version, manifest_root_version(json))
-      << "vcpkg.json version-string drifted from "
-         ".release-please-manifest.json. The manifest is authoritative; update "
-         "vcpkg.json (and check the extra-files entry in "
-         "release-please-config.json still bumps it).";
+  EXPECT_EQ(vcpkg.find("\"version"), std::string::npos)
+      << "the version lives in .release-please-manifest.json alone";
 }

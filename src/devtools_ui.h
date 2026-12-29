@@ -11,6 +11,7 @@
 
 #include "TextEditor.h"
 #include "debug_target.h"
+#include "disasm_export.h"
 #include "disk_file_editor.h"
 #include "disk_sector_editor.h"
 #include "imgui_ui_testable.h"
@@ -78,10 +79,7 @@ class DevToolsUI {
   // Returns the array of all window key strings (NUM_WINDOWS entries).
   static const char* const* all_window_keys(int* count);
 
-  // Returns the "core debugging window set" — the windows that DevTools
-  // auto-opens on first F12 and that the Debug workspace preset docks.
-  // Single source of truth so the auto-open path and the preset can't drift
-  // (beads-igq).  Array is null-terminated and static.
+  // The windows the Debug workspace preset docks. Null-terminated, static.
   static const char* const* core_debug_window_keys();
 
   // Open the core debugging window set (registers/disassembly/stack/...).
@@ -388,6 +386,15 @@ class DevToolsUI {
   bool dex_symbols_ = true;
   bool dex_prefill_pending_ = false;
   std::string dex_status_;
+  struct DexPreview {
+    std::vector<DisasmExportLine> lines;
+    unsigned long start = 0;
+    unsigned long end = 0;
+    bool symbols = false;
+    bool stale = true;
+    double made_at = 0;  // ImGui::GetTime()
+  };
+  DexPreview dex_preview_;
   char dex_mark_start_[8] = "";
   char dex_mark_end_[8] = "";
   int dex_mark_type_ = 0;

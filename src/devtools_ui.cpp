@@ -1,7 +1,9 @@
 #include "devtools_ui.h"
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,9 +22,11 @@
 #include "asic_debug.h"
 #include "asm_source.h"
 #include "avi_recorder.h"
+#include "chip_view.h"
 #include "connect_mode.h"
 #include "data_areas.h"
 #include "devtools_windows.h"
+#include "disasm_export.h"
 #include "disk_file_editor.h"
 #include "disk_format.h"
 #include "disk_sector_editor.h"
@@ -57,9 +61,6 @@ extern byte* pbRAM;
 extern t_drive driveA;
 extern t_drive driveB;
 extern double colours_rgb[32][3];
-extern t_GateArray GateArray;
-extern t_CRTC CRTC;
-extern t_PSG PSG;
 
 // Reject paths containing ".." to prevent path traversal
 namespace {
@@ -266,17 +267,15 @@ bool DevToolsUI::window_drawn(const std::string& name) const {
 }
 
 const char* const* DevToolsUI::all_window_keys(int* count) {
-  static const char* const keys[] = {"registers",         "disassembly",
-                                     "memory_hex",        "stack",
-                                     "breakpoints",       "symbols",
-                                     "session_recording", "gfx_finder",
-                                     "silicon_disc",      "asic",
-                                     "disc_tools",        "data_areas",
-                                     "disasm_export",     "video_state",
-                                     "audio_state",       "recording_controls",
-                                     "assembler",         "drive_sound_lab"};
-  *count = 18;
-  return keys;
+  static const auto keys = [] {
+    std::array<const char*, kDevToolsWindowCount> k{};
+    for (int i = 0; i < kDevToolsWindowCount; ++i) {
+      k[i] = kDevToolsWindows[i].key;
+    }
+    return k;
+  }();
+  *count = kDevToolsWindowCount;
+  return keys.data();
 }
 
 void DevToolsUI::navigate_disassembly(word addr) {
@@ -315,9 +314,8 @@ void DevToolsUI::navigate_memory(word addr) {
 // Default window layout (beads-a34 / beads-pv7)
 // -----------------------------------------------
 
-// The "core debugging window set": auto-opened on first F12 and docked by the
-// Debug workspace preset.  Defined once here so the two paths can't drift
-// (beads-igq).
+// The windows the Debug workspace preset docks. The first F12 opens three of
+// them (imgui_render_devtools()).
 const char* const* DevToolsUI::core_debug_window_keys() {
   static const char* const keys[] = {"registers",   "disassembly", "stack",
                                      "breakpoints", "memory_hex",  nullptr};
@@ -337,13 +335,26 @@ void DevToolsUI::apply_default_window_layout(int stagger, float w, float h) {
   // bar, not the topbar and the DevTools bar under it.
   const ImGuiViewport* vp = ImGui::GetMainViewport();
   const int kCols = 4;
-  const float kStepX = 60.0f;
-  const float kStepY = 36.0f;
   int const col = stagger % kCols;
   int const row = stagger / kCols;
-  ImVec2 const pos(vp->WorkPos.x + 20.0f + (col * 230.0f) + (row * kStepX),
-                   std::max(vp->WorkPos.y, imgui_bars_bottom()) + 20.0f +
-                       (row * kStepY) + (col * kStepY));
+  float x = 20.0f + (col * 230.0f) + (row * 60.0f);
+  float y = 20.0f + (row * 36.0f) + (col * 36.0f);
+  // Registers, Disassembly and Stack, which the first F12 opens, stand side by
+  // side.
+  if (stagger == 0 || stagger == 1 || stagger == 3) y = 20.0f;
+  if (stagger == 1) x = 370.0f;
+  if (stagger == 3) x = 820.0f;
+  w = ui_dpi_px(w);
+  h = ui_dpi_px(h);
+  float const top = std::max(vp->WorkPos.y, imgui_bars_bottom());
+  ImVec2 pos(vp->WorkPos.x + ui_dpi_px(x), top + ui_dpi_px(y));
+  // A window that cannot leave the main one starts where it can be reached.
+  // NewFrame() clears this flag when either back end lacks viewports.
+  if ((ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) == 0) {
+    pos.x = std::max(vp->WorkPos.x,
+                     std::min(pos.x, vp->WorkPos.x + vp->WorkSize.x - w));
+    pos.y = std::max(top, std::min(pos.y, vp->WorkPos.y + vp->WorkSize.y - h));
+  }
 
   // Latch the reset per-window: clear this window's slot as it lays out, so a
   // window that was closed when the reset was requested still resets when it
@@ -476,7 +487,8 @@ void DevToolsUI::render_registers() {
           "into a ring buffer; the oldest entries are overwritten when full.\n"
           "Same as the IPC commands 'trace on' / 'trace off'. Unticking frees\n"
           "the buffer. Size: [devtools] trace_buffer_size in the config.\n"
-          "Write it out with the IPC command 'trace dump <path>'.");
+          "Save writes it to a file; so does the IPC command\n"
+          "'trace dump <path>'.");
     }
     ImGui::SameLine();
     ImGui::BeginDisabled(!trace_on);
@@ -517,8 +529,9 @@ void DevToolsUI::render_registers() {
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
       ImGui::SetTooltip(
-          "Write the trace buffer to 'trace <date time>.txt' next to the\n"
-          "executable. Tracing keeps running. Enabled only while Trace is on.");
+          "Write the trace buffer to 'trace <date time>.txt' in the folder\n"
+          "for screenshots and other saved files. Tracing keeps running.\n"
+          "Enabled only while Trace is on.");
     }
   }
   ImGui::Separator();
@@ -596,9 +609,10 @@ void DevToolsUI::render_registers() {
     }
   };
 
-  // beads-083: main / shadow register pairs in a stretch-prop table so the
-  // grid reflows when the window is widened.
-  if (ImGui::BeginTable("regs", 2, ImGuiTableFlags_SizingStretchProp)) {
+  // beads-083: main / shadow register pairs in a stretch table so the grid
+  // reflows when the window is widened. Equal columns, not StretchProp: the
+  // fields fill their column and have no width of their own to share it by.
+  if (ImGui::BeginTable("regs", 2, ImGuiTableFlags_SizingStretchSame)) {
     auto reg_row = [&](const char* main_label, reg_pair& main_rp,
                        const char* shadow_label, reg_pair& shadow_rp) {
       ImGui::TableNextRow();
@@ -617,7 +631,7 @@ void DevToolsUI::render_registers() {
 
   ImGui::Spacing();
   // Index / stack / program registers (no shadow counterparts).
-  if (ImGui::BeginTable("regs_idx", 2, ImGuiTableFlags_SizingStretchProp)) {
+  if (ImGui::BeginTable("regs_idx", 2, ImGuiTableFlags_SizingStretchSame)) {
     ImGui::TableNextRow();
     ImGui::TableSetColumnIndex(0);
     RegField16("IX", regs.IX);
@@ -907,7 +921,9 @@ void DevToolsUI::render_disassembly() {
     ImGui::TextDisabled("(?)");
     if (ImGui::IsItemHovered())
       ImGui::SetTooltip(
-          "Click lines to toggle breakpoints. Right-click for more options.");
+          "Click a line to select it. Click left of the address, or "
+          "Ctrl+click\n"
+          "the line, to toggle a breakpoint. Right-click for more options.");
     ImGui::EndMenuBar();
   }
 
@@ -3362,6 +3378,9 @@ void DevToolsUI::render_disasm_export() {
   // The labels come from the target's table (symbol_at()); when this window
   // comes on the wire, show t_->symbols_status() here too.
   ImGui::Checkbox("Symbols", &dex_symbols_);
+  DisasmSymbolAt symbol_at;
+  if (dex_symbols_)
+    symbol_at = [this](word addr) { return t_->symbol_at(addr); };
 
   // Data areas summary within selected range
   {
@@ -3427,69 +3446,9 @@ void DevToolsUI::render_disasm_export() {
     unsigned long start_addr, end_addr;
     if (parse_hex(dex_start_, &start_addr, 0xFFFF) &&
         parse_hex(dex_end_, &end_addr, 0xFFFF) && start_addr <= end_addr) {
-      std::ostringstream oss;
-      char hexbuf[32];
-      snprintf(hexbuf, sizeof(hexbuf), "$%04X",
-               static_cast<unsigned>(start_addr));
-      oss << "; Disassembly export from konCePCja\n";
-      oss << "org " << hexbuf << "\n\n";
-
-      // clang-tidy FP — variable is mutated
-      // (out-param/compound-assign/loop/reference)
-      // NOLINTNEXTLINE(misc-const-correctness)
-      DisassembledCode code;
-      std::vector<dword> entry_points;
-      word pos = static_cast<word>(start_addr);
-      word const end_pos = static_cast<word>(end_addr);
-
-      while (pos <= end_pos) {
-        if (dex_symbols_) {
-          std::string const sym = t_->symbol_at(pos);
-          if (!sym.empty()) oss << sym << ":\n";
-        }
-
-        std::optional<DataArea> const da = g_data_areas.find(pos);
-        if (da) {
-          int const remaining =
-              static_cast<int>(da->end) - static_cast<int>(pos) + 1;
-          int const max_bytes = (da->type == DataType::TEXT) ? 64 : 8;
-          int buf_len = std::min(remaining, max_bytes);
-          if (pos + buf_len - 1 > end_pos) buf_len = end_pos - pos + 1;
-          uint8_t membuf[64];
-          for (int mi = 0; mi < buf_len; mi++)
-            membuf[mi] = z80_read_mem(static_cast<word>(pos + mi));
-          int line_bytes = 0;
-          std::string const formatted = DataAreaManager::format_area(
-              *da, pos, membuf, buf_len, line_bytes);
-          oss << "  " << formatted << "\n";
-          if (line_bytes == 0) line_bytes = 1;
-          // clang-tidy FP — variable is mutated
-          // (out-param/compound-assign/loop/reference)
-          // NOLINTNEXTLINE(misc-const-correctness)
-          unsigned int const next = static_cast<unsigned int>(pos) + line_bytes;
-          if (next > 0xFFFF || next > end_addr + 1u) break;
-          pos = static_cast<word>(next);
-        } else {
-          auto line = disassemble_one(pos, code, entry_points);
-          code.lines.insert(line);
-          std::string instr = disassembled_source(line);
-          if (dex_symbols_ && !line.ref_address_string_.empty()) {
-            std::string const sym = t_->symbol_at(line.ref_address_);
-            if (!sym.empty()) {
-              auto ref_pos = instr.find(line.ref_address_string_);
-              if (ref_pos != std::string::npos)
-                instr.replace(ref_pos, line.ref_address_string_.size(), sym);
-            }
-          }
-          oss << "  " << instr << "\n";
-          unsigned int const next =
-              static_cast<unsigned int>(pos) + line.Size();
-          if (next > 0xFFFF || next > end_addr + 1u) break;
-          pos = static_cast<word>(next);
-        }
-      }
-
-      std::string const result = oss.str();
+      std::string const result = disasm_export_source(
+          static_cast<word>(start_addr), static_cast<word>(end_addr), symbol_at,
+          /*with_bytes=*/false);
       if (dex_path_[0] != '\0') {
         if (has_path_traversal(dex_path_)) {
           dex_status_ = "Error: path traversal not allowed";
@@ -3544,6 +3503,7 @@ void DevToolsUI::render_disasm_export() {
                                     : DataType::TEXT;
         g_data_areas.mark(static_cast<uint16_t>(ms), static_cast<uint16_t>(me),
                           dt);
+        dex_preview_.stale = true;
         dex_mark_start_[0] = '\0';
         dex_mark_end_[0] = '\0';
       } else {
@@ -3561,53 +3521,34 @@ void DevToolsUI::render_disasm_export() {
       ImGui::Separator();
       ImGui::Text("Preview:");
       ImGui::BeginChild("##dex_preview", ImVec2(0, 0), ImGuiChildFlags_Borders);
-      // clang-tidy FP — variable is mutated
-      // (out-param/compound-assign/loop/reference)
-      // NOLINTNEXTLINE(misc-const-correctness)
-      DisassembledCode preview_code;
-      std::vector<dword> preview_eps;
-      word pos = static_cast<word>(s_addr);
-      word const end_pos = static_cast<word>(e_addr);
-      int line_count = 0;
-      constexpr int MAX_PREVIEW_LINES = 200;
-
-      while (pos <= end_pos && line_count < MAX_PREVIEW_LINES) {
-        std::optional<DataArea> const da = g_data_areas.find(pos);
-        if (da) {
-          int const remaining =
-              static_cast<int>(da->end) - static_cast<int>(pos) + 1;
-          int const max_bytes = (da->type == DataType::TEXT) ? 64 : 8;
-          int buf_len = std::min(remaining, max_bytes);
-          if (pos + buf_len - 1 > end_pos) buf_len = end_pos - pos + 1;
-          uint8_t membuf[64];
-          for (int mi = 0; mi < buf_len; mi++)
-            membuf[mi] = z80_read_mem(static_cast<word>(pos + mi));
-          int line_bytes = 0;
-          std::string const formatted = DataAreaManager::format_area(
-              *da, pos, membuf, buf_len, line_bytes);
-          ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.9f, 0.6f, 1.0f));
-          ImGui::Text("%04X  %s", pos, formatted.c_str());
-          ImGui::PopStyleColor();
-          if (line_bytes == 0) line_bytes = 1;
-          // clang-tidy FP — variable is mutated
-          // (out-param/compound-assign/loop/reference)
-          // NOLINTNEXTLINE(misc-const-correctness)
-          unsigned int const next = static_cast<unsigned int>(pos) + line_bytes;
-          if (next > 0xFFFF || next > e_addr + 1u) break;
-          pos = static_cast<word>(next);
-        } else {
-          auto line = disassemble_one(pos, preview_code, preview_eps);
-          preview_code.lines.insert(line);
-          ImGui::Text("%04X  %s", pos, disassembled_source(line).c_str());
-          unsigned int const next =
-              static_cast<unsigned int>(pos) + line.Size();
-          if (next > 0xFFFF || next > e_addr + 1u) break;
-          pos = static_cast<word>(next);
-        }
-        line_count++;
+      constexpr std::size_t kMaxPreviewLines = 200;
+      // Memory, symbols and data areas can change at any time without saying
+      // so, so the lines are made again a few times a second, and at once when
+      // the form changes.
+      constexpr double kPreviewSeconds = 0.25;
+      DexPreview& pv = dex_preview_;
+      double const now = ImGui::GetTime();
+      if (pv.stale || pv.start != s_addr || pv.end != e_addr ||
+          pv.symbols != dex_symbols_ || now - pv.made_at >= kPreviewSeconds) {
+        pv.lines = disasm_export_lines(static_cast<word>(s_addr),
+                                       static_cast<word>(e_addr), symbol_at,
+                                       kMaxPreviewLines);
+        pv.start = s_addr;
+        pv.end = e_addr;
+        pv.symbols = dex_symbols_;
+        pv.made_at = now;
+        pv.stale = false;
       }
-      if (line_count >= MAX_PREVIEW_LINES) {
-        ImGui::TextDisabled("... (truncated at %d lines)", MAX_PREVIEW_LINES);
+      for (auto const& line : pv.lines) {
+        if (!line.label.empty())
+          ImGui::Text("%04X  %s:", line.address, line.label.c_str());
+        if (line.data)
+          ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.9f, 0.6f, 1.0f));
+        ImGui::Text("%04X    %s", line.address, line.text.c_str());
+        if (line.data) ImGui::PopStyleColor();
+      }
+      if (pv.lines.size() >= kMaxPreviewLines) {
+        ImGui::TextDisabled("... (truncated at %zu lines)", kMaxPreviewLines);
       }
       ImGui::EndChild();
     }
@@ -3881,14 +3822,35 @@ void DevToolsUI::render_gfx_finder() {
     }
 
     ImDrawList* draw_list = ImGui::GetWindowDrawList();
-    for (int y = 0; y < pixel_h; y++) {
-      for (int x = 0; x < pixel_w; x++) {
-        uint32_t const rgba = gfx_pixels_[(y * pixel_w) + x];
+    // Only the pixels in view, and one rectangle for a run of one colour: a
+    // large picture has more pixels than a frame can draw one by one.
+    ImVec2 const clip_min = draw_list->GetClipRectMin();
+    ImVec2 const clip_max = draw_list->GetClipRectMax();
+    auto const inside = [zoom](float edge, float origin, int count) {
+      return std::clamp((edge - origin) / zoom, 0.0f,
+                        static_cast<float>(count));
+    };
+    int const x_begin =
+        static_cast<int>(inside(clip_min.x, canvas_pos.x, pixel_w));
+    int const x_end =
+        static_cast<int>(std::ceil(inside(clip_max.x, canvas_pos.x, pixel_w)));
+    int const y_begin =
+        static_cast<int>(inside(clip_min.y, canvas_pos.y, pixel_h));
+    int const y_end =
+        static_cast<int>(std::ceil(inside(clip_max.y, canvas_pos.y, pixel_h)));
+    for (int y = y_begin; y < y_end; y++) {
+      const uint32_t* const row = &gfx_pixels_[y * pixel_w];
+      for (int x = x_begin; x < x_end;) {
+        int const run_begin = x;
+        uint32_t const rgba = row[x];
+        while (x < x_end && row[x] == rgba) x++;
         ImU32 const col = IM_COL32((rgba >> 0) & 0xFF, (rgba >> 8) & 0xFF,
                                    (rgba >> 16) & 0xFF, 255);
-        ImVec2 const p0(canvas_pos.x + (x * zoom), canvas_pos.y + (y * zoom));
-        ImVec2 const p1(p0.x + zoom, p0.y + zoom);
-        draw_list->AddRectFilled(p0, p1, col);
+        draw_list->AddRectFilled(
+            ImVec2(canvas_pos.x + (run_begin * zoom),
+                   canvas_pos.y + (y * zoom)),
+            ImVec2(canvas_pos.x + (x * zoom), canvas_pos.y + ((y + 1) * zoom)),
+            col);
       }
     }
 
@@ -3943,6 +3905,7 @@ void DevToolsUI::render_video_state() {
     return;
   }
 
+  ChipView const chips = chip_view();
   ImGui::TextDisabled("Live  |  Read-only");
   ImGui::Spacing();
   ImGui::Text("CRTC Registers");
@@ -3961,7 +3924,7 @@ void DevToolsUI::render_video_state() {
     // clang-tidy FP — variable is mutated
     // (out-param/compound-assign/loop/reference)
     // NOLINTNEXTLINE(misc-const-correctness)
-    unsigned char val = CRTC.registers[i];
+    unsigned char val = chips.crtc_registers[i];
     ImGui::SetNextItemWidth(ui_dpi_px(50));
     ImGui::InputScalar(crtc_names[i], ImGuiDataType_U8, &val, nullptr, nullptr,
                        "%02X", ImGuiInputTextFlags_ReadOnly);
@@ -3970,10 +3933,10 @@ void DevToolsUI::render_video_state() {
   ImGui::Spacing();
   ImGui::Text("Gate Array");
   ImGui::Separator();
-  ImGui::Text("Screen Mode: %d", GateArray.scr_mode);
-  ImGui::Text("ROM Config: %02X", GateArray.ROM_config);
-  ImGui::Text("RAM Config: %02X", GateArray.RAM_config);
-  ImGui::Text("Pen: %d", GateArray.pen);
+  ImGui::Text("Screen Mode: %d", chips.screen_mode);
+  ImGui::Text("ROM Config: %02X", chips.rom_config);
+  ImGui::Text("RAM Config: %02X", chips.ram_config);
+  ImGui::Text("Pen: %d", chips.pen);
 
   if (!open) show_video_state_ = false;
   ImGui::End();
@@ -4076,6 +4039,7 @@ void DevToolsUI::render_audio_state() {
     return;
   }
 
+  ChipView const chips = chip_view();
   ImGui::TextDisabled("Live  |  Read-only");
   ImGui::Spacing();
   ImGui::Text("PSG (AY-3-8912) Registers");
@@ -4102,20 +4066,16 @@ void DevToolsUI::render_audio_state() {
       ImGui::Text("%s/%s", tone_on ? "ON" : "off", noise_on ? "ON" : "off");
     };
 
-    byte const mixer = PSG.RegisterAY.Mixer;
-    row("A", PSG.RegisterAY.TonA, PSG.RegisterAY.AmplitudeA, !(mixer & 1),
-        !(mixer & 8));
-    row("B", PSG.RegisterAY.TonB, PSG.RegisterAY.AmplitudeB, !(mixer & 2),
-        !(mixer & 16));
-    row("C", PSG.RegisterAY.TonC, PSG.RegisterAY.AmplitudeC, !(mixer & 4),
-        !(mixer & 32));
+    byte const mixer = chips.psg.Mixer;
+    row("A", chips.psg.TonA, chips.psg.AmplitudeA, !(mixer & 1), !(mixer & 8));
+    row("B", chips.psg.TonB, chips.psg.AmplitudeB, !(mixer & 2), !(mixer & 16));
+    row("C", chips.psg.TonC, chips.psg.AmplitudeC, !(mixer & 4), !(mixer & 32));
     ImGui::EndTable();
   }
 
   ImGui::Spacing();
-  ImGui::Text("Noise Freq: %d", PSG.RegisterAY.Noise & 0x1F);
-  ImGui::Text("Envelope: %d (Type: %d)", PSG.RegisterAY.Envelope,
-              PSG.RegisterAY.EnvType);
+  ImGui::Text("Noise Freq: %d", chips.psg.Noise & 0x1F);
+  ImGui::Text("Envelope: %d (Type: %d)", chips.psg.Envelope, chips.psg.EnvType);
 
   // ── Waveforms (per-channel oscilloscope) ──
   ImGui::Spacing();
@@ -4124,13 +4084,13 @@ void DevToolsUI::render_audio_state() {
     waveW = std::max(waveW, 100.0f);
     float const stripH = 40.0f;
 
-    draw_scope_strip("A", IM_COL32(0xFF, 0x40, 0x40, 0xFF), g_psg_scope, 0,
+    draw_scope_strip("A", IM_COL32(0xFF, 0x40, 0x40, 0xFF), chips.scope, 0,
                      waveW, stripH);
     ImGui::Spacing();
-    draw_scope_strip("B", IM_COL32(0x40, 0xFF, 0x40, 0xFF), g_psg_scope, 1,
+    draw_scope_strip("B", IM_COL32(0x40, 0xFF, 0x40, 0xFF), chips.scope, 1,
                      waveW, stripH);
     ImGui::Spacing();
-    draw_scope_strip("C", IM_COL32(0x40, 0x80, 0xFF, 0xFF), g_psg_scope, 2,
+    draw_scope_strip("C", IM_COL32(0x40, 0x80, 0xFF, 0xFF), chips.scope, 2,
                      waveW, stripH);
   }
 
@@ -4154,9 +4114,9 @@ void DevToolsUI::render_audio_state() {
 
     ImVec2 points[N];
     for (int i = 0; i < N; i++) {
-      int const idx = (g_psg_scope.head + i) % N;
+      int const idx = (chips.scope.head + i) % N;
       float const val =
-          g_psg_scope.buf[idx].envelope / 31.0f;  // normalize 0..1
+          chips.scope.buf[idx].envelope / 31.0f;  // normalize 0..1
       points[i] = ImVec2(p0.x + (i * stepX), botY - (val * hRange));
     }
     dl->AddPolyline(points, N, IM_COL32(0xFF, 0xD0, 0x40, 0xFF), 0, 1.0f);
@@ -4315,9 +4275,7 @@ void DevToolsUI::render_drive_sound_lab() {
   ImGui::Spacing();
   ImGui::SeparatorText("Preset");
   if (ImGui::Button("Reset to defaults")) {
-    p = DriveSoundParams{};
-    g_drive_sounds.volume = 40;
-    g_drive_sounds.pan_left = 0.72f;
+    drive_sounds_reset_tuning();
     dirty |= DS_ALL;
   }
   ImGui::SameLine();
@@ -4826,10 +4784,7 @@ void DevToolsUI::render_assembler() {
       snprintf(buf, sizeof(buf), "OK: %d bytes at $%04X-$%04X", r.bytes_written,
                r.start_addr, r.end_addr);
       asm_status_ = buf;
-      std::vector<std::pair<word, std::string>> exported;
-      exported.reserve(r.symbols.size());
-      for (auto& [name, addr] : r.symbols) exported.emplace_back(addr, name);
-      g_symfile.addSymbols(exported);
+      g_symfile.addSymbols(r.labels);
     } else {
       char buf[64];
       snprintf(buf, sizeof(buf), "%d error(s)",

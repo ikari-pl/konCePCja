@@ -121,15 +121,14 @@ TEST_F(AsicDebugTest, InterruptsDumpWithState) {
   asic.dma.ch[2].interrupt = true;
   asic.dma.ch[2].enabled = true;
   asic.interrupt_vector = 0xF8;
+  pbRegisterPage[0x2C0F] = 0xD6;  // the ASIC's DCSR: a raster interrupt too
 
   std::string result = asic_dump_interrupts();
   EXPECT_NE(result.find("raster_interrupt: line=42 enabled=1"),
             std::string::npos);
   EXPECT_NE(result.find("dma_interrupt: ch0=1 ch1=0 ch2=1"), std::string::npos);
   EXPECT_NE(result.find("interrupt_vector: F8"), std::string::npos);
-  // DCSR: ch1 enabled=bit1, ch2 enabled=bit2, ch0 int=bit6, ch2 int=bit4
-  // = 0x02 | 0x04 | 0x40 | 0x10 = 0x56
-  EXPECT_NE(result.find("dcsr: 56"), std::string::npos);
+  EXPECT_NE(result.find("dcsr: D6"), std::string::npos);
 }
 
 TEST_F(AsicDebugTest, PaletteDumpAllZeros) {

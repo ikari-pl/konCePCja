@@ -126,7 +126,12 @@ class ControllerApplyBitTest : public JoystickInputTest {
     saved_support_ = CPC.keyboard_support_mode;
     std::copy(std::begin(CPC.joy_to_keys), std::end(CPC.joy_to_keys),
               saved_keys_);
-    CPC.paused = false;  // applyKeypress() drops keys while paused
+    // applyKeypress() drops keys while the CPC is announced as stopped, which
+    // another test may have left behind: clearing CPC.paused is not enough.
+    cpc_resume();
+    cpc_pause();
+    cpc_resume();
+    ASSERT_FALSE(cpc_announced_stopped());
     // Releases land at once only in Direct mode; another test may have left
     // a buffered mode behind.
     CPC.keyboard_support_mode = KeyboardSupportMode::Direct;

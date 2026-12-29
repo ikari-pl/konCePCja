@@ -101,13 +101,9 @@ std::string asic_dump_interrupts() {
   snprintf(buf, sizeof(buf), "\ninterrupt_vector: %02X", asic.interrupt_vector);
   out << buf;
 
-  // DCSR: reconstruct from channel state (enabled bits 0-2, interrupt bits 6-4)
-  byte dcsr = 0;
-  for (int c = 0; c < NB_DMA_CHANNELS; c++) {
-    if (asic.dma.ch[c].enabled) dcsr |= (0x1 << c);
-    if (asic.dma.ch[c].interrupt) dcsr |= (0x40 >> c);
-  }
-  snprintf(buf, sizeof(buf), "\ndcsr: %02X", dcsr);
+  // DCSR as the CPU reads it at &6C0F, the raster bit included.
+  snprintf(buf, sizeof(buf), "\ndcsr: %02X",
+           pbRegisterPage ? pbRegisterPage[0x2C0F] : 0);
   out << buf;
 
   return out.str();

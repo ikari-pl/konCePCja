@@ -69,7 +69,7 @@ started as plain `koncepcja`, and on Windows it is `koncepcja.exe`.
 
 You only need this section to change konCePCja or to run it on a system without
 a download. The build needs a C++17 compiler, SDL3 (vendored as a git submodule
-or supplied by your package manager), FreeType, zlib, libPNG, and CMake. Always
+or supplied by your package manager), zlib, libPNG, and CMake. Always
 clone with submodules:
 
 ```
@@ -89,12 +89,8 @@ Install the dependencies with Homebrew, build the vendored SDL3, then build the
 emulator:
 
 ```
-brew install freetype zlib libpng cmake
-scripts/apply-sdl-patches.sh
-cd vendor/SDL && cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON \
-  -DSDL_STATIC=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
-  -DCMAKE_INSTALL_PREFIX=$(pwd)/install \
-  && cmake --build build -j$(sysctl -n hw.ncpu) && cmake --install build && cd ../..
+brew install zlib libpng cmake
+scripts/build-sdl.sh
 make ARCH=macos APP_PATH="$PWD" -j$(sysctl -n hw.ncpu)
 ./koncepcja
 ```
@@ -108,17 +104,13 @@ Install the build dependencies, then build SDL3 and the emulator:
 
 ```
 sudo apt-get install g++ make pkg-config cmake \
-  libfreetype-dev zlib1g-dev libpng-dev libjpeg-dev libcurl4-openssl-dev \
+  zlib1g-dev libpng-dev libjpeg-dev libcurl4-openssl-dev \
   libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev \
   libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
   libxi-dev libxss-dev libwayland-dev libxkbcommon-dev libdrm-dev \
   libgbm-dev libdecor-0-dev libasound2-dev libpulse-dev \
   libpipewire-0.3-dev libudev-dev libdbus-1-dev
-scripts/apply-sdl-patches.sh
-cd vendor/SDL && cmake -B build -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON \
-  -DSDL_STATIC=OFF -DCMAKE_C_FLAGS=-Wno-error=incompatible-pointer-types \
-  -DCMAKE_INSTALL_PREFIX=$(pwd)/install \
-  && cmake --build build -j$(nproc) && cmake --install build && cd ../..
+scripts/build-sdl.sh
 PKG_CONFIG_PATH=vendor/SDL/install/lib/pkgconfig \
   LD_LIBRARY_PATH=vendor/SDL/install/lib make APP_PATH="$PWD" -j$(nproc)
 ./koncepcja
@@ -134,11 +126,11 @@ make APP_PATH="$PWD" -j$(nproc)
 
 For a debug build use #cmd[make debug] (or `DEBUG=TRUE`).
 
-=== Windows (MSYS2 / MinGW)
+=== Windows
 
-Install MSYS2 from #link("https://www.msys2.org")[msys2.org] and build from a
-MinGW shell, as `INSTALL.md` describes. The released Windows program is built
-with Microsoft's compiler instead.
+The released program is built with Visual Studio 2022, CMake and vcpkg
+(Microsoft's package manager for C++ libraries); `INSTALL.md` has the commands.
+It also describes a build with MSYS2, which the project does not test.
 
 == First Launch
 
@@ -223,12 +215,20 @@ downloads by hand.
 == Command-line options
 
 #idx("command-line options")Run #cmd[koncepcja --help] for the full list. The
-options you will reach for most:
+following options can be combined unless they exit immediately.
 
 #table(
   columns: (auto, 1fr), stroke: 0.4pt + rule-grey, inset: 5pt,
   [*Option*], [*Effect*],
   [`-a`, `--autocmd=<cmd>`], [Run a BASIC command once the CPC has booted],
+  [`-B`, `--exit-on-break`], [Exit with status 1 when a breakpoint fires],
+  [`-C`, `--connect=<port>`], [Open a window for an existing machine using its `ports.binary` number],
+  [`-D`, `--debug`], [Show frame and audio timings in DevTools],
+  [`-E`, `--exit-after=<spec>`], [Exit after emulated frames (`100f`) or elapsed time (`5s`, `3000ms`)],
+  [`-F`, `--fps`], [Log the frame rate once a second],
+  [`-H`, `--headless`], [Run without a window or sound output. IPC stays available],
+  [`-h`, `--help`], [Print usage and exit],
+  [`-L`, `--list-plugins`], [List renderer numbers and names, then exit],
   [`-c`, `--cfg_file=<file>`], [Use a specific configuration file],
   [`-i`, `--inject=<file>`], [Inject a binary into memory after boot],
   [`-o`, `--offset=<addr>`], [Injection address (default #port[0x6000])],
@@ -253,12 +253,18 @@ almost certainly cloned without submodules. Either re-clone with
 #cmd[git submodule update --init --recursive], then build the vendored SDL3 as
 shown above (or install your distribution's `libsdl3-dev`).
 
-*On macOS, a crash dialog mentions "reopening windows" at startup.* This is
-stale macOS saved-application state, not a konCePCja bug. Clear it:
+*On macOS, the program crashes while reopening windows.* A crash
+report that says `SIGBUS` alone does not identify the cause. Launch the
+app with Shift held to skip window restoration. If that works, quit the app,
+open Finder's Go to Folder and enter `~/Library/Saved Application State/`.
+If present, move just `pl.ikari.koncepcja.savedState` to the Desktop and
+try again. Keep the folder until you have confirmed the fix.
 
-```
-rm -rf ~/Library/Saved\ Application\ State/*koncepcja*
-```
+*The build finds SDL headers but fails at link time.* In the checkout you
+are building, run `scripts/build-sdl.sh` and then rebuild konCePCja. On
+macOS use `scripts/build-macos.sh`. When reporting a build error, include
+the first compiler or linker error, your operating system and the command
+you ran. The final line from `make` usually only names the target that failed.
 
 *The window is black.* The graphics driver may not work with the default
 renderer. Start once with the simplest one:

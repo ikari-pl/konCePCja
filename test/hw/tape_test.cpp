@@ -521,6 +521,106 @@ TEST(Tape, ASilentLoopEnds) {
   EXPECT_EQ(deck(dev).block, 4u);
 }
 
+// A pulse starts where the last one ended, not on the next whole cycle: over a
+// long tone the times still add up.
+TEST(Tape, ALongToneDoesNotDrift) {
+  std::vector<uint8_t> cdt = tzx_header();
+  tone(cdt, 1000, 2001);  // 1000 T-states are 4571.43 cycles
+  tone(cdt, 3000, 1);
+  std::vector<uint8_t> mem;
+  Device dev{};
+  const std::vector<Pulse> pulses = play(cdt, dev, mem);
+  ASSERT_GE(pulses.size(), 2001u);
+  uint64_t total = 0;
+  for (size_t i = 1; i < 2001; ++i) total += pulses[i].cycles;
+  EXPECT_NEAR(static_cast<double>(total), 2000 * 1000 * 32 / 7.0, 2.0);
+}
+
+// A count of zero means none, not 65536 or one.
+TEST(Tape, ACountOfZeroPlaysNothing) {
+  std::vector<uint8_t> cdt = tzx_header();
+  tone(cdt, 1000, 0);
+  cdt.insert(cdt.end(), {0x13, 0});
+  // Pure data, 8 used bits, no pause, no bytes.
+  cdt.insert(cdt.end(), {0x14, 100, 0, 200, 0, 8, 0, 0, 0, 0, 0});
+  // Turbo: pilot 100, syncs 500 and 600, bits 100/200, no pilot pulse, no byte.
+  cdt.push_back(0x11);
+  for (int v : {100, 500, 600, 100, 200, 0}) w16(cdt, static_cast<uint16_t>(v));
+  cdt.insert(cdt.end(), {8, 0, 0, 0, 0, 0});
+  tone(cdt, 3000, 2);
+  std::vector<uint8_t> mem;
+  Device dev{};
+  const std::vector<Pulse> pulses = play(cdt, dev, mem);
+  EXPECT_EQ(deck(dev).error, 0);
+  ASSERT_GE(pulses.size(), 3u);
+  EXPECT_NEAR(pulses[0].cycles, cycles_of(500), 3);
+  EXPECT_NEAR(pulses[1].cycles, cycles_of(600), 3);
+  EXPECT_NEAR(pulses[2].cycles, cycles_of(3000), 3);
+}
+
+// No bits used in the last byte, or more than it has: all of them.
+TEST(Tape, UsedBitsOutsideAByteMeanAllOfThem) {
+  for (const uint8_t used : {0, 9, 255}) {
+    std::vector<uint8_t> cdt = tzx_header();
+    cdt.insert(cdt.end(),
+               {0x14, 232, 3, 208, 7, used, 0, 0, 2, 0, 0, 0xF0, 0x0F});
+    tone(cdt, 3000, 2);
+    std::vector<uint8_t> mem;
+    Device dev{};
+    const std::vector<Pulse> pulses = play(cdt, dev, mem);
+    ASSERT_GE(pulses.size(), 33u) << int{used};
+    for (size_t i = 0; i < 32; ++i) {
+      const bool one = i < 8 || i >= 24;
+      EXPECT_NEAR(pulses[i].cycles, cycles_of(one ? 2000 : 1000), 3) << i;
+    }
+    EXPECT_NEAR(pulses[32].cycles, cycles_of(3000), 3);
+  }
+}
+
+TEST(Tape, JumpsAndCallsGoWhereTheySay) {
+  std::vector<uint8_t> cdt = tzx_header();
+  cdt.insert(cdt.end(), {0x26, 2, 0, 3, 0, 5, 0});  // 0: call blocks 3 and 5
+  tone(cdt, 1000, 1);                               // 1
+  cdt.insert(cdt.end(), {0x23, 5, 0});              // 2: on to block 7
+  tone(cdt, 2000, 1);                               // 3
+  cdt.push_back(0x27);                              // 4
+  tone(cdt, 3000, 1);                               // 5
+  cdt.push_back(0x27);                              // 6
+  tone(cdt, 4000, 1);                               // 7
+  tone(cdt, 5000, 1);                               // 8
+  std::vector<uint8_t> mem;
+  Device dev{};
+  const std::vector<Pulse> pulses = play(cdt, dev, mem);
+  EXPECT_EQ(deck(dev).error, 0);
+  EXPECT_EQ(deck(dev).block, 9u);
+  ASSERT_GE(pulses.size(), 4u);
+  EXPECT_NEAR(pulses[0].cycles, cycles_of(2000), 3);
+  EXPECT_NEAR(pulses[1].cycles, cycles_of(3000), 3);
+  EXPECT_NEAR(pulses[2].cycles, cycles_of(1000), 3);
+  EXPECT_NEAR(pulses[3].cycles, cycles_of(4000), 3);
+}
+
+// Jumps that lead nowhere, or round and round in silence, stop the deck.
+TEST(Tape, JumpsThatCannotBePlayedStopTheDeck) {
+  const std::vector<std::vector<uint8_t>> tapes = {
+      {0x23, 0, 0},              // to itself
+      {0x22, 0x23, 0xFF, 0xFF},  // back and forth
+      {0x23, 0xFE, 0xFF},        // before the first block
+      {0x23, 9, 0},              // past the last
+      {0x26, 1, 0, 0, 0},        // a call to itself
+      {0x26, 0xFF, 0xFF},        // more calls than the file holds
+  };
+  for (size_t i = 0; i < tapes.size(); ++i) {
+    std::vector<uint8_t> cdt = tzx_header();
+    cdt.insert(cdt.end(), tapes[i].begin(), tapes[i].end());
+    std::vector<uint8_t> mem;
+    Device dev{};
+    play(cdt, dev, mem);
+    EXPECT_EQ(deck(dev).playing, 0) << i;
+    EXPECT_EQ(deck(dev).error, 1) << i;
+  }
+}
+
 // The deck and the host's block table walk a file by the same lengths.
 TEST(Tape, ControlBlockLengths) {
   const auto len = [](std::vector<uint8_t> b) {

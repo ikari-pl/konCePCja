@@ -13,10 +13,17 @@
 == Overview
 
 #idx("DevTools")The developer tools open as a set of dockable windows over the
-CPC display. Core windows open automatically the first time you press #fkey[F12];
+CPC display. The first time you press #fkey[F12], Registers, Disassembly and Stack open;
 the rest are reached from the DevTools toolbar. Pressing #fkey[F12] again hides
 them all, and the next time they come back as they were, also when a breakpoint
 brings them up.
+
+You can drag the windows out of the main window, onto another screen for example.
+Linux desktops that use Wayland do not allow that: there the windows stay inside
+the main window. Start the emulator with `SDL_VIDEODRIVER=x11 koncepcja` to move
+them out. On every system they also stay inside with a renderer from the
+_CPU --- Software Scalers_ group or one whose name ends in _(SDL)_; choose
+_Direct_ or a CRT renderer to move them out.
 
 #figure(image("../images/emulator-devtools.png", width: 95%), caption: [The developer tools in action: the toolbar across the top, with the live stack window over the running CPC display])
 
@@ -37,6 +44,20 @@ a symbol file is loaded. Breakpoints can be toggled directly in the listing.
 Scroll with the wheel or #fkey[Page Up] and #fkey[Page Down] to go anywhere in
 memory; that turns _Follow PC_ off, and ticking it again returns to the program
 counter.
+
+Step through a paused program with the buttons in the window's menu bar, or with
+these keys while a developer-tools window has the keyboard:
+
+#table(
+  columns: (auto, 1fr),
+  stroke: 0.4pt + rule-grey,
+  inset: 5pt,
+  [*Key*], [*Action*],
+  [#fkey[F5]], [Run or pause the CPC],
+  [#fkey[F7]], [Step in: run one instruction, entering calls],
+  [#fkey[Shift+F7]], [Step over: run one instruction, and a whole call as one],
+  [#fkey[Shift+F11]], [Step out: run until the current subroutine returns],
+)
 
 #figure(image("../images/devtools-disassembly.png", width: 75%), caption: [The disassembly window])
 
@@ -129,16 +150,20 @@ to trigger on writes:
 wp add 0xC000 0x4000 w
 ```
 
-Resume. The moment the program writes to the screen, emulation pauses, the
-registers window shows the exact #reg[PC] of the writing instruction, and the
-disassembly window centres on it. The stack window shows who called the routine.
-From there you can single-step (#fkey[F12] tools, or #ipc-cmd[step]) to watch the
-write happen byte by byte, edit a register or memory value to test a hypothesis,
-and set a permanent breakpoint to return to this spot later.
+Resume and let the program redraw. A write watchpoint stops the CPU
+*after* the instruction that made the access. The program counter points
+to the next instruction. An execution breakpoint stops
+before the instruction at the chosen address runs.
 
-The same loop --- pause, set a breakpoint or watchpoint, run, inspect, step ---
-is the heart of debugging on the CPC. Conditional breakpoints (Chapter 9) narrow
-it further: break only when a register holds a particular value, or only on the
-hundredth time a routine runs. Everything available in these windows is also
-available over the IPC interface, so an investigation you do by hand can be turned
-into a repeatable script.
+Send `wait bp 5000` to collect the stop over IPC. Look for `WATCH=1`.
+`WP_ADDR` identifies the byte, `WP_OLD` is its previous value and
+`WP_VAL` is the value written. If the upper ROM is visible, use
+`mem read 0xC000 16 --view=ram` to see the underlying screen bytes.
+Substitute the address from the report to inspect another part of the
+screen.
+
+A full screen watchpoint can fire on every character BASIC prints.
+Use `wp list` to find its index and `wp del 0` to remove it if the
+index is 0. To catch a single instruction in a program you control,
+try the six-byte example in Chapter 8. It shows why the stopped PC can
+be several bytes beyond the start of the write.

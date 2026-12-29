@@ -6,6 +6,6 @@ koncepcja (6.3.1-1) unstable; urgency=medium
   * Builds the vendored SDL3 and installs it under /usr/lib/koncepcja.
   * Desktop entry and icon; the obsolete debian/menu entry is gone.
   * `make debian-changelog` regenerates this entry from the release
-    version (.release-please-manifest.json); `make distrib` runs it.
+    version (.release-please-manifest.json); `make deb_pkg` runs it.
 
  -- Cezar "ikari" Pokorski <cezar@pokor.ski>  Mon, 28 Sep 2026 21:30:00 +0200

@@ -23,8 +23,11 @@ uint64_t host_perf_frequency();
 // Sleep for at least `ms` milliseconds (0 yields).
 void host_delay_ms(uint32_t ms);
 
+// Sleep for at least `ns` nanoseconds.
+void host_delay_ns(uint64_t ns);
+
 // Whether the calling thread is a frame pacer: one that runs a frame, then
-// sleeps to the frame's 50 Hz deadline with host_delay_ms(). `on` asks the OS
+// sleeps to the frame's 50 Hz deadline with host_delay_ns(). `on` asks the OS
 // to wake it on time from those sleeps; off makes it an ordinary thread again.
 // `period_us` is the frame period and `busy_us` the most a frame is expected
 // to compute in it. Cheap to call, but meant for changes only: the bridge calls
@@ -37,4 +40,7 @@ void host_delay_ms(uint32_t ms);
 // late). Linux: the thread's timer slack is set to its minimum (prctl, no
 // privileges). Elsewhere it does nothing: SDL_Delay on Windows already uses a
 // high-resolution waitable timer.
-void host_pacing_thread(bool on, uint32_t period_us, uint32_t busy_us);
+//
+// True: the OS wakes the thread on time (within about 0.1 ms) from now on, so
+// a sleep may run right up to its deadline.
+bool host_pacing_thread(bool on, uint32_t period_us, uint32_t busy_us);

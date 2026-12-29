@@ -9,6 +9,56 @@
 
 namespace telnet_keys {
 
+// A Telnet client sends option numbers and subnegotiation data even when
+// nobody types. In particular SUPPRESS-GO-AHEAD is 3 (Ctrl+C to the CPC),
+// and a window 80 columns wide contains 'P'. Strip protocol bytes before
+// the frame queue. State belongs to a connection, not a TCP read or frame.
+class InputFilter {
+ public:
+  std::string filter(std::string_view bytes) {
+    std::string keys;
+    for (const char c : bytes) {
+      const auto b = static_cast<std::uint8_t>(c);
+      switch (state_) {
+        case State::Text:
+          if (b == kIac) {
+            state_ = State::Command;
+          } else {
+            keys += c;
+          }
+          break;
+        case State::Command:
+          if (b >= kWill && b <= kDont) {
+            state_ = State::Option;
+          } else if (b == kSb) {
+            state_ = State::Sub;
+          } else {
+            // Single-byte commands and a quoted 0xff are not ASCII input.
+            state_ = State::Text;
+          }
+          break;
+        case State::Option:
+          state_ = State::Text;
+          break;
+        case State::Sub:
+          if (b == kIac) state_ = State::SubCommand;
+          break;
+        case State::SubCommand:
+          // An escaped IAC inside SB is data, not the end of the block.
+          state_ = b == kSe ? State::Text : State::Sub;
+          break;
+      }
+    }
+    return keys;
+  }
+
+ private:
+  static constexpr std::uint8_t kIac = 255, kDont = 254, kWill = 251, kSb = 250,
+                                kSe = 240;
+  enum class State : std::uint8_t { Text, Command, Option, Sub, SubCommand };
+  State state_ = State::Text;
+};
+
 // ANSI cursor keys, ESC, DEL, TAB and Return become autotype's ~KEY~ names
 // (Return its newline), printable ASCII passes through, anything else is
 // dropped.

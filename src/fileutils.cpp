@@ -38,15 +38,6 @@ bool file_read_all(const std::string& path, std::string& out) {
   return ok;
 }
 
-bool file_copy(std::FILE* in, std::FILE* out) {
-  std::array<char, 16384> buffer;
-  size_t read;
-  while ((read = std::fread(buffer.data(), 1, buffer.size(), in)) > 0) {
-    if (std::fwrite(buffer.data(), 1, read, out) != read) break;
-  }
-  return !(std::ferror(in) || std::ferror(out));
-}
-
 bool is_directory(const std::string& filepath) {
   std::error_code ec;
   return std::filesystem::is_directory(filepath, ec);

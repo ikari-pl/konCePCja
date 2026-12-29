@@ -55,9 +55,16 @@ emulator:
   [#fkey[F8]], [Toggle the FPS display],
   [#fkey[F9]], [Toggle the speed limiter],
   [#fkey[F10]], [Exit konCePCja],
+  [#fkey[F11]], [Paste: type the clipboard's text on the CPC],
   [#fkey[F12]], [Toggle the developer tools],
   [#fkey[Shift+F1]], [Virtual keyboard],
+  [#fkey[Shift+F2]], [Toggle the developer tools, like #fkey[F12]],
   [#fkey[Shift+F3]], [Save a snapshot],
+  [#fkey[Shift+F4]], [Load the last snapshot],
+  [#fkey[Shift+F5]], [Next disc of the ZIP archive in drive A],
+  [#fkey[Shift+F6]], [Virtual joystick],
+  [#fkey[Shift+F7]], [Light gun: off, Magnum Phaser, Trojan Light Phazer (Chapter 6)],
+  [#fkey[Shift+F9]], [Step through the run tiers, how closely the hardware is simulated: auto (picks by itself), fast, wake],
 )
 
 While a developer-tools window has the keyboard, four of these belong to the
@@ -81,7 +88,22 @@ LOCK] stays on and changes letters only, as on the CPC.
 
 == Screenshots
 
-Press #fkey[F3] to save a PNG screenshot of the current CPC display.
+Press #fkey[F3] to save a PNG of the current CPC display. It contains
+the 768 × 544 picture with each scanline doubled. Window borders, the
+menus, DevTools and display filters stay out of the picture. To show a
+debugger window in a bug report, take a desktop screenshot as well.
+
+For a reproducible picture from BASIC, type the following lines, pressing
+Return after each. The first selects 40 columns and clears the display.
+The second positions the message near the centre.
+
+```basic
+MODE 1
+LOCATE 16,12:PRINT "FIRST CPC"
+```
+
+With the cursor back at the prompt, press #fkey[F3]. For a sequence of
+pictures or a capture with sound, see Chapter 12.
 
 == Command palette
 

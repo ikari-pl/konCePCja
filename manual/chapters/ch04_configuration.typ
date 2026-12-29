@@ -15,7 +15,9 @@
 #idx("configuration file")konCePCja looks for a file named #cfg-key[koncepcja.cfg]
 in the following locations, in order of precedence (the first one found wins):
 
-+ the path given with #cmd[--cfg_file] (`-c`) on the command line;
++ the path given with #cmd[--cfg_file] (`-c`) on the command line. When that
+  file does not exist yet, the settings are read from the next place on this
+  list, and are saved to the file you named;
 + #cfg-key[\$XDG_CONFIG_HOME/koncepcja/koncepcja.cfg] (or
   `~/.config/koncepcja/koncepcja.cfg`) — your profile configuration;
 + the older flat paths #cfg-key[\$XDG_CONFIG_HOME/koncepcja.cfg]
@@ -75,6 +77,7 @@ cartridges and ASIC features).
 ```ini
 [video]
 scr_scale=2       ; window size: 0=fit 1=1x 2=1.5x 3=2x 4=3x
+text_size=100     ; text and buttons in per cent: 100, 125, 150, 175, 200
 scr_style=1       ; rendering style (0-21)
 scr_window=1      ; 1 = start windowed, 0 = start fullscreen
 vsync=1           ; 1=VSYNC on (default)
@@ -190,3 +193,28 @@ not wipe them.
 
 This is the quickest way to try a different machine or disable sound for one
 session. A full reference of every configuration option is given in Appendix C.
+
+== Check which configuration is active
+
+On a fresh headless 6128, try the following IPC commands (Chapter 9).
+Save your work before `config apply`. It rebuilds the machine and ends
+the current BASIC session.
+
+```
+config get file
+config get model
+config set model 0
+config apply
+config get model
+```
+
+The first reply tells you which file the emulator loaded. The two
+model numbers should be 2 (6128) and 0 (464). The reply
+`OK (apply required)` means the new choice is staged. A 464 has a
+cassette drive, so a missing disc command after the switch is expected.
+To return to the 6128, send `config set model 2` and `config apply`.
+
+A headless instance exits without saving automatically. To keep the
+changes, check `config get file` before sending `config save`.
+An `ERR 403 config-not-writable` reply means you should start with
+`-c` and a writable copy of the configuration file.

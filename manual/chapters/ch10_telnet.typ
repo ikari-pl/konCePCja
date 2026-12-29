@@ -4,32 +4,38 @@
 = Telnet Console
 
 #intro[
-  Alongside the binary IPC protocol, konCePCja offers a human-friendly text
-  console: a remote terminal for the emulated CPC that mirrors everything the
-  machine prints and accepts your keystrokes in return.
+  Use a terminal to send keystrokes to the CPC and read what BASIC or CP/M
+  prints. This works even when you start konCePCja with `-H`.
 ]
 
 == Connecting
 
-#idx("telnet console")The console listens on #port[port 6544] (one higher than
-the IPC port). Connect with any terminal client:
+#idx("telnet console")Read `ports.telnet` in the startup manifest, or send
+#ipc-cmd[telnet status] over IPC to find the console of a running machine.
+The console starts looking at port 6544. If that port is in use, the number
+can change independently of the IPC port.
+
+If the manifest says `telnet: 6544`, open a terminal on the same computer
+and run
 
 ```
-nc localhost 6544
+nc 127.0.0.1 6544
 ```
 
-Only one client is served at a time; a new connection replaces the previous one.
+Look for the `konCePCja CPC Telnet Console` banner. One client at a time
+can use the console. Connecting from a second terminal replaces the first.
 
 == What you see and type
 
-#idx("CP/M")Output works in two ways at once. Under AMSDOS, konCePCja hooks the
-firmware text-output routine, so every character the CPC prints to the screen is
-echoed to your terminal. Under CP/M it hooks the BDOS console-output call, so
-CP/M programs are mirrored too --- no configuration needed.
+#idx("CP/M")The console mirrors the firmware text output routine
+(`TXT OUTPUT`, address `&BB5A`) and CP/M's BDOS function 2. Programs that
+draw characters directly into screen memory bypass both. BASIC's line
+editor also echoes keystrokes through a different routine, so a command
+can run even when you never see the text you typed.
 
-Anything you type is fed to the CPC as keyboard input. Printable characters pass
-straight through, and the common terminal control sequences are translated to
-their CPC equivalents:
+A Telnet client can send its terminal size and supported options as soon
+as it connects. The console discards those messages. It queues typed
+characters for the CPC keyboard and translates these control sequences.
 
 #table(
   columns: (auto, auto, 1fr), stroke: 0.4pt + rule-grey, inset: 5pt,
@@ -43,28 +49,39 @@ their CPC equivalents:
   [Printable ASCII], [the matching key], [Direct pass-through],
 )
 
-== Example: a remote BASIC session
+== Run a BASIC command
 
-Connect, and you are talking to the CPC's BASIC prompt directly:
+Wait for the CPC's `Ready` prompt, type `PRINT 13*7` and press
+#fkey[Return]. Look for `91` followed by another `Ready`. This also
+works as a check in a script. Searching the received text for the
+command itself would miss a successful run.
 
-```
-$ nc localhost 6544
-10 PRINT "HELLO FROM TELNET"
-20 GOTO 10
+To try several lines, enter each of these at the BASIC prompt.
+
+```basic
+10 FOR I=1 TO 3
+20 PRINT "PASS";I
+30 NEXT I
 RUN
-HELLO FROM TELNET
-HELLO FROM TELNET
-...
 ```
 
-Press #fkey[Ctrl+C] (sent as #fkey[ESC]) to break the running program.
+The CPC prints three numbered lines. To repeat them, type `RUN` again.
+If you see the banner but no result, check that the emulator is running
+and BASIC is waiting for input. A paused CPC will only type queued
+characters when you resume it.
 
-== Uses
+== Interrupt a program
 
-The console is ideal for driving a CPC BASIC or CP/M session from a script or an
-SSH session, copying text in and out of the emulated machine, or watching its
-output without the graphical window. It pairs naturally with the IPC interface
-(Chapter 9): use IPC to set up the machine deterministically, then the telnet
-console to interact with it as text. Note that the port probes forward (up to
-+10) if 6544 is already taken, so the actual port is reported in the log on
-startup.
+A received Ctrl+C byte becomes one CPC #fkey[Esc] press. Some terminal
+programs intercept Ctrl+C and close the connection. In that case use
+the emulator window, or send #ipc-cmd[input key ESC] through IPC.
+A running BASIC program may need a second press to break.
+
+== Trace unexpected input
+
+Start konCePCja with `-v` and watch the terminal. The
+`Telnet input` line counts bytes left after option negotiation.
+`Autotype` reports queued actions, including input from other sources.
+Use #ipc-cmd[autotype status] to check whether there is still text waiting.
+Typing a character can take several keyboard scans, so leave enough time
+for the CPC to print the result before closing a scripted connection.

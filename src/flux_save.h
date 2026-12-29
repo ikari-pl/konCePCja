@@ -27,7 +27,7 @@ struct Device;  // hw/device.h — the live FDC handle
 enum class SaveFormat : std::uint8_t { Dsk, Scp, Hfe };
 
 // What a drive's live medium can be saved as. A sector-backed disc offers .dsk
-// only; a flux-backed drive-A disc additionally offers .scp / .hfe (the flux
+// only; a flux-backed disc additionally offers .scp / .hfe (the flux
 // container preserves the weak/protection bits of tracks the CPC never wrote).
 struct FluxSaveCaps {
   bool present = false;  // a disc is in the drive at all
@@ -52,8 +52,7 @@ std::vector<uint8_t> flux_save_bytes_from_medium(
     std::string& err);
 
 // Read the live medium of drive `unit` off a live FDC Device (unit 0 = A,
-// 1 = B) and delegate to flux_save_bytes_from_medium. Flux is drive-A-only, so
-// unit 1 always resolves to the sector path.
+// 1 = B) and delegate to flux_save_bytes_from_medium.
 std::vector<uint8_t> flux_save_bytes_dev(const Device* fdc, std::uint8_t unit,
                                          SaveFormat fmt, std::string& err);
 

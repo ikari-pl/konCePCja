@@ -250,3 +250,19 @@ TEST(Symbiface, MouseFifoDeliversMultiplexedPackets) {
   EXPECT_EQ(b & 0x01, 0x01) << "left button";
   EXPECT_EQ(io_read(rig, 0xFD10) >> 6, 0x00) << "drained: mode 00";
 }
+
+// SRST is the IDE bus's reset: the clock and the mouse do not see it.
+TEST(Symbiface, IdeSoftResetLeavesTheClockAndTheMouseAlone) {
+  Sf2Rig rig;
+  make_rig(rig);
+  sf2_mouse_feed(&rig.dev, 5, 0, 0);
+  io_write(rig, 0xFD15, 0x20);  // a CMOS register
+  Sf2Regs before{};
+  sf2_peek(&rig.dev, &before);
+  ASSERT_GT(before.fifo_used, 0);
+  io_write(rig, 0xFD06, 0x04);
+  Sf2Regs after{};
+  sf2_peek(&rig.dev, &after);
+  EXPECT_EQ(after.fifo_used, before.fifo_used);
+  EXPECT_EQ(after.rtc_index, 0x20);
+}

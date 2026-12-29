@@ -119,8 +119,7 @@ FluxSaveCaps flux_save_caps_dev(const Device* fdc, std::uint8_t unit) {
   const std::uint8_t* image = fdc_media_image_unit(fdc, unit, image_len);
   const std::uint8_t* scp = nullptr;
   std::size_t scp_len = 0;
-  if ((unit & 1u) == 0)
-    scp = fdc_media_flux_scp(fdc, scp_len);  // flux = drive A
+  scp = fdc_media_flux_scp(fdc, scp_len, unit);
   const bool flux = medium_is_flux(scp, scp_len);
   caps.can_dsk = image != nullptr && image_len > 0;
   caps.can_scp = flux;
@@ -142,10 +141,8 @@ std::vector<std::uint8_t> flux_save_bytes_dev(const Device* fdc,
   std::size_t scp_len = 0;
   const bool* track_dirty = nullptr;
   int ntracks = 0;
-  if ((unit & 1u) == 0) {  // flux is drive-A-only; drive B is always sector
-    scp = fdc_media_flux_scp(fdc, scp_len);
-    track_dirty = fdc_media_track_dirty(fdc, ntracks);
-  }
+  scp = fdc_media_flux_scp(fdc, scp_len, unit);
+  track_dirty = fdc_media_track_dirty(fdc, ntracks, unit);
   return flux_save_bytes_from_medium(scp, scp_len, image, image_len,
                                      track_dirty, ntracks, fmt, err);
 }

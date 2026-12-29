@@ -138,6 +138,11 @@ std::string rewrite_value(const std::string& line, const std::string& value) {
 
 }  // namespace
 
+bool fits_one_line(std::string_view value) {
+  return value.find_first_of(std::string_view("\r\n\0", 3)) ==
+         std::string_view::npos;
+}
+
 bool hasValue(const ConfigMap& config, const std::string& section,
               const std::string& key) {
   auto sec = config.find(section);
@@ -315,6 +320,11 @@ std::string Config::getStringValue(const std::string& section,
 
 void Config::setStringValue(const std::string& section, const std::string& key,
                             const std::string& value) {
+  if (!fits_one_line(value)) {
+    LOG_ERROR("Configuration: " << section << "." << key
+                                << " is not saved, it holds a line break");
+    return;
+  }
   if (const std::string* launched = find_in(launch_overrides_, section, key)) {
     if (*launched == value) {
       // The one-run override echoing back through live state at save time.

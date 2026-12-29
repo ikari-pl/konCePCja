@@ -37,7 +37,40 @@ so the 8-bit Z80 can use far more than 64 KB.
 
 #figure(image("../images/bank-switching.svg", width: 100%), caption: [Bank switching: the control register pages 16 KB blocks of the extra RAM in and out of the address space the Z80 sees, while the screen can be shown from a different bank than the one being drawn into])
 
-The seven standard banking configurations (selected by writing #port[\&C0]--#port[\&C7] to the Gate Array's RAM-config register at #port[\&7Fxx]) rearrange which physical 16 KB blocks appear in each window. The most common use is double-buffering: draw the next frame into a hidden bank, then page it into the screen window in one write, so the display never tears. The developer tools' memory viewer (Chapter 7) always shows the currently-paged view; to inspect a bank that is not currently visible, page it in first.
+=== Find a byte in banked RAM
+
+#idx("RAM configurations")On a 128 KB CPC, blocks 0 to 3 are the first
+64 KB. Blocks 4 to 7 are the expansion. Read across a row to see which
+physical block supplies each 16 KB window. The left column is the value
+written to port #port[\&7F00]. The ROM overlays still apply on reads.
+
+#table(
+  columns: (1fr, 1fr, 1fr, 1fr, 1fr), stroke: 0.4pt + rule-grey, inset: 4pt,
+  [*Value*], [`&0000`], [`&4000`], [`&8000`], [`&C000`],
+  [`&C0`], [0], [1], [2], [3],
+  [`&C1`], [0], [1], [2], [7],
+  [`&C2`], [4], [5], [6], [7],
+  [`&C3`], [0], [3], [2], [7],
+  [`&C4`], [0], [4], [2], [3],
+  [`&C5`], [0], [5], [2], [3],
+  [`&C6`], [0], [6], [2], [3],
+  [`&C7`], [0], [7], [2], [3],
+)
+
+For example, the byte at `&4123` is offset `&0123` in the second
+window. With `&C0` it belongs to block 1. With `&C5` it belongs to
+block 5. Switching back restores the original view immediately.
+You can inspect either block without disturbing the program. Pause
+emulation and send these lines over IPC (Chapter 9).
+
+```
+regs ga
+mem read 0x4123 1 --bank=1
+mem read 0x4123 1 --bank=5
+```
+
+Look at the low three bits of `RAM_CFG` to choose a row. On an unexpanded
+64 KB CPC, the four windows always use the first row.
 
 == Screen modes
 
@@ -77,11 +110,17 @@ responds to a range of ports identified by the upper address bits:
   columns: (auto, 1fr), stroke: 0.4pt + rule-grey, inset: 5pt,
   [*Port range*], [*Device*],
   [#port[\&7Fxx]], [Gate Array (mode, palette, ROM paging) and RAM banking],
-  [#port[\&BCxx]--#port[\&BFxx]], [CRTC register select, write, and read],
+  [`&BCxx` / `&BDxx`], [Select a CRTC register, then write its value],
+  [`&BExx` / `&BFxx`], [Read CRTC status or the selected register, depending on chip type],
   [#port[\&DFxx]], [Upper-ROM bank select],
   [#port[\&EFxx]], [Printer port],
   [#port[\&F4xx]--#port[\&F7xx]], [PPI 8255 (keyboard, PSG control, tape)],
-  [#port[\&FB7E]--#port[\&FB7F]], [Floppy disc controller],
+  [`&FA7E`], [Disc motor control],
+  [`&FB7E` / `&FB7F`], [Disc controller status and data],
+  [`&FD06` to `&FD0F`], [Symbiface II IDE registers],
+  [`&FD14` / `&FD15`], [Symbiface II clock register select and data],
+  [`&FE00` / `&FC00`], [Send bytes to the M4 board, then execute the command],
+  [`&FFxx`], [AmDrum sample output],
 )
 
 Note that the Gate Array is write-only --- software cannot read back the current

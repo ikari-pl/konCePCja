@@ -22,6 +22,9 @@ struct AsmResult {
   // starts with "warning:". They do not stop the program from being written.
   std::vector<AsmError> warnings;
   std::map<std::string, word> symbols;
+  // The labels alone, spelt as in the source: names for addresses. An EQU or
+  // DEFL constant is none, so it does not belong in a debugger's symbols.
+  std::vector<std::pair<word, std::string>> labels;
   word start_addr;    // lowest address written
   word end_addr;      // highest address written + 1
   int bytes_written;  // 0 when there were errors: then nothing is written

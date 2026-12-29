@@ -40,7 +40,9 @@ domain, outside every chip. Accordingly the emulation mixes it ABOVE the hw
 layer (the doctrine for jack/audio features): `subcycle::Machine` reads the
 latch via `printer_peek` at each 1 MHz PSG step and, when the user enables
 Digiblaster, adds `(latch − 128) × kPsgFullScale / 128` (one PSG channel's
-full-scale swing, `src/subcycle/psg_output.h`) to the LEFT channel — the golden master mixes `Level_PP[]` into LevL.
+full-scale swing, `src/subcycle/psg_output.h`) to both channels:
+the adapter plays one mono sample on both speakers of its jack
+(<https://www.cpcwiki.eu/index.php/Digiblaster>).
 
 ## 4. Host API
 

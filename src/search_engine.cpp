@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "stringutils.h"
+
 namespace search_detail {
 
 std::vector<PatternElement> compile_hex_pattern(const std::string& pattern) {
@@ -254,19 +256,46 @@ std::vector<SearchResult> search_memory(const uint8_t* mem, size_t mem_size,
         results.push_back(std::move(r));
       }
     }
-  } else if (mode == SearchMode::ASM) {
-    // ASM mode: pattern matches against disassembled instruction text.
-    // This requires the z80 disassembly infrastructure which is only available
-    // when linked with the full emulator. The search_memory function for ASM
-    // mode is a stub here; the IPC server handles ASM search directly using
-    // disassemble_one(). This keeps search_engine.cpp free of z80 dependencies.
-    //
-    // For unit testing, ASM search uses a simple instruction-text scan:
-    // The caller provides pre-disassembled text via the pattern, and we do
-    // wildcard matching on it. But for the actual IPC integration, the server
-    // calls its own ASM search loop.
-    (void)max_results;
   }
 
+  return results;
+}
+
+bool glob_match(const std::string& pattern, const std::string& text) {
+  size_t p = 0;
+  size_t t = 0;
+  size_t star = std::string::npos;  // the last '*' passed
+  size_t star_t = 0;                // where the text behind it is tried
+  while (t < text.size()) {
+    if (p < pattern.size() && pattern[p] == '*') {
+      star = p++;
+      star_t = t;
+    } else if (p < pattern.size() &&
+               (pattern[p] == text[t] || pattern[p] == '?')) {
+      p++;
+      t++;
+    } else if (star != std::string::npos) {
+      p = star + 1;
+      t = ++star_t;
+    } else {
+      return false;
+    }
+  }
+  while (p < pattern.size() && pattern[p] == '*') p++;
+  return p == pattern.size();
+}
+
+std::vector<SearchResult> search_instructions(
+    const std::function<InstructionText(uint16_t addr)>& instruction_at,
+    const std::string& pattern, size_t max_results) {
+  std::vector<SearchResult> results;
+  std::string const wanted = stringutils::lower(pattern);
+  for (uint32_t addr = 0; addr <= 0xFFFF && results.size() < max_results;) {
+    InstructionText line = instruction_at(static_cast<uint16_t>(addr));
+    if (glob_match(wanted, stringutils::lower(line.text)))
+      results.push_back(
+          {static_cast<uint16_t>(addr), {}, std::move(line.text)});
+    addr += static_cast<uint32_t>(std::max(line.size, 1));
+  }
   return results;
 }

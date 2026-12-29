@@ -9,7 +9,7 @@
 
 enum class ConfigSavePreflight : uint8_t {
   Ok,            // the save may go ahead
-  NoConfigFile,  // the session has no config file: ERR 404 no-config-file
+  NoConfigFile,  // no config file read and none named: ERR 404 no-config-file
   NotWritable,   // ERR 403 config-not-writable <path>
 };
 
@@ -21,9 +21,10 @@ enum class ConfigSavePreflight : uint8_t {
 // An existing file must itself be writable. A file that does not exist yet
 // (a -c name used for the first time) is created by the save, so what must be
 // writable is its directory, and a bare relative name lives in ".".
-// With `parents_created` (a macOS bundle config saved to the profile path for
-// the first time: koncpc_config_write_path() creates the directories), the
-// nearest directory that exists is what must be writable.
+// With `parents_created` (the first save to a file other than the one read, a
+// new -c file or the profile path for a macOS bundle config:
+// koncpc_config_write_path() creates the directories), the nearest directory
+// that exists is what must be writable.
 template <class Exists, class Writable>
 ConfigSavePreflight config_save_preflight(const std::string& path,
                                           Exists&& exists, Writable&& writable,

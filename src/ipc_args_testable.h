@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include "stringutils.h"
+
 namespace ipc_args {
 
 inline bool is_blank(char c) { return c == ' ' || c == '\t'; }
@@ -122,6 +124,39 @@ inline std::optional<std::uint8_t> parse_sector_id(std::string word) {
   auto const id = parse_hex_bytes({word}, 0);
   if (!id || id->size() != 1) return std::nullopt;
   return static_cast<std::uint8_t>(id->front());
+}
+
+// What follows the address in `bp add`, `wp add` and `iobp add`: "if <expr>"
+// and "pass <N>" in either order, the keywords in any case, and the other
+// words, for the caller.
+struct AddClauses {
+  bool has_if = false;  // with an empty condition: "if" and nothing after it
+  std::string condition;
+  std::optional<std::string> pass;
+  std::vector<std::string> words;
+};
+
+// Without `has_pass` (`iobp`) there is no pass clause: the word is one of the
+// others, and an expression runs to the end of the line.
+inline AddClauses split_add_clauses(const std::vector<std::string>& parts,
+                                    std::size_t from, bool has_pass) {
+  AddClauses out;
+  bool in_expr = false;
+  for (std::size_t i = from; i < parts.size(); ++i) {
+    std::string const word = stringutils::lower(parts[i]);
+    if (word == "if" && (has_pass || !in_expr)) {
+      in_expr = out.has_if = true;
+    } else if (has_pass && word == "pass" && i + 1 < parts.size()) {
+      in_expr = false;
+      out.pass = parts[++i];
+    } else if (in_expr) {
+      if (!out.condition.empty()) out.condition += ' ';
+      out.condition += parts[i];
+    } else {
+      out.words.push_back(parts[i]);
+    }
+  }
+  return out;
 }
 
 }  // namespace ipc_args

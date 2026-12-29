@@ -1,16 +1,11 @@
-# ASIC (Plus / 6128+) — Device spec (DESIGN DRAFT — implementation pending, bead filed)
+# ASIC (Plus / 6128+) — Device spec
 
 The Amstrad Plus ASIC integrates the classic chipset (Gate Array + CRTC +
 gating logic) into one chip and supersets it: a 12-bit analogue palette,
 16 hardware sprites, pixel-smooth scrolling, a hardware split screen, a
 programmable raster interrupt with an IM2 vector, and a 3-channel DMA sound
-sequencer. The behavioural oracle is `src/asic.cpp` — and unlike the 2026
-peripherals re-expressed this session, **this one is a real replacement +
-delete** (`asic.cpp` is in the ledger's §1 deletion path; it reaches into
-the legacy `GateArray`/`CRTC`/`PSG` globals and dies with them). So this
-spec describes a *chipset variant*, not an expansion Device: on `model=3`
-the classic GA/CRTC/video Devices enter Plus mode and a new `src/hw/asic`
-Device joins the board; on models 0-2 nothing changes.
+sequencer. On `model=3` the `src/hw/asic` Device joins the board and the Gate Array,
+CRTC and video Devices work with it; on models 0-2 it is not plugged.
 
 ## 1. Bus connections
 
@@ -19,7 +14,7 @@ On the Plus, `Bus.dma` carries a list read and the AY handover state.
 
 | ASIC function | Wiring |
 |---|---|
-| Register page overlay (`&4000-&7FFF` when unlocked) | `cpu.romdis` + `cpu.ramdis` + the memory Device's one-tick write latch (multiface-device.md §1, memory-device.md §4b) |
+| Register page overlay (`&4000-&7FFF` when paged in) | `cpu.ramdis` + the memory Device's one-tick write latch (multiface-device.md §1, memory-device.md §4b) |
 | DMA sound — RAM read | `DmaBus` (`addr`, `fetch`, `data`) through the memory Device’s banked read path |
 | DMA sound — PSG write | `AyBus` (`bdir`/`bc1`/`da`), the ASIC as a **second master** alongside the PPI, claimed with `ay_dma` |
 | Programmable raster + DMA interrupts | `cpu.irq` (wired-OR) |
@@ -36,20 +31,16 @@ On the Plus, `Bus.dma` carries a list read and the AY handover state.
   and preserves the CPU's strobe history across the transfer.
 - **The video seam is Device-internal, not a bus.** Sprites, the 12-bit
   palette, split and scroll all live inside the video pixel stage. That
-  stage needs a genuine new internal structure (§3), but it is *not* a
-  board-level line — the video Device reaches the ASIC's sprite/palette
+  stage is described in §3; the video Device reaches the ASIC's sprite/palette
   state through an attach reference, exactly as `video_attach` already takes
   the `gate_array` Device for `ink`/`mode`.
 
 ## 2. Unlock and the register page
 
 The ASIC's registers are unmapped until a **17-byte knock sequence** —
-`00 00 FF 77 B3 51 A8 D4 62 39 9C 46 2B 15 8A CD`
-(`asic_poke_lock_sequence`, `asic.cpp:62`) — is written to the CRTC
-register-select port (`&BCxx`; verify the exact caller port during
-implementation). The Device watches those committed I/O writes and runs the
-same lock/unlock FSM the oracle does (the sequence-minus-last-byte *locks*;
-a full match plus one more byte *unlocks*).
+`00 00 FF 77 B3 51 A8 D4 62 39 9C 46 2B 15 8A CD` — is written to the CRTC
+register-select port (`&BCxx`). The Device watches those committed I/O writes (the
+sequence without its last byte *locks*; a full match plus one more byte *unlocks*).
 
 **Unlocking alone does NOT map the register page.** The knock only *enables*
 the secondary ROM-mapping register (RMR2); the CPU must then *page the register
@@ -67,7 +58,7 @@ field (bits 4-3)** selects the **16K CPU slot** it maps into:
 
 Only the selected slot carries the cartridge page — the other low slots show
 RAM (the memory Device applies the low ROM at `cart_lower_slot`, not always at
-`&0000`, mirroring the legacy `memory_set_read_bank(lower_ROM_bank, …)`). The
+`&0000`). The
 membank slot is honoured only while the lower ROM is enabled (`rom_config bit2
 == 0`). (Forcing the page to `&0000` regardless of membank crashed Burnin'
 Rubber on race start: its RAM-LAM restart `OUT 0xB6` = membank 2, page 6 parks
@@ -89,12 +80,12 @@ in, the page stays visible, and cannot be paged out until the next unlock
 (Arnold V specs, notes on the lock sequence).
 
 While paged in, the register page overlays RAM at `&4000-&7FFF` —
-the `romdis`/`ramdis` overlay pattern (reads answer from the register page or its
+the `ramdis` overlay (reads answer from the register page or its
 RAM mirror, writes land in the Device and are vetoed on the internal RAM via the
 one-tick latch). Reads are one-per-access, edge-latched (the FDC data-register
 discipline).
 
-Register map (`asic_register_page_write`, offsets within the page):
+Register map:
 
 | Range | Contents |
 |---|---|
@@ -106,16 +97,18 @@ Register map (`asic_register_page_write`, offsets within the page):
 | `&6802-&6803` | split-screen display address (14-bit MA base) |
 | `&6804` | soft scroll: H delay (bits 0-3), V offset (bits 4-6), extend-border (bit 7) |
 | `&6805` | IM2 interrupt vector: `(vector & 0xF8) \| source`. On the IACK the low 3 bits carry the source — raster=6, DMA ch0=4, ch1=2, ch2=0 — chosen by priority raster > ch2 > ch1 > ch0 (cpcwiki ASIC). Real HW has the "Plus Vectored Interrupt Bug" (raster ack sometimes drives 4); we drive the intended value. |
-| `&6808-&680F` | analogue joystick inputs (host-fed; low priority) |
+| `&6808-&680F` | analogue joystick inputs; not modelled, they read as with nothing connected |
 | `&6C00-&6C0B` | DMA per channel: source address (word-aligned) + prescaler |
-| `&6C0F` | DCSR: enable ch0/1/2 = bits 0/1/2; INT flags ch0/1/2 = bits 6/5/4; raster INT = bit 7 (cpcwiki). NB: bit 7 live-readback + full per-channel readback test are a scoped gap (beads-t3t7). |
+| `&6C0F` | DCSR: enable ch0/1/2 = bits 0/1/2; INT flags ch0/1/2 = bits 6/5/4; raster INT = bit 7 (cpcwiki). |
 
 What the CPU reads is not always what was written (GX4000, a photo of a table
 of both). A sprite's bytes 0-3 give X low, X high (2 bits), Y low, Y high (`00`
 or `FF`), and bytes 4-7 the same four again, not the magnification. The second
-byte of a colour has its upper nibble 0. `&6800-&6807` do not read back: the
-GX4000 gave bytes unrelated to those written, the Device gives 0. `&6808-&680F`
-with nothing connected give `3F 3F 3F 3F 3F 00 3F 00`. All of `&6C00-&6C0F`
+byte of a colour has its upper nibble 0. `&6800-&6807` do not read back, nor do
+the addresses with no register (`&5000-&5FFF`, `&6080-&63FF`, `&6440-&67FF`,
+`&6810-&6BFF`, `&6C10-&7FFF`): nothing drives the bus there, so the CPU gets the
+last byte of the instruction that reads (Arnold V specs). The Device does not know
+that byte and gives 0. `&6808-&680F` with nothing connected give `3F 3F 3F 3F 3F 00 3F 00`. All of `&6C00-&6C0F`
 give the DCSR. `asic_page_peek` still shows the bytes as written.
 
 **Reset.** The registers the Arnold V specs give a power-on reset go to 0: PRI
@@ -123,45 +116,35 @@ give the DCSR. `asic_page_peek` still shows the bytes as written.
 magnification, with the DMA enables and flags. The others are undefined there
 and keep what they held.
 
-## 3. The video half — the real work
+## 3. The video half
 
-**Status (increment B-1, implemented):** the 12-bit palette path and the
-per-beam sprite-compositing seam are live in `src/hw/video`
-(`video_attach_asic`, `render_char_plus`). When the ASIC is plugged the pixel
+The 12-bit palette and the sprites are drawn in `src/hw/video`
+(`video_attach_asic`, `render_cell_plus`). When the ASIC is plugged the pixel
 path composites the 16 hardware sprites per beam pixel and maps the winning
 index through the 32-entry 12-bit palette, with unprogrammed entries falling
-through to the classic ink colour (one palette RAM, `asic_set_palette`
-semantics). Sprite attributes + palette are latched once per scanline so
-mid-frame register changes act like a raster split. **Split screen (increment
-B-2, implemented):** the CRTC reads the split line and address from the ASIC
+through to the classic ink colour (one palette RAM). Sprite attributes + palette are latched once per scanline so
+mid-frame register changes act like a raster split. **Split screen:** the CRTC reads the split line and address from the ASIC
 at display end on each scanline. A match sets the base for the next line.
-The base then advances by R1 per row (matching the legacy
-`crtc.cpp` sl_count/next_addr behaviour). **Soft scroll (increment B-3,
-implemented):** the CRTC latches vertical scroll at scanline start.
+The base then advances by R1 per row. **Soft scroll:** the CRTC latches vertical scroll at scanline start.
 `advance_vscroll` tracks the difference between displayed and beam rows.
 `vscroll_fetch` applies it to the address and raster on the video bus
 (see [the CRTC device](crtc-device.md)). Horizontal scroll lives in the video
-Device (`render_char_plus` shifts the background pens right, pulling the reset
+Device (`render_cell_plus` shifts the background pens right, pulling the reset
 carry from a one-cell history at the left edge, leaving sprites unscrolled).
-This completes the Plus video half.
 
-Our current pixel path (video-device.md) goes byte → pen index → RGB in one
-pass: the video Device consumes the GA's `RamBus` fetches and maps pens
-through the GA's `ink[17]` (5-bit hardware colours) via `vid_hw_rgb`. The
-ASIC breaks three assumptions, and each maps to a concrete change:
+The classic pixel path (video-device.md) goes byte → pen index → RGB in one
+pass, through the GA's `ink[17]` (5-bit hardware colours) and `vid_hw_rgb`. With an
+ASIC plugged three things differ:
 
-- **12-bit palette.** The `ink` table of 5-bit indices becomes 32 entries of
+- **12-bit palette.** Instead of the 5-bit `ink` table there are 32 entries of
   12-bit RGB held in ASIC state. In Plus mode the video Device reads the
   palette from the ASIC Device (attach reference) instead of `vid_hw_rgb`.
-- **Sprites → a pixel-index compositing seam.** This is the one new internal
-  structure. The video Device's per-pixel emit must, in Plus mode, produce a
-  **background pixel index** first, then composite any sprite pixel covering
+- **Sprites → a pixel-index compositing seam.** In Plus mode the video Device's per-pixel emit produces a
+  **background pixel index** first, then composites any sprite pixel covering
   this beam position (16 sprites, per-axis magnification, transparency on
-  index 0, priority high-to-low), then map the winning index through the
-  12-bit palette. The oracle's `asic_draw_sprites` runs as a whole-frame
-  post-pass over the surface; the pin-level model composites per beam pixel
-  as the raster scans (so raster-split sprite tricks work). The seam is
-  internal to the video Device — no `VidBus` field is added.
+  index 0, priority high-to-low), then maps the winning index through the
+  12-bit palette. It does so per beam
+  pixel as the raster scans, so raster-split sprite tricks work.
 - **Split screen and soft scroll.** The last displayed character samples
   both registers (HCC = R1 − 1). The Fast tier stops its batch there.
   A later write first affects the next decision. For R1 = 0 the emulator
@@ -172,24 +155,21 @@ ASIC breaks three assumptions, and each maps to a concrete change:
 
 ## 4. DMA sound
 
-**Status (increment C, implemented):** live in `src/hw/asic` (`dma_service` +
-the `DmaPhase` FSM). Each byte of the list takes a request on `DmaBus` and
+It runs in `src/hw/asic` (`dma_service` and the `DmaPhase` FSM). Each byte of the list takes a request on `DmaBus` and
 a reply from the memory Device. It resolves the bank and commits any pending
 CPU write before reading the byte (memory-device.md §4b). The ASIC writes
 the PSG over `AyBus` (§1) without raising `cpu.busrq`. A
 GX4000 runs a timed loop at the same speed with the DMA playing or not (a
 test cartridge); taking the CPU's bus for the fetches cost it about 1.6% of
 its time (`FastTierMachine.PlusDmaTakesNoTimeFromTheCpu`). The fetch phases
-are kept as timing, so the DMA's interrupt lands where it did. Two deviations from the
-`src/asic.cpp` oracle, both toward real hardware: LOOP **decrements** the loop
-counter (the oracle omits it, near issue #40), so `REPEAT NNN` runs the block
+are kept as timing, so the DMA's interrupt lands where it did. LOOP
+**decrements** the loop counter, so `REPEAT NNN` runs the block
 NNN times (GX4000), and REPEAT remembers the
-instruction **after** it. The DMA INT flag is set + mirrored in the DCSR here;
-raising `cpu.irq` from it is increment D.
+instruction **after** it. An `INT` sets the channel's flag in the DCSR and raises
+`cpu.irq` (§5).
 
 Three channels, each a tiny 16-bit-instruction sequencer clocked once per
-scanline after the HSYNC leading edge (timed off `VidBus.hsync` edges —
-`asic_dma_cycle`). Per enabled, non-paused channel: fetch a 16-bit word from
+scanline after the HSYNC leading edge (timed off `VidBus`). Per enabled, non-paused channel: fetch a 16-bit word from
 RAM at the channel's source address (through the current RAM bank config),
 decode and execute — `LOAD R,DD` (write PSG register R), `PAUSE N`
 (× `prescaler+1`), `REPEAT NNN` / `LOOP`, `INT` (raise the channel's
@@ -202,7 +182,7 @@ its slot (§1's second-master rule). The CPU is never stalled.
 
 ## 5. Interrupts
 
-**Status (increment D, implemented):** live in `src/hw/asic` (`asic_irq`). At
+It runs in `src/hw/asic` (`asic_irq`). At
 each HSYNC rise the ASIC looks at `VidBus.raster` (the CRTC, which holds the
 counters, compares them with `pri_line`) and on a match asserts `cpu.irq`
 (wired-OR), so the interrupt comes as HSYNC begins on that line (measured on a GX4000:
@@ -211,9 +191,7 @@ interrupt-acknowledge cycle (`m1`+`iorq`) the ASIC drives `cpu.data` with
 `int_vector` — the Z80 already latches that as the IM2 vector low byte — and
 clears its sources. The Gate Array defers its fixed 52-line interrupt to the
 ASIC whenever PRI is active (`ga_attach_asic` + `asic_vid_pri_active`), so the
-two never double-fire. This closes the last functional gap; the `src/asic.cpp`
-oracle is now fully superseded (ledger §1 delete).
-
+two never double-fire.
 
 - **Programmable raster (PRI):** the ASIC takes the match off
   `VidBus` and asserts `cpu.irq` at the HSYNC rise of the `pri_line` (&6800)
@@ -229,8 +207,7 @@ oracle is now fully superseded (ledger §1 delete).
   channel's DCSR flag.
 - **IM2 vector:** on the interrupt-acknowledge cycle (`m1`+`iorq`), the ASIC
   drives `cpu.data` with `interrupt_vector` so the Z80 in IM2 dispatches
-  through the vector table. (The oracle leaves this unimplemented,
-  `asic.cpp:384-389` — this spec specifies it.)
+  through the vector table.
 
 ## 6. Board composition and media
 
@@ -253,19 +230,13 @@ Device state (serialized): lock FSM + position, the register page contents
 (sprites, palette, config, scroll, split, PRI, vector), the three DMA
 channels (source/loop address, prescaler, enabled, paused, loop counter,
 interrupt), interrupt vector. Live wiring (never serialized): the cartridge
-ROM image. Host-fed (like the RTCs / mouse): the analogue joystick inputs at
-`&6808`. Host API sketch: `asic_state_size/init/peek`, `asic_attach_cpr`,
-`asic_set_analogue(dev, axis, value)`; `Sf2Regs`-style `AsicRegs { locked,
-raster_line, dma_active }`.
+ROM image. The host API is `src/hw/asic.h`.
 
-## 8. Open questions (resolve during implementation)
+## 8. Open questions
 
-- The exact I/O port carrying the unlock knock (assumed `&BCxx` CRTC
-  register-select — confirm against the `asic_poke_lock_sequence` caller).
 - The precise value read on a physical Plus when a Port A input strobe
   overlaps a DMA write. The model holds the preceding input (§1).
-- Sprite/border geometry edge cases the oracle marks TODO (`asic.cpp:470` —
-  border width vs CRTC R1/R2/R6); pin them against real Plus output.
+- Sprite and border geometry for unusual CRTC R1/R2/R6; not measured.
 
 ## Batch contract (RunTier::Fast)
 
@@ -273,8 +244,7 @@ raster_line, dma_active }`.
   at each HSYNC rise, the split screen consumes the frame_line events; the
   PRI contributes to the scheduler's
   `next_irq_at` horizon (wired-OR with the GA — the scheduler owns the OR).
-- **DMA sound**: executed as ONE burst per HSYNC event (the documented
-  model, §4, and the legacy oracle's behavior): fetch/decode/execute the
+- **DMA sound**: executed as ONE burst per HSYNC event (§4): fetch/decode/execute the
   channels' instructions for that scanline, forwarding PSG register LOADs as
   AY events (catch the PSG up first). PAUSE/REPEAT counters are exact
   per-scanline arithmetic. The burst takes no CPU time.
@@ -288,7 +258,7 @@ raster_line, dma_active }`.
   DMA pause counters are exact per-scanline math; class (d) — /RAMDIS keys
   on the page state at the event, one truth shared with the memory seam.
 
-Implementation (F7): the register page, PRI, split/scroll, palette, sprites
+Implementation: the register page, PRI, split/scroll, palette, sprites
 and the unlock knock run under RunTier::Fast as events — `asic_fast_io_write`
 (knock/classic-palette/RMR2, asic_tick's three iorq-write arms),
 `asic_fast_mem_read/write` (the &4000-&7FFF overlay: one decode per access,

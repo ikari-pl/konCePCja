@@ -212,11 +212,12 @@ bool flux_file_can_be_rewritten(const std::vector<uint8_t>& file,
 
 // Whether a track that counts as written held flux in the dump but has no
 // sectors: it is encoded from its sectors, so it would come out empty.
-bool loses_a_track(const Device* fdc, const uint8_t* dsk, size_t dsk_len) {
+bool loses_a_track(const Device* fdc, uint8_t unit, const uint8_t* dsk,
+                   size_t dsk_len) {
   int tracks = 0;
-  const bool* written = fdc_media_track_dirty(fdc, tracks);
+  const bool* written = fdc_media_track_dirty(fdc, tracks, unit);
   size_t scp_len = 0;
-  const uint8_t* scp = fdc_media_flux_scp(fdc, scp_len);
+  const uint8_t* scp = fdc_media_flux_scp(fdc, scp_len, unit);
   if (written == nullptr || scp == nullptr) return false;
   const std::vector<DskTrack> image = dsk_tracks(dsk, dsk_len);
   for (int t = 0; t < tracks; ++t) {
@@ -307,14 +308,14 @@ bool disc_same_file(const std::string& a, const std::string& b) {
 
 bool disc_flux_image(const Device* fdc, DiscToSave& disc) {
   size_t dsk_len = 0;
-  const uint8_t* dsk = fdc_media_image_unit(fdc, 0, dsk_len);
+  const uint8_t* dsk = fdc_media_image_unit(fdc, disc.unit, dsk_len);
   if (dsk == nullptr || dsk_len == 0) return false;
   const std::string ext =
       lower_extension(disc.entry.empty() ? disc.path : disc.entry);
   disc.ext = ext == ".hfe" ? ".hfe" : ".scp";
   std::string err;
   disc.bytes = flux_save_bytes_dev(
-      fdc, 0, ext == ".hfe" ? SaveFormat::Hfe : SaveFormat::Scp, err);
+      fdc, disc.unit, ext == ".hfe" ? SaveFormat::Hfe : SaveFormat::Scp, err);
   if (disc.bytes.empty() ||
       !reads_back_as(disc.bytes, disc.ext, dsk, dsk_len)) {
     disc.bytes.assign(dsk, dsk + dsk_len);
@@ -323,7 +324,7 @@ bool disc_flux_image(const Device* fdc, DiscToSave& disc) {
     return true;
   }
   int tracks = 0;
-  const bool* written = fdc_media_track_dirty(fdc, tracks);
+  const bool* written = fdc_media_track_dirty(fdc, tracks, disc.unit);
   const bool every_track =
       written != nullptr &&
       std::all_of(written, written + tracks, [](bool w) { return w; });
@@ -331,7 +332,7 @@ bool disc_flux_image(const Device* fdc, DiscToSave& disc) {
   disc.fits_its_file = disc.entry.empty() && !disc.path.empty() &&
                        disc_read_file(disc.path, old) &&
                        flux_file_can_be_rewritten(old, ext, every_track) &&
-                       !loses_a_track(fdc, dsk, dsk_len);
+                       !loses_a_track(fdc, disc.unit, dsk, dsk_len);
   return true;
 }
 

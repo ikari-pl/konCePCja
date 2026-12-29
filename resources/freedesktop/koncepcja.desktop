@@ -11,4 +11,4 @@ Icon=koncepcja
 Exec=koncepcja %f
 Terminal=false
 Categories=Game;Emulator;
-MimeType=application/x-cpc-disk-image;application/x-cpc-tape-image;
+MimeType=application/x-cpc-disk-image;application/x-hfe-floppy-image;application/x-cpc-tape-image;application/x-cpc-snapshot;application/x-cpc-cartridge;

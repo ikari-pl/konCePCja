@@ -59,4 +59,4 @@ Device heap- and callback-free, the host feeds wall-clock time via
 it once per frame); the FSM latches the CURRENT value on match.
 Serialized: FSM state, shift register, bit index, snapshot, plugged.
 `SmartwatchRegs { plugged, state, bit_index }` via peek. Reset clears the
-FSM (the golden master's smartwatch_reset); plugged persists.
+FSM; plugged persists.

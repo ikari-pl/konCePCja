@@ -53,8 +53,8 @@ jobs:
       DEBIAN_FRONTEND: noninteractive
       # The packages of a vX.Y.Z release carry the updater (the notice that
       # a newer release is out); debian/rules and the AppImage script's
-      # `make` pass this through. Empty for a pull request, a manual run and
-      # the rolling `latest` tag: those packages have no updater.
+      # `make` pass this through. Empty for a pull request and a manual run:
+      # those packages have no updater.
       KONCPC_RELEASE_BUILD: ${{ (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')) && '1' || '' }}
     steps:
       # git first: without it actions/checkout falls back to a tarball of the
@@ -64,7 +64,7 @@ jobs:
           apt-get -o Acquire::Retries=5 update -qq
           apt-get -o Acquire::Retries=5 install -y -qq --no-install-recommends \
             git ca-certificates curl file build-essential debhelper devscripts \
-            equivs fakeroot lintian
+            equivs fakeroot lintian zsync
       - uses: actions/checkout@v4
         with:
           submodules: false
@@ -151,10 +151,14 @@ jobs:
           version=$(sed -n 's/.*"\."[[:space:]]*:[[:space:]]*"\([0-9][^"]*\)".*/\1/p' .release-please-manifest.json)
           test -n "$version"
           ls -l pkg
-          # Each artifact holds exactly one package; pass it explicitly so a
-          # second file cannot shift into the version argument.
-          files=(pkg/*)
-          [ ${#files[@]} -eq 1 ] || { echo "expected one package in pkg/, got: ${files[*]}" >&2; exit 1; }
+          # An AppImage travels with its zsync control file.
+          if [ "${{ matrix.package }}" = appimage ]; then
+            files=(pkg/*.AppImage)
+            test -s "${files[0]}.zsync"
+          else
+            files=(pkg/*.deb)
+          fi
+          [ "${#files[@]}" -eq 1 ] && [ -f "${files[0]}" ] || exit 1
           # Artifacts do not keep the executable bit; the script restores it.
           bash test/integrated/linux_package_smoke.sh "${files[0]}" "$version"
 
@@ -186,6 +190,8 @@ jobs:
             pkg/koncepcja_${{ steps.v.outputs.version }}-1_amd64.deb
             pkg/koncepcja_${{ steps.v.outputs.version }}-1_arm64.deb
             pkg/konCePCja-${{ steps.v.outputs.version }}-x86_64.AppImage
+            pkg/konCePCja-${{ steps.v.outputs.version }}-x86_64.AppImage.zsync
             pkg/konCePCja-${{ steps.v.outputs.version }}-aarch64.AppImage
+            pkg/konCePCja-${{ steps.v.outputs.version }}-aarch64.AppImage.zsync
           fail_on_unmatched_files: true
           token: ${{ secrets.GITHUB_TOKEN }}

@@ -1,4 +1,4 @@
-// Tests for the SDL3 GPU scaffolding (Phase 2 of P1.2b).
+// Tests for the SDL3 GPU device.
 //
 // These tests exercise the GpuState lifecycle: device creation, window claim,
 // sampler/texture/transfer-buffer creation, and orderly shutdown.

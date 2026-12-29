@@ -14,6 +14,7 @@
 
 #include "autotype.h"
 #include "cpc_key_tables.h"
+#include "drive_status.h"
 #include "errors.h"
 #include "headless_imgui.h"
 #include "host_state.h"
@@ -26,11 +27,15 @@
 #include "keyboard.h"
 #include "koncepcja.h"
 #include "media_open.h"
+#include "slotshandler.h"
 #include "startup_manifest.h"
 #include "stuck_z80_thread.h"
+#include "subcycle_bridge.h"
 #include "vkeyboard_keys.h"
 
 extern t_CPC CPC;
+extern t_drive driveA;
+extern t_drive driveB;
 
 namespace {
 
@@ -89,14 +94,14 @@ class UiShell : public ::testing::Test {
   // The F1 menu in Save mode with every slot taken, slot 1 clicked.
   void ask_to_overwrite_slot_1(HeadlessImGui& gui,
                                const std::function<void()>& draw) {
+    for (int i = 1; i <= 8; ++i) {
+      std::ofstream(state_file(i)) << "mine";
+    }
     imgui_state.show_menu = true;
     imgui_state.menu_just_opened = true;
     gui.settled_frames(draw);
     ASSERT_TRUE(hover(gui, draw, "konCePCja", "Save"));
     click(gui, draw);
-    for (int i = 1; i <= 8; ++i) {
-      std::ofstream(state_file(i)) << "mine";
-    }
     ASSERT_TRUE(hover(gui, draw, "konCePCja", "##slot1"));
     click(gui, draw);
     ASSERT_TRUE(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup));
@@ -280,6 +285,22 @@ TEST_F(UiShell, SavingOverAStateAsksFirst) {
   expect_states_untouched();
 }
 
+// The slot files are looked up when the menu opens, not in every frame: with
+// a slow snapshot folder the menu would stutter.
+TEST_F(UiShell, TheMenuReadsTheStateSlotsWhenItOpens) {
+  HeadlessImGui gui;
+  auto draw = [] { imgui_render_menu(); };
+  imgui_state.show_menu = true;
+  imgui_state.menu_just_opened = true;
+  int const empty = gui.settled_frames(draw);
+  for (int i = 1; i <= 8; ++i) {
+    std::ofstream(state_file(i)) << "mine";
+  }
+  EXPECT_EQ(empty, gui.settled_frames(draw)) << "looked at the disk again";
+  imgui_state.menu_just_opened = true;
+  EXPECT_LT(empty, gui.settled_frames(draw)) << "missed the new states";
+}
+
 TEST_F(UiShell, EscapeOnTheOverwriteQuestionClosesOnlyTheQuestion) {
   HeadlessImGui gui;
   auto draw = [] { imgui_render_menu(); };
@@ -423,6 +444,26 @@ TEST(HeldModifiers, StayDownUntilTheyAreLetGo) {
   EXPECT_EQ(MOD_CPC_CTRL, held);
 }
 
+// The drives come first: the hint at the right edge gives way in a narrow
+// window.
+TEST_F(UiShell, TheLoadHintDoesNotCoverTheDrives) {
+  // The hint is for a machine with nothing in it, whatever ran before.
+  dsk_eject(&driveA);
+  dsk_eject(&driveB);
+  subcycle_bridge_apply_pending_media();
+  tape_eject();
+  media_note(MediaSlot::Cartridge, false, "");
+  ASSERT_FALSE(drive_medium(0).present);
+  ASSERT_FALSE(drive_medium(1).present);
+  ASSERT_FALSE(media_state(MediaSlot::Tape).present);
+  auto const vertices = [](float width) {
+    HeadlessImGui gui;
+    ImGui::GetIO().DisplaySize = ImVec2(width, 1000.0f);
+    return gui.settled_frames([] { imgui_render_statusbar(); });
+  };
+  EXPECT_LT(vertices(520.0f) + 100, vertices(1600.0f));
+}
+
 TEST_F(UiShell, TheVirtualKeyboardGrowsWithTheDpiScale) {
   auto width = [](float scale) {
     HeadlessImGui gui;
@@ -474,10 +515,12 @@ TEST_F(UiShell, ControlsStandOutFromWhatIsBehindThem) {
   ImGuiStyle const& style = ImGui::GetStyle();
   ImVec4 const& window = style.Colors[ImGuiCol_WindowBg];
   ImVec4 const& frame = style.Colors[ImGuiCol_FrameBg];
-  // 3:1 for the parts of a control, 4.5:1 for text (WCAG 2.1 AA).
+  // 3:1 for marks and sliders, 4.5:1 for text (WCAG 2.1 AA).
   EXPECT_GE(contrast(style.Colors[ImGuiCol_CheckMark], frame), 3.0f);
   EXPECT_GE(contrast(style.Colors[ImGuiCol_SliderGrab], frame), 3.0f);
   EXPECT_GE(style.FrameBorderSize, 1.0f);
-  EXPECT_GE(contrast(style.Colors[ImGuiCol_Border], window), 3.0f);
+  // Visible, but softer than the controls: it also draws every window's edge.
+  EXPECT_GE(contrast(style.Colors[ImGuiCol_Border], window), 1.75f);
+  EXPECT_LE(contrast(style.Colors[ImGuiCol_Border], window), 2.5f);
   EXPECT_GE(contrast(style.Colors[ImGuiCol_TextDisabled], window), 4.5f);
 }

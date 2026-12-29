@@ -5,6 +5,8 @@
 #include <cstring>
 #include <string>
 
+#include "log.h"
+#include "recording_file.h"
 #include "z80_view.h"
 
 TraceRecorder g_trace;
@@ -99,7 +101,8 @@ void TraceRecorder::snapshot(std::vector<TraceEntry>& out) const {
 
 bool TraceRecorder::write_entries(const std::vector<TraceEntry>& entries,
                                   const std::string& path) {
-  FILE* f = fopen(path.c_str(), "w");
+  RecordingFile out;
+  FILE* f = out.open(path);
   if (!f) return false;
   char line[128];
   for (const auto& e : entries) {
@@ -109,7 +112,13 @@ bool TraceRecorder::write_entries(const std::vector<TraceEntry>& entries,
   // A full disk shows in the stream's error flag, or only when the close
   // writes the last buffer out.
   bool const failed = ferror(f) != 0;
-  return fclose(f) == 0 && !failed;
+  if (fclose(f) != 0 || failed) {
+    out.discard();
+    return false;
+  }
+  std::string const kept = out.commit();
+  if (!kept.empty()) LOG_ERROR("Trace: " << kept);
+  return kept.empty();
 }
 
 bool TraceRecorder::dump(const std::string& path) const {

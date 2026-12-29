@@ -46,18 +46,21 @@ DriveMedium drive_medium_from(const FluxSaveCaps& caps, unsigned sector_tracks,
 DriveMedium drive_medium(int unit) {
   const t_drive& d = (unit & 1) != 0 ? driveB : driveA;
   int ntracks = 0;
-  if ((unit & 1) == 0) {  // flux is drive-A-only
-    if (const Device* fdc = subcycle_bridge_fdc()) {
-      fdc_media_track_dirty(fdc, ntracks);
+  if (const Device* fdc = subcycle_bridge_fdc()) {
+    if (!drive_takes_image(unit)) {
+      DriveMedium external;
+      external.present = fdc_media_present_unit(fdc, unit) != 0;
+      return external;
     }
+    fdc_media_track_dirty(fdc, ntracks, unit & 1);
   }
   return drive_medium_from(flux_save_caps(unit), d.tracks, d.sides, ntracks);
 }
 
 std::string emulator_status_summary() {
   std::ostringstream oss;
-  oss << "paused=" << (CPC.paused ? 1 : 0) << " model=" << CPC.model
-      << " speed=" << CPC.speed;
+  oss << "paused=" << (cpc_announced_stopped() ? 1 : 0)
+      << " model=" << CPC.model << " speed=" << CPC.speed;
   return oss.str();
 }
 
@@ -71,6 +74,10 @@ DriveViews drive_views() {
     v.track = d.current_track;
     v.side = d.current_side;
     v.write_protected = d.write_protected;
+    if (!drive_takes_image(unit)) {
+      const auto* fdc = subcycle_bridge_fdc();
+      v.write_protected = !fdc || !fdc_media_writable_unit(fdc, unit);
+    }
     v.altered = d.altered;
   }
   return views;

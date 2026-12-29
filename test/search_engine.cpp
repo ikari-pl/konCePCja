@@ -75,13 +75,43 @@ TEST(SearchEngineText, QuestionMarkMatchesSingleChar) {
   EXPECT_EQ(results[0].address, 0);
 }
 
-// --- ASM search tests (stub - ASM mode handled by IPC server) ---
+// --- Instruction search ---
 
-TEST(SearchEngineAsm, AsmModeReturnsEmptyFromGenericSearch) {
-  // ASM mode requires z80 disassembly; the generic search_memory returns empty
-  auto m = mem({0x3E, 0x00, 0xC9});
-  auto results = search_memory(m.data(), m.size(), "ld a,#00", SearchMode::ASM);
-  EXPECT_TRUE(results.empty());  // ASM is handled by IPC server directly
+// Three instructions, then a NOP in every other byte.
+InstructionText instruction_at(uint16_t addr) {
+  if (addr == 0) return {"ld a,($4000)", 3};
+  if (addr == 3) return {"jp nz,$1234", 3};
+  if (addr == 6) return {"ret", 1};
+  return {"nop", 1};
+}
+
+std::vector<uint16_t> find_instructions(const std::string& pattern) {
+  std::vector<uint16_t> found;
+  for (auto const& r : search_instructions(instruction_at, pattern, 8))
+    found.push_back(r.address);
+  return found;
+}
+
+TEST(SearchInstructions, MatchesTheWholeTextWithWildcards) {
+  using Found = std::vector<uint16_t>;
+  EXPECT_EQ((Found{6}), find_instructions("RET"));
+  EXPECT_EQ((Found{0}), find_instructions("ld a,*"));
+  EXPECT_EQ((Found{3}), find_instructions("j? *,$1234"));
+  EXPECT_EQ((Found{3}), find_instructions("*n?*34*"));
+  EXPECT_EQ((Found{0, 3}), find_instructions("*$*"));
+  EXPECT_EQ((Found{}), find_instructions("re"));
+  EXPECT_EQ((Found{}), find_instructions("ret?"));
+  EXPECT_EQ((Found{}), find_instructions(""));
+  auto const r = search_instructions(instruction_at, "jp*");
+  ASSERT_EQ(1u, r.size());
+  EXPECT_EQ("jp nz,$1234", r[0].context);
+}
+
+TEST(SearchInstructions, StopsAtTheLimitAndAtTheEndOfMemory) {
+  EXPECT_EQ(8u, find_instructions("nop").size());
+  auto const all = search_instructions(instruction_at, "nop", 0x10000);
+  EXPECT_EQ(0x10000u - 7, all.size());
+  EXPECT_EQ(0xFFFF, all.back().address);
 }
 
 // --- Edge cases ---

@@ -6,9 +6,11 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -52,10 +54,6 @@ inline constexpr double FRAME_PERIOD_MS = 20.0;
 inline constexpr int CYCLE_COUNT_INIT =
     static_cast<int>(CPC_BASE_FREQUENCY_MHZ * FRAME_PERIOD_MS * 1000);
 
-inline constexpr int CPC_SCR_WIDTH = 1024;  // max width
-inline constexpr int CPC_SCR_HEIGHT = 312;  // max height
-// display width for window sizing: (4+40+4) * 8
-inline constexpr int CPC_VISIBLE_SCR_WIDTH = 384;
 // native render width: (4+40+4) * 16 (Mode 2 pixel-accurate)
 inline constexpr int CPC_RENDER_WIDTH = 768;
 inline constexpr int CPC_VISIBLE_SCR_HEIGHT = 270;
@@ -64,18 +62,6 @@ inline constexpr int CPC_VISIBLE_SCR_HEIGHT = 270;
 inline constexpr int MIN_SPEED_SETTING = 1;
 inline constexpr int MAX_SPEED_SETTING = 32;
 inline constexpr int DEF_SPEED_SETTING = 4;
-
-inline constexpr int ICN_DISK_WIDTH = 14;
-inline constexpr int ICN_DISK_HEIGHT = 16;
-inline constexpr int ICN_TAPE_WIDTH = 18;
-inline constexpr int ICN_TAPE_HEIGHT = 13;
-
-inline constexpr int VOC_THRESHOLD = 128;
-
-// Multiface 2 flags
-inline constexpr int MF2_ACTIVE = 1;
-inline constexpr int MF2_RUNNING = 2;
-inline constexpr int MF2_INVISIBLE = 4;
 
 // TODO: Tune threshold based on different joysticks or make it configurable ?
 inline constexpr int JOYSTICK_AXIS_THRESHOLD = 16384;
@@ -300,14 +286,11 @@ class t_CPC {
   // that Cancel in Settings puts it back together with scr_style.
   koncpc::VideoStyleFallback style_fallback;
   unsigned int scr_scale = 0;
-  unsigned int scr_oglfilter = 0;
   unsigned int scr_oglscanlines = 0;
   unsigned int scr_scanlines = 0;
-  unsigned int scr_led = 0;
   unsigned int scr_fps = 0;
   unsigned int scr_tube = 0;
   unsigned int scr_intensity = 0;
-  unsigned int scr_remanency = 0;
   unsigned int scr_window = 0;
   // Last window size in window coordinates; 0 = derive from scr_scale.
   unsigned int win_w = 0;
@@ -328,10 +311,7 @@ class t_CPC {
   unsigned int scr_line_offs = 0;
   unsigned int scr_green_mode = 0;
   unsigned int scr_green_blue_percent = 0;
-  bool scr_is_ogl = false;
-
-  int devtools_scale = 0;
-  unsigned int devtools_max_stack_size = 0;
+  unsigned int ui_text_size = 100;  // percent, kTextSizes (imgui_ui_testable.h)
 
   enum class WorkspaceLayoutMode : std::uint8_t { Classic = 0, Docked = 1 };
   enum class ScreenScale : std::uint8_t { Fit = 0, X1 = 1, X2 = 2, X3 = 3 };
@@ -345,6 +325,8 @@ class t_CPC {
   unsigned int snd_bits = 0;
   unsigned int snd_stereo = 0;
   unsigned int snd_volume = 0;
+  unsigned int snd_stereo_width = 100;  // percent, 0 = mono
+  unsigned int snd_channel_b = 100;     // percent on each side, 50-100
   unsigned int snd_pp_device = 0;
   unsigned int snd_buffersize = 0;
   union {
@@ -361,8 +343,6 @@ class t_CPC {
   unsigned int host_chords = 0;
 
   t_DeviceConfig devices;
-
-  unsigned int max_tracksize = 0;
 
   std::string dsk_path;
   std::string tape_path;
@@ -423,63 +403,24 @@ inline void cpc_force_board_audio_format(t_CPC& cpc) {
 }
 
 struct t_CRTC {
-  unsigned int requested_addr;
-  unsigned int next_addr;
   unsigned int addr;
-  unsigned int next_address;
-  unsigned int scr_base;
   unsigned int char_count;
   unsigned int line_count;
   unsigned int raster_count;
-  unsigned int hsw;
   unsigned int hsw_count;
-  unsigned int vsw;
   unsigned int vsw_count;
-  unsigned int flag_hadhsync;
-  unsigned int flag_inmonhsync;
-  unsigned int flag_invsync;
-  unsigned int flag_invta;
-  unsigned int flag_newscan;
-  unsigned int flag_reschar;
-  unsigned int flag_resframe;
-  unsigned int flag_resnext;
-  unsigned int flag_resscan;
-  unsigned int flag_resvsync;
-  unsigned int flag_startvta;
-  unsigned int last_hend;
   unsigned int reg5;
-  unsigned int r7match;
-  unsigned int r9match;
-  unsigned int hstart;
-  unsigned int hend;
-  void (*CharInstMR)();
-  void (*CharInstSL)();
   unsigned char reg_select;
   unsigned char registers[18];
   unsigned char crtc_type;  // 0=HD6845S, 1=UM6845R, 2=MC6845, 3=AMS40489
-  // 6128+ split screen support
-  unsigned int split_addr;
-  unsigned char split_sl;
   unsigned int sl_count;
   unsigned char interrupt_sl;
 };
 
 struct t_FDC {
-  int timeout;
   int motor;
-  int led;
   int flags;
   int phase;
-  int byte_count;
-  int buffer_count;
-  int cmd_length;
-  int res_length;
-  int cmd_direction;
-  void (*cmd_handler)();
-  unsigned char* buffer_ptr;
-  unsigned char* buffer_endptr;
-  unsigned char command[12];
-  unsigned char result[8];
 };
 
 struct t_GateArray {
@@ -495,28 +436,10 @@ struct t_GateArray {
   unsigned int scr_mode;
   unsigned char pen;
   unsigned char ink_values[17];
-  unsigned int palette[34];
-  unsigned int dark_palette[34];
   unsigned char sl_count;
-  unsigned char int_delay;
-};
-
-struct t_PPI {
-  unsigned char control;
-  unsigned char portA;
-  unsigned char portB;
-  unsigned char portC;
 };
 
 struct t_PSG {
-  union {
-    struct {
-      unsigned int low;
-      unsigned int high;
-    };
-    int64_t both;
-  } cycle_count;
-  unsigned int buffer_full;
   unsigned char control;
   unsigned char reg_select;
   union {
@@ -542,9 +465,6 @@ struct t_PSG {
       unsigned char _envtype, _porta, portb;
     } ATTR_PACKED PACK_END;
   } RegisterAY;
-  int AmplitudeEnv;
-  bool FirstPeriod;
-  void (*Synthesizer)();
 };
 
 // Audio oscilloscope capture — per-channel levels sampled by the PSG mixer
@@ -564,12 +484,6 @@ struct PsgScopeCapture {
   }
 };
 extern PsgScopeCapture g_psg_scope;
-
-struct t_VDU {
-  int scanline;
-  unsigned int flag_drawing;
-  unsigned int frame_completed;
-};
 
 using t_MemBankConfig = std::array<std::array<byte*, 4>, 8>;
 
@@ -654,12 +568,6 @@ bool driveAltered();
 // What the quit dialog asks about: driveAltered(), or a Symbiface II IDE
 // image with unsaved writes (beads-nfz8). The other prompts use driveAltered().
 bool quitLosesWrites();
-
-// True once koncpc_main() has read the configuration file into CPC.  Guards
-// every write-back of the real config, so a process that never loaded it --
-// the unit-test binary, or a shutdown before startup finished -- leaves the
-// user file untouched.
-bool koncpc_config_loaded();
 
 // Snapshot CPC.printer / CPC.scr_window as the user's deliberate intent.
 // Call after Options▸Save (and any other path that intentionally persists
@@ -879,6 +787,8 @@ class CpcPauseLease {
   explicit CpcPauseLease(
       CpcPauseLeaseMode mode = CpcPauseLeaseMode::WaitImmediately,
       int idle_timeout_ms = -1);  // -1: cpc_idle_timeout_ms()
+  // A lease left by an exception puts the run state back, like
+  // restore_run_state(). One dropped in any other way does not.
   ~CpcPauseLease();
   CpcPauseLease(const CpcPauseLease&) = delete;
   CpcPauseLease& operator=(const CpcPauseLease&) = delete;
@@ -953,6 +863,7 @@ class CpcPauseLease {
   bool owns_ = false;  // counted in the machine's holder (claim_machine())
   uint64_t hold_id_ = 0;
   int idle_timeout_ms_ = -1;
+  int exceptions_ = std::uncaught_exceptions();  // in flight when it was taken
 };
 
 // Puts the keyboard table and character set of `keyboard` (CPC.keyboard) into
@@ -1084,12 +995,31 @@ BinLoadResult bin_load(const std::string& filename, const size_t offset);
 // file could not be written, else why the copy was refused (kNotPresent with
 // no machine, kBusy, kShuttingDown).
 kcpc::Status dumpScreenTo(const std::string& path);
-void dumpScreen();
+// The same to a timestamped file in the screenshot directory, and a message on
+// the screen. kInternal also when no directory can be written.
+kcpc::Status dumpScreen();
 // Save an RGB24 frame (768x272, packed) to `path` the way dumpScreenTo()
 // does. kOk, or kInternal when the file could not be written.
 kcpc::Status koncpc_save_frame_png(const std::vector<uint8_t>& rgb24,
                                    const std::string& path);
 int emulator_init();
+// Frees what emulator_init() set up. The board must be stopped.
+void emulator_shutdown();
+
+// The settings a machine is built with, and that take a rebuild to change.
+// CPC and g_m4board hold what the next build will use, which a client's
+// `config set` changes long before one.
+struct MachineBuild {
+  unsigned int model = 0;
+  unsigned int ram_size = 0;  // KB; 0 = no machine, which no setting equals
+  unsigned int keyboard = 0;
+  bool m4_enabled = false;
+};
+// Those of the machine there is, noted by each successful build. A rebuild that
+// failed left none: ram_size is 0, the rest is the last machine's. Whoever asks
+// whether settings need a rebuild compares them with this. Any thread.
+MachineBuild cpc_machine_build();
+void cpc_note_machine_build(const MachineBuild& build);
 
 // Rebuild the emulated machine safely, and report whether it worked.
 //
@@ -1128,8 +1058,6 @@ int video_set_palette();
 // intensity, as the settings say.
 struct PresentParams;
 PresentParams koncpc_present_params();
-void video_update_palette_entry(int index, uint8_t r, uint8_t g, uint8_t b);
-void init_joystick_emulation();
 // Re-read CPC.kbd_layout into the live host→CPC key map (Settings ▸ Input).
 void koncpc_reload_host_keymap();
 // The scr_window value (1 = windowed, 0 = fullscreen) a Fullscreen toggle
@@ -1225,15 +1153,16 @@ bool autotype_waitbreak_in_flight();
 //  - $HOME/.koncepcja.cfg
 //  - /etc/koncepcja.cfg
 std::string getConfigurationFilename(bool forWrite = false);
-// The file a save of `path` writes. On macOS, a config read from the running
-// app bundle (Contents/Resources) is written to the profile config instead
-// (config_location.h): the first such call copies the bundle file there, and
-// from then on koncpc_config_file() names the profile file. Elsewhere, and
-// when the copy fails, `path` itself. Main thread.
+// The file a save of `path` writes: the one named with -c, when there is one
+// (made from `path` when it does not exist yet). On macOS, a config read from
+// the running app bundle (Contents/Resources) is written to the profile config
+// instead (config_location.h): the first such call copies the bundle file
+// there, and from then on koncpc_config_file() names the profile file.
+// Elsewhere, and when the copy fails, `path` itself. Main thread.
 std::string koncpc_config_write_path(const std::string& path);
 // The file a save of `path` will write, as koncpc_config_write_path() decides
 // it, without copying anything or changing koncpc_config_file(). Any thread
-// (it reads only binPath and the environment).
+// (it reads only binPath, the command line and the environment).
 std::string koncpc_config_save_target(const std::string& path);
 // The config file the sidecars (imgui.ini, layouts/) sit next to: the one
 // getConfigurationFilename() finds, or on macOS the profile config when that
@@ -1280,7 +1209,14 @@ void unload_expansion_rom(int slot);
 void loadConfiguration(t_CPC& CPC, const std::string& configFilename);
 // Write CPC (including CPC.devices) back to the file, as is: the serializer.
 // Runtime saves go through koncpc_save_live_configuration().
-bool saveConfiguration(t_CPC& CPC, const std::string& configFilename);
+// `intent`, when set, is written instead of the live printer and scr_window,
+// which hold what the session runs with rather than what the user asked for.
+struct ConfigIntent {
+  unsigned int printer;
+  unsigned int scr_window;
+};
+bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
+                       const ConfigIntent* intent = nullptr);
 // CPC.devices -> the device globals (enables, Silicon Disc init, IDE images,
 // serial backend). Startup runs it once after loadConfiguration().
 void apply_device_config(const t_CPC& CPC);
@@ -1291,7 +1227,8 @@ void capture_device_config(t_CPC& CPC);
 // when set, is written instead of the live serial config (Options "save without
 // restart").
 bool koncpc_save_live_configuration(
-    const std::string& path, const SerialConfig* serial_override = nullptr);
+    const std::string& path, const SerialConfig* serial_override = nullptr,
+    const ConfigIntent* intent = nullptr);
 
 void set_cursor_visibility(bool show);
 

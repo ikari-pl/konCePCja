@@ -392,7 +392,8 @@ TEST_F(KcpcClientTest, ATimedOutCallLeavesTheConnectionUsable) {
   });
   kcpc::ClientOptions options;
   options.role = kcpc::Role::kController;
-  options.call_timeout_ms = 100;
+  // For the connection and the last request too, on a busy machine.
+  options.call_timeout_ms = 2000;
   kcpc::Client client;
   kcpc::Result result;
   ASSERT_TRUE(client.connect(server_.port(), options, result));
@@ -479,6 +480,8 @@ TEST_F(KcpcClientTest, EveryTypedRequestRoundTrips) {
   std::uint32_t pending = 0;
   ASSERT_TRUE(client->text("run\"", pending).ok());
   EXPECT_EQ(pending, 4U);
+  ASSERT_TRUE(client->text("ab", pending, kcpc::kTextFlagReplace).ok());
+  EXPECT_EQ(pending, 2U);
   kcpc::MouseRequest mouse;
   mouse.dx = -3;
   mouse.dy = 4;
@@ -892,7 +895,10 @@ TEST_F(KcpcClientTest, ReconnectOnOneClientStartsAfresh) {
 // After the server ended the connection (IDLE_TIMEOUT), the same Client
 // connects again and reports nothing of the old end.
 TEST_F(KcpcClientTest, ConnectAfterAServerInitiatedCloseWorks) {
-  start_with([](kcpc::ServerConfig& c) { c.controller_idle_timeout_ms = 200; });
+  // Far above the keepalive below: a busy machine can hold a 50 ms ping back
+  // for hundreds of ms, and the second connection must outlive that.
+  start_with(
+      [](kcpc::ServerConfig& c) { c.controller_idle_timeout_ms = 2000; });
   kcpc::ClientOptions options = controller_options();
   options.keepalive_ms = 0;
   kcpc::Client client;

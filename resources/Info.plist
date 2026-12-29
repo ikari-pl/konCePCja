@@ -14,8 +14,6 @@
   <string>6.0</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
-  <key>CFBundleSignature</key>
-  <string>CAPRICE#</string>
   <key>CFBundleVersion</key>
   <string>1.0</string>
 </dict>

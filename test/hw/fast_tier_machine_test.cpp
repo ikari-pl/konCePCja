@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <vector>
 
 #include "hw/asic.h"
@@ -79,6 +80,92 @@ void tap_both(Twin& fast, Twin& wake, uint8_t code, int* frame_no) {
 }
 
 }  // namespace
+
+// Memory full of DD never ends an instruction. The frame must still end, and as
+// the per-cycle engines run it; a chain that does end goes on as an
+// instruction.
+TEST(FastTierMachine, PrefixChainsEndTheFrame) {
+  for (const int length : {0x8000, 300, 9, 8, 7}) {
+    SCOPED_TRACE(length);
+    std::vector<uint8_t> rom(0x8000, 0xDD);
+    if (length < 0x8000) {
+      // ...DD INC IX / JP 0
+      const uint8_t tail[] = {0x23, 0xC3, 0x00, 0x00};
+      std::copy(std::begin(tail), std::end(tail), rom.begin() + length);
+    }
+    Twin fast, wake;
+    boot(fast, rom, subcycle::Machine::RunTier::Fast);
+    boot(wake, rom, subcycle::Machine::RunTier::Wake);
+    for (int a = 0x4000; a < 0x10000; ++a) {
+      fast.m.poke_mem(static_cast<uint16_t>(a), 0xDD);
+      wake.m.poke_mem(static_cast<uint16_t>(a), 0xDD);
+    }
+    for (int f = 0; f < 6; ++f) {
+      fast.frame();
+      wake.frame();
+      // The batch may end a frame a few microseconds later.
+      Twin& behind =
+          fast.m.master_cycle() < wake.m.master_cycle() ? fast : wake;
+      const uint64_t until =
+          std::max(fast.m.master_cycle(), wake.m.master_cycle());
+      while (behind.m.master_cycle() < until) board_tick(behind.m.board());
+      const auto rf = fast.m.regs();
+      const auto rw = wake.m.regs();
+      ASSERT_EQ(rf.pc, rw.pc) << f;
+      ASSERT_EQ(rf.r, rw.r) << f;
+      ASSERT_EQ(rf.ix, rw.ix) << f;
+      ASSERT_EQ(fnv1a(fast.fb.data(), kFbLen), fnv1a(wake.fb.data(), kFbLen));
+    }
+  }
+}
+
+// An interrupt that comes inside a prefix chain waits for the instruction the
+// chain ends in, however many batch steps the chain takes.
+TEST(FastTierMachine, PrefixChainsHoldInterruptsOff) {
+  constexpr uint16_t kReturnLog = 0xBE00;
+  std::vector<uint8_t> rom(0x8000, 0x00);
+  // JP &0100, where the CRTC gets the firmware's values: no HSYNC, no INT.
+  const uint8_t jump[] = {0xC3, 0x00, 0x01};
+  std::copy(std::begin(jump), std::end(jump), rom.begin());
+  auto code = rom.begin() + 0x100;
+  const uint8_t crtc[] = {63, 40, 46, 0x8E, 38, 0, 25, 30, 0, 7};
+  for (uint8_t reg = 0; reg < std::size(crtc); ++reg) {
+    // LD BC,&BC00+reg / OUT (C),C / LD BC,&BD00+value / OUT (C),C
+    const uint8_t set[] = {0x01, reg,       0xBC, 0xED, 0x49,
+                           0x01, crtc[reg], 0xBD, 0xED, 0x49};
+    code = std::copy(std::begin(set), std::end(set), code);
+  }
+  // LD SP,&BF00 / IM 1 / EI / JP &4000
+  const uint8_t start[] = {0x31, 0x00, 0xBF, 0xED, 0x56,
+                           0xFB, 0xC3, 0x00, 0x40};
+  std::copy(std::begin(start), std::end(start), code);
+  // POP HL / PUSH HL / LD (&BE00),HL / EI / RET
+  const uint8_t handler[] = {0xE1, 0xE5, 0x22, 0x00, 0xBE, 0xFB, 0xC9};
+  std::copy(std::begin(handler), std::end(handler), rom.begin() + 0x38);
+  const uint8_t loop[] = {0xC3, 0x00, 0x40};  // JP &4000
+  for (const auto tier :
+       {subcycle::Machine::RunTier::Fast, subcycle::Machine::RunTier::Wake}) {
+    SCOPED_TRACE(static_cast<int>(tier));
+    Twin t;
+    boot(t, rom, tier);
+    for (int a = 0x4000; a < 0x8000; ++a)
+      t.m.poke_mem(static_cast<uint16_t>(a), 0xDD);
+    for (int i = 0; i < 3; ++i)
+      t.m.poke_mem(static_cast<uint16_t>(0x8000 + i), loop[i]);
+    int served = 0;
+    for (int f = 0; f < 12; ++f) {
+      t.m.poke_mem(kReturnLog, 0);
+      t.m.poke_mem(kReturnLog + 1, 0);
+      t.frame();
+      const int back =
+          t.m.peek_mem(kReturnLog) | (t.m.peek_mem(kReturnLog + 1) << 8);
+      if (back == 0) continue;
+      ++served;
+      ASSERT_EQ(back, 0x4000) << "frame " << f;
+    }
+    EXPECT_GT(served, 0);
+  }
+}
 
 // The AY register file must track write-for-write — the first place an AY
 // event-relay bug shows, and a far sharper needle than the audio stream.
@@ -141,6 +228,9 @@ TEST(FastTierMachine, BootTypesAndSoundsInLockstepWithWake) {
 
   int peak = 0;
   for (int i = 0; i < 50; ++i) {  // the note plays for half a second
+    // The host's stereo width moves meanwhile, a step every few samples.
+    for (Twin* t : {&fast, &wake})
+      t->m.set_audio_mix({i < 10 || i >= 20 ? 100 : 30, 100});
     fast.frame();
     wake.frame();
     ++frame_no;
@@ -418,9 +508,11 @@ TEST(FastTierMachine, PlusDmaHandsTheAyBusBackToThePpi) {
     const Device* asic = m.asic();
     asic_set_locked(asic, 0);
     asic_fast_io_write(asic, 0x7F00, 0xB8, -1);
+    asic_fast_io_write(asic, 0xF700, 0x82, -1);
     asic_fast_io_write(asic, 0xF400, 14, -1);
     asic_fast_io_write(asic, 0xF600, 0xC0, -1);
     asic_fast_io_write(asic, 0xF600, 0x49, -1);
+    asic_fast_io_write(asic, 0xF700, 0x92, -1);
     m.poke_mem(0x8000, 0x0F);  // LOAD 8,15
     m.poke_mem(0x8001, 8);
     m.poke_mem(0x8002, 0x0B);  // LOAD 9,11

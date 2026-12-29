@@ -147,14 +147,8 @@ namespace {
 // Verify a record's header CRC: CRC32 over the full `len` bytes of the record
 // with the CRC field (offset 8..11) treated as zero (§6).
 bool verify_record_crc(const uint8_t* rec, uint32_t len, uint32_t stored) {
-  // Compute in two spans so we never mutate the input buffer.
-  static uint32_t const table_ok = 1;
-  (void)table_ok;
-  // Build a small zeroed-field copy only around the CRC field is not enough —
-  // CRC is not a simple split, so hash prefix [0,8), then four zero bytes, then
-  // the tail [12,len). Use an incremental helper.
-  // Simpler + safe: copy is cheap (records are <= a few hundred bytes for the
-  // header portion we hash here — DATA hashes only its 28-byte record).
+  // On a copy: the caller's buffer is const, and a record is a header of at
+  // most a few hundred bytes.
   std::vector<uint8_t> tmp(rec, rec + len);
   tmp[8] = tmp[9] = tmp[10] = tmp[11] = 0;
   return crc32(tmp.data(), len) == stored;

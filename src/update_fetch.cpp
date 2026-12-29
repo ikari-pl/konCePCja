@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -130,32 +132,61 @@ std::string win_error(const char* what) {
          std::to_string(GetLastError()) + ")";
 }
 
-void close_winhttp(void* handle) {
-  WinHttpCloseHandle(static_cast<HINTERNET>(handle));
-}
+// The worker owns the request handle. The last callback owns this state,
+// including WinHTTP's read buffer: cancellation can return to the UI while
+// the OS is still completing an operation on it.
+struct WinTransfer {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool ready = false;
+  bool stopped = false;
+  DWORD error = ERROR_SUCCESS;
+  DWORD bytes = 0;
+  std::vector<char> chunk = std::vector<char>(16 * 1024);
 
-// Milliseconds left before `deadline`, at least 1; 0 once it has passed.
-DWORD ms_left(std::chrono::steady_clock::time_point deadline) {
-  const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        deadline - std::chrono::steady_clock::now())
-                        .count();
-  return left <= 0 ? 0 : static_cast<DWORD>(left);
-}
+  static void stop(void* ptr) {
+    auto& t = *static_cast<WinTransfer*>(ptr);
+    const std::scoped_lock lock(t.mutex);
+    t.stopped = true;
+    t.cv.notify_one();
+  }
+
+  static void CALLBACK completed(HINTERNET, DWORD_PTR context, DWORD event,
+                                 void* info, DWORD length) {
+    auto* const t = reinterpret_cast<WinTransfer*>(context);
+    if (!t) return;
+    if (event == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) {
+      // WinHTTP guarantees no other callback is executing or will follow.
+      delete t;
+      return;
+    }
+    const std::scoped_lock lock(t->mutex);
+    switch (event) {
+      case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+        t->error = static_cast<WINHTTP_ASYNC_RESULT*>(info)->dwError;
+        break;
+      case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
+        t->bytes = length;
+        break;
+      case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+      case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+        break;
+      default:
+        return;
+    }
+    t->ready = true;
+    t->cv.notify_one();
+  }
+};
 
 }  // namespace
 
 bool update_fetch_available() { return true; }
 
-// Synchronous WinHTTP. The whole fetch, from name lookup to the last byte,
-// has one 15 s budget: before each blocking step the request's timeouts are
-// set to the time left. stop() cuts a blocked step short through
-// update_fetch_abort(), which closes the request handle (WinHttpCloseHandle
-// from another thread makes a blocked synchronous call on it fail at once).
-// The slot hands the handle out per step and never after the close. The
-// only gap is between begin_step() and the call entering WinHTTP; a call
-// that lands on the just-closed handle fails with ERROR_INVALID_HANDLE, and
-// nothing else in the process opens WinHTTP handles, so the value cannot
-// have been reused by then.
+// WinHTTP forbids closing a request from another thread during a blocking
+// call. Start one asynchronous operation at a time, then wait on our own
+// condition variable. Only this worker closes the request, after the API
+// call has returned. All waits share one deadline, including proxy lookup.
 FetchResult update_fetch_https(const std::string& url,
                                const std::atomic<bool>& cancel) {
   const auto deadline =
@@ -177,9 +208,12 @@ FetchResult update_fetch_https(const std::string& url,
                           uc.dwUrlPathLength + uc.dwExtraInfoLength);
 
   const std::wstring agent = widen(kUserAgent);
+  const DWORD proxy = host == L"127.0.0.1"
+                          ? WINHTTP_ACCESS_TYPE_NO_PROXY
+                          : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
   const WinHttpHandle session(
-      WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+      WinHttpOpen(agent.c_str(), proxy, WINHTTP_NO_PROXY_NAME,
+                  WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC));
   if (session.h == nullptr) {
     return update_fetch_result(cancel, win_error("WinHttpOpen"), 0, {});
   }
@@ -195,62 +229,80 @@ FetchResult update_fetch_https(const std::string& url,
   if (opened == nullptr) {
     return update_fetch_result(cancel, win_error("WinHttpOpenRequest"), 0, {});
   }
-  // From here the slot owns the request handle (destroyed before
-  // `connection` and `session`, as WinHTTP wants children closed first).
-  FetchAbortSlot slot(cancel, opened, close_winhttp);
-
-  std::string error;
-  // The request handle for the next blocking step, its timeouts cut to the
-  // time left; nullptr when cancelled, aborted or out of time.
-  auto step = [&]() -> HINTERNET {
-    const DWORD left = ms_left(deadline);
-    if (left == 0) {
-      error = "timed out";
-      return nullptr;
-    }
-    auto* const h = static_cast<HINTERNET>(slot.begin_step());
-    if (h == nullptr) return nullptr;
-    const int t = static_cast<int>(left);
-    WinHttpSetTimeouts(h, t, t, t, t);
-    return h;
-  };
-
-  HINTERNET h = step();
-  if (h == nullptr) return update_fetch_result(cancel, error, 0, {});
-  if (!WinHttpSendRequest(h, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                          WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
-    return update_fetch_result(cancel, win_error("WinHttpSendRequest"), 0, {});
+  const WinHttpHandle request(opened);
+  if (!WinHttpSetTimeouts(opened, kTimeoutMs, kTimeoutMs, kTimeoutMs,
+                          kTimeoutMs)) {
+    return update_fetch_result(cancel, win_error("WinHttpSetTimeouts"), 0, {});
   }
-  h = step();
-  if (h == nullptr) return update_fetch_result(cancel, error, 0, {});
-  if (!WinHttpReceiveResponse(h, nullptr)) {
-    return update_fetch_result(cancel, win_error("WinHttpReceiveResponse"), 0,
+  constexpr DWORD events = WINHTTP_CALLBACK_FLAG_HANDLES |
+                           WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE |
+                           WINHTTP_CALLBACK_FLAG_HEADERS_AVAILABLE |
+                           WINHTTP_CALLBACK_FLAG_READ_COMPLETE |
+                           WINHTTP_CALLBACK_FLAG_REQUEST_ERROR;
+  if (WinHttpSetStatusCallback(opened, WinTransfer::completed, events, 0) ==
+      WINHTTP_INVALID_STATUS_CALLBACK) {
+    return update_fetch_result(cancel, win_error("WinHttpSetStatusCallback"), 0,
                                {});
   }
-  h = step();
-  if (h == nullptr) return update_fetch_result(cancel, error, 0, {});
+  auto state = std::make_unique<WinTransfer>();
+  DWORD_PTR context = reinterpret_cast<DWORD_PTR>(state.get());
+  if (!WinHttpSetOption(opened, WINHTTP_OPTION_CONTEXT_VALUE, &context,
+                        sizeof(context))) {
+    return update_fetch_result(cancel, win_error("WinHttpSetOption"), 0, {});
+  }
+  // Release the slot before closing the request. The slot wakes the
+  // worker but never closes a handle or frees the callback state.
+  auto* const t = state.release();
+  FetchAbortSlot slot(cancel, t, WinTransfer::stop);
+  std::string error;
+  const auto wait = [&](BOOL started, const char* operation) {
+    if (!started) {
+      error = win_error(operation);
+      return false;
+    }
+    std::unique_lock lock(t->mutex);
+    if (std::chrono::steady_clock::now() >= deadline ||
+        !t->cv.wait_until(lock, deadline,
+                          [t] { return t->ready || t->stopped; })) {
+      error = "timed out";
+      return false;
+    }
+    if (t->stopped) return false;
+    if (t->error != ERROR_SUCCESS) {
+      error = std::string(operation) + " failed (error " +
+              std::to_string(t->error) + ")";
+      return false;
+    }
+    t->ready = false;
+    return true;
+  };
+
+  if (cancel.load() ||
+      !wait(WinHttpSendRequest(opened, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                               WINHTTP_NO_REQUEST_DATA, 0, 0, context),
+            "WinHttpSendRequest") ||
+      cancel.load() ||
+      !wait(WinHttpReceiveResponse(opened, nullptr),
+            "WinHttpReceiveResponse")) {
+    return update_fetch_result(cancel, error, 0, {});
+  }
   DWORD status = 0;
   DWORD status_size = sizeof(status);
   if (!WinHttpQueryHeaders(
-          h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+          opened, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
           WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
           WINHTTP_NO_HEADER_INDEX)) {
     return update_fetch_result(cancel, win_error("WinHttpQueryHeaders"), 0, {});
   }
 
   std::string body;
-  std::vector<char> chunk(16 * 1024);
-  for (;;) {
-    h = step();
-    if (h == nullptr) break;
-    DWORD got = 0;
-    if (!WinHttpReadData(h, chunk.data(), static_cast<DWORD>(chunk.size()),
-                         &got)) {
-      error = win_error("WinHttpReadData");
+  while (!cancel.load()) {
+    if (!wait(WinHttpReadData(opened, t->chunk.data(),
+                              static_cast<DWORD>(t->chunk.size()), nullptr),
+              "WinHttpReadData"))
       break;
-    }
-    if (got == 0) break;
-    if (!update_fetch_append(body, chunk.data(), got)) break;
+    if (t->bytes == 0 || !update_fetch_append(body, t->chunk.data(), t->bytes))
+      break;
   }
   return update_fetch_result(cancel, std::move(error),
                              static_cast<long>(status), std::move(body));

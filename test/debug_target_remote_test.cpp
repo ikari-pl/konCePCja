@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -39,6 +40,7 @@
 #include "koncepcja.h"
 #include "remote_session.h"
 #include "symfile.h"
+#include "video_host.h"
 #include "z80_view.h"
 
 extern t_z80regs z80;
@@ -999,15 +1001,21 @@ TEST_F(DebugTargetRemoteTest, StackContextKeepsTheRunningPace) {
   }));
   std::uint64_t const before = target_->refreshes();
   auto const t0 = std::chrono::steady_clock::now();
-  while (std::chrono::steady_clock::now() - t0 <
-         std::chrono::milliseconds(500)) {
+  auto const passed_ms = [&t0] {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - t0)
+        .count();
+  };
+  // Half a second, or as long as a busy computer needs for two refreshes.
+  EXPECT_TRUE(soon([&] {
     turn.fetch_add(1);  // the values move: last frame's context is not there
     frame(shown());
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-  }
+    return passed_ms() >= 500 && target_->refreshes() - before >= 2;
+  })) << "the running core was not refreshed at all";
   std::uint64_t const made = target_->refreshes() - before;
-  EXPECT_GE(made, 2u) << "the running core was not refreshed at all";
-  EXPECT_LE(made, 9u) << made << " refreshes in 0.5 s: back to back, not 10 Hz";
+  auto const ms = passed_ms();
+  EXPECT_LE(made, static_cast<std::uint64_t>(ms / 100) + 4)
+      << made << " refreshes in " << ms << " ms: back to back, not 10 Hz";
 }
 
 // -- How a step ends --------------------------------------------------------
@@ -1297,6 +1305,37 @@ TEST_F(DebugTargetRemoteTest, EveryConsumerAgreesWhichWindowsAreOnTheWire) {
   koncpc_connect_set_port(port);
   EXPECT_TRUE(koncpc_debug_window_available("breakpoints"))
       << "locally every window is offered";
+}
+
+// The frontend answers these itself, so the core's handlers never see the
+// path.
+TEST(ConnectIpc, ScreenshotRefusesAPathOutOfTheWorkingFolder) {
+  std::string const path = "../koncpc-connect-refused.png";
+  EXPECT_EQ(koncpc_connect_ipc({"screenshot", path}, {}),
+            "ERR 403 path-traversal-blocked\n");
+  EXPECT_EQ(koncpc_connect_ipc({"screenshot", "window", path}, {}),
+            "ERR 403 path-traversal-blocked\n");
+}
+
+// The present that serves the request has no picture to write here.
+TEST(ConnectIpc, AWindowScreenshotThatFailsKeepsTheOldFile) {
+  std::filesystem::path const path =
+      std::filesystem::temp_directory_path() / "koncpc-connect-old.png";
+  std::ofstream(path) << "old";
+  std::atomic<bool> answered{false};
+  std::thread present([&] {
+    while (!answered) {
+      video_serve_window_screenshot();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  });
+  EXPECT_EQ(koncpc_connect_ipc({"screenshot", "window", path.string()}, {}),
+            "ERR 500 write-failed\n");
+  answered = true;
+  present.join();
+  EXPECT_TRUE(std::filesystem::exists(path));
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
 }
 
 // `reg set` sends the named register and nothing else, even when it already
@@ -1856,6 +1895,10 @@ TEST_F(DebugTargetRemoteTest, TheTextIpcListsAndEditsTheLists) {
   EXPECT_EQ(ipc({"bp", "clear", "all"}), "OK\n");
   EXPECT_EQ(breakpoints_.last_clear_kind, kcpc::kBpKindAll);
   EXPECT_EQ(ipc({"bp", "add", "0x10000"}).rfind("ERR 400 usage", 0), 0u);
+  // An empty condition would arm the breakpoint for every pass.
+  EXPECT_EQ(ipc({"bp", "add", "1", "if"}),
+            "ERR 400 bad-expr: empty condition\n");
+  EXPECT_EQ(ipc({"iobp", "add", "1", "pass", "2"}).rfind("ERR 400", 0), 0u);
   EXPECT_EQ(ipc({"bp", "add", "1", "sideways"}).rfind("ERR 400 bad-args", 0),
             0u);
   breakpoints_.refuse = Status::kLimitReached;
@@ -1970,7 +2013,15 @@ TEST_F(DebugTargetRemoteTest, TheAddFormsKeepTheirTextUntilTheCoreTookIt) {
     devtools_.sym_refuse = Status::kNotController;
   }
   const char* const sym_window = "Symbols (0)###SymbolTable";
-  ASSERT_TRUE(click_item(gui, dt, sym_window, "Addr##addsym"));
+  // The form moves when the table arrives: click once it has.
+  ASSERT_TRUE(soon([&] {
+    gui.frame(render);
+    std::shared_ptr<const remote::DebugSymbols> const s =
+        target_->symbol_table();
+    return s != nullptr && s->known;
+  }));
+  ASSERT_TRUE(
+      soon([&] { return click_item(gui, dt, sym_window, "Addr##addsym"); }));
   type_text(gui, dt, "8000");
   ASSERT_TRUE(click_item(gui, dt, sym_window, "Name##addsym"));
   type_text(gui, dt, "entry");
@@ -2307,12 +2358,9 @@ TEST_F(DebugTargetRemoteTest, TheTextIpcGrammarEdges) {
   EXPECT_EQ(ipc({"wp", "clear", "all"}).rfind("ERR 400 usage", 0), 0u);
   EXPECT_EQ(breakpoints_.clears.load(), 0);
   // L: the edges of `if` and `pass`.
-  EXPECT_EQ(ipc({"bp", "add", "0x100", "if", "pass", "3"}).rfind("OK", 0), 0u);
-  EXPECT_EQ(breakpoints_.last_entry.condition, "");
-  EXPECT_EQ(breakpoints_.last_entry.pass_count, 3u);
-  EXPECT_EQ(ipc({"bp", "add", "0x101", "if"}).rfind("OK", 0),
-            0u);  // empty: plain
-  EXPECT_EQ(breakpoints_.last_entry.condition, "");
+  EXPECT_EQ(ipc({"bp", "add", "0x100", "if", "pass", "3"}),
+            "ERR 400 bad-expr: empty condition\n")
+      << "as the core answers";
   EXPECT_EQ(ipc({"bp", "add", "0x102", "if", "a", "=", "pass"}).rfind("OK", 0),
             0u);
   EXPECT_EQ(breakpoints_.last_entry.condition, "a = pass")

@@ -7,9 +7,12 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "imgui_ui_testable.h"  // RAM_SIZES / SAMPLE_RATE_COUNT: the one list
 #include "koncepcja.h"
+#include "stringutils.h"
 
 namespace fs = std::filesystem;
 
@@ -138,75 +141,86 @@ std::vector<std::string> ConfigProfileManager::list() const {
 
 std::string ConfigProfileManager::current() const { return current_name_; }
 
-namespace {
-ConfigProfile current_settings() {
+ConfigProfile config_profile_of(const t_CPC& cpc) {
   ConfigProfile p;
-  p.model = CPC.model;
-  p.ram_size = CPC.ram_size;
-  p.speed = CPC.speed;
-  p.frameskip = CPC.frameskip;
-  p.scr_scale = CPC.scr_scale;
-  p.scr_scanlines = CPC.scr_oglscanlines;
-  p.snd_enabled = CPC.snd_enabled;
-  p.snd_playback_rate = CPC.snd_playback_rate;
-  p.snd_bits = CPC.snd_bits;
-  p.snd_stereo = CPC.snd_stereo;
-  p.snd_volume = CPC.snd_volume;
-  p.joystick_emulation = static_cast<unsigned int>(CPC.joystick_emulation);
+  p.model = cpc.model;
+  p.ram_size = cpc.ram_size;
+  p.speed = cpc.speed;
+  p.frameskip = cpc.frameskip;
+  p.scr_scale = cpc.scr_scale;
+  p.scr_scanlines = cpc.scr_oglscanlines;
+  p.snd_enabled = cpc.snd_enabled;
+  p.snd_playback_rate = cpc.snd_playback_rate;
+  p.snd_bits = cpc.snd_bits;
+  p.snd_stereo = cpc.snd_stereo;
+  p.snd_volume = cpc.snd_volume;
+  p.joystick_emulation = static_cast<unsigned int>(cpc.joystick_emulation);
   p.keyboard_support_mode =
-      static_cast<unsigned int>(CPC.keyboard_support_mode);
+      static_cast<unsigned int>(cpc.keyboard_support_mode);
   return p;
 }
-}  // namespace
 
-std::string ConfigProfileManager::load(const std::string& name) {
-  if (!valid_name(name)) return "invalid profile name";
-
-  // A profile changes what it names: for the rest the settings stay.
-  ConfigProfile p = current_settings();
-  if (is_builtin(name)) {
-    // Check if user has an override file
-    std::string const path = profile_path(name);
-    std::error_code ec;
-    if (fs::exists(path, ec)) {
-      auto err = read_profile(path, p);
-      if (!err.empty()) return err;
-    } else {
-      const ConfigProfile machine = builtin_profile(name);
-      p.model = machine.model;
-      p.ram_size = machine.ram_size;
-    }
-  } else {
-    std::string const path = profile_path(name);
-    auto err = read_profile(path, p);
-    if (!err.empty()) return err;
-  }
-
-  // Never let an unvalidated value reach the global CPC struct: a .kpf is
-  // user-editable and these fields index arrays and size allocations.
-  sanitize(p);
-
-  // Apply to CPC struct. Caller responsibility at runtime: idle + rebuild
-  // when model/ram_size change (IPC profile load / Options Apply). This keeps
-  // startup-time loads from double-init'ing.
-  CPC.model = p.model;
-  CPC.ram_size = p.ram_size;
-  CPC.speed = p.speed;
-  CPC.frameskip = p.frameskip;
-  CPC.scr_scale = p.scr_scale;
-  CPC.scr_oglscanlines = p.scr_scanlines;
-  CPC.snd_enabled = p.snd_enabled;
+void config_profile_apply(const ConfigProfile& p, t_CPC& cpc) {
+  cpc.model = p.model;
+  cpc.ram_size = p.ram_size;
+  cpc.speed = p.speed;
+  cpc.frameskip = p.frameskip;
+  cpc.scr_scale = p.scr_scale;
+  cpc.scr_oglscanlines = p.scr_scanlines;
+  cpc.snd_enabled = p.snd_enabled;
   // The profile's playback_rate/bits/stereo are kept in the file but not
   // applied: the board makes one audio format, and the SDL stream (opened
   // already) and the WAV/AVI headers must say that one (beads-lltf).
-  cpc_force_board_audio_format(CPC);
-  CPC.snd_volume = p.snd_volume;
-  audio_apply_volume();  // gain lives on the SDL stream — push the new value
-  CPC.joystick_emulation = static_cast<JoystickEmulation>(p.joystick_emulation);
-  CPC.keyboard_support_mode =
+  cpc_force_board_audio_format(cpc);
+  cpc.snd_volume = p.snd_volume;
+  cpc.joystick_emulation = static_cast<JoystickEmulation>(p.joystick_emulation);
+  cpc.keyboard_support_mode =
       static_cast<KeyboardSupportMode>(p.keyboard_support_mode);
+}
 
+void config_profile_overlay(const NamedSettings& named, t_CPC& cpc) {
+  ConfigProfile p = config_profile_of(cpc);
+  for (auto const& [field, value] : named) p.*field = value;
+  // Never let an unvalidated value reach the CPC struct: a .kpf is
+  // user-editable and these fields index arrays and size allocations.
+  ConfigProfileManager::sanitize(p);
+  config_profile_apply(p, cpc);
+}
+
+namespace {
+std::string read_named(const std::string& path, NamedSettings& named);
+}  // namespace
+
+std::string ConfigProfileManager::read(const std::string& name,
+                                       NamedSettings& named) const {
+  if (!valid_name(name)) return "invalid profile name";
+
+  std::string const path = profile_path(name);
+  std::error_code ec;
+  // A file saved under a built-in's name stands in for it.
+  if (is_builtin(name) && !fs::exists(path, ec)) {
+    const ConfigProfile machine = builtin_profile(name);
+    named = {{&ConfigProfile::model, machine.model},
+             {&ConfigProfile::ram_size, machine.ram_size}};
+    return "";
+  }
+  return read_named(path, named);
+}
+
+void ConfigProfileManager::use(const std::string& name,
+                               const NamedSettings& named) {
+  // Caller responsibility at runtime: idle + rebuild when model/ram_size
+  // change (IPC profile load / Options Apply). This keeps startup-time loads
+  // from double-init'ing.
+  config_profile_overlay(named, CPC);
+  audio_apply_volume();  // gain lives on the SDL stream — push the new value
   current_name_ = name;
+}
+
+std::string ConfigProfileManager::load(const std::string& name) {
+  NamedSettings named;
+  if (auto err = read(name, named); !err.empty()) return err;
+  use(name, named);
   return "";
 }
 
@@ -218,7 +232,7 @@ std::string ConfigProfileManager::save(const std::string& name) {
   fs::create_directories(dir, ec);
   if (ec) return "cannot create profile directory: " + ec.message();
 
-  auto err = write_profile(profile_path(name), current_settings());
+  auto err = write_profile(profile_path(name), config_profile_of(CPC));
   if (!err.empty()) return err;
 
   current_name_ = name;
@@ -227,11 +241,14 @@ std::string ConfigProfileManager::save(const std::string& name) {
 
 std::string ConfigProfileManager::remove(const std::string& name) {
   if (!valid_name(name)) return "invalid profile name";
-  if (is_builtin(name)) return "cannot delete built-in profile";
 
+  // A file saved under a built-in's name hides the built-in: deleting it
+  // brings the built-in back.
   std::string const path = profile_path(name);
   std::error_code ec;
-  if (!fs::exists(path, ec)) return "profile not found";
+  if (!fs::exists(path, ec))
+    return is_builtin(name) ? "cannot delete built-in profile"
+                            : "profile not found";
   if (!fs::remove(path, ec)) return "failed to delete: " + ec.message();
 
   if (current_name_ == name) current_name_.clear();
@@ -268,17 +285,27 @@ std::string ConfigProfileManager::write_profile(const std::string& path,
 }
 
 // --- INI reader ---
-namespace {
-std::string trim(const std::string& s) {
-  size_t const start = s.find_first_not_of(" \t\r\n");
-  if (start == std::string::npos) return "";
-  size_t const end = s.find_last_not_of(" \t\r\n");
-  return s.substr(start, end - start + 1);
-}
-}  // namespace
+using stringutils::trim;
 
-std::string ConfigProfileManager::read_profile(const std::string& path,
-                                               ConfigProfile& p) {
+namespace {
+// The keys of a profile file.
+constexpr std::pair<const char*, unsigned int ConfigProfile::*> kKeys[] = {
+    {"model", &ConfigProfile::model},
+    {"ram_size", &ConfigProfile::ram_size},
+    {"speed", &ConfigProfile::speed},
+    {"frameskip", &ConfigProfile::frameskip},
+    {"scale", &ConfigProfile::scr_scale},
+    {"scanlines", &ConfigProfile::scr_scanlines},
+    {"enabled", &ConfigProfile::snd_enabled},
+    {"playback_rate", &ConfigProfile::snd_playback_rate},
+    {"bits", &ConfigProfile::snd_bits},
+    {"stereo", &ConfigProfile::snd_stereo},
+    {"volume", &ConfigProfile::snd_volume},
+    {"joystick", &ConfigProfile::joystick_emulation},
+    {"keyboard_mode", &ConfigProfile::keyboard_support_mode},
+};
+
+std::string read_named(const std::string& path, NamedSettings& named) {
   std::ifstream f(path);
   if (!f.is_open()) return "cannot open profile file";
 
@@ -307,32 +334,18 @@ std::string ConfigProfileManager::read_profile(const std::string& path,
       continue;  // skip unparseable values
     }
 
-    if (key == "model")
-      p.model = val;
-    else if (key == "ram_size")
-      p.ram_size = val;
-    else if (key == "speed")
-      p.speed = val;
-    else if (key == "frameskip")
-      p.frameskip = val;
-    else if (key == "scale")
-      p.scr_scale = val;
-    else if (key == "scanlines")
-      p.scr_scanlines = val;
-    else if (key == "enabled")
-      p.snd_enabled = val;
-    else if (key == "playback_rate")
-      p.snd_playback_rate = val;
-    else if (key == "bits")
-      p.snd_bits = val;
-    else if (key == "stereo")
-      p.snd_stereo = val;
-    else if (key == "volume")
-      p.snd_volume = val;
-    else if (key == "joystick")
-      p.joystick_emulation = val;
-    else if (key == "keyboard_mode")
-      p.keyboard_support_mode = val;
+    for (auto const& [name, field] : kKeys) {
+      if (key == name) named.emplace_back(field, val);
+    }
   }
+  return "";
+}
+}  // namespace
+
+std::string ConfigProfileManager::read_profile(const std::string& path,
+                                               ConfigProfile& p) {
+  NamedSettings named;
+  if (auto err = read_named(path, named); !err.empty()) return err;
+  for (auto const& [field, value] : named) p.*field = value;
   return "";
 }

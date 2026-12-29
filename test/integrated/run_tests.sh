@@ -1,6 +1,7 @@
 #!/bin/bash
 
 OK=0
+SKIPPED=0
 TOTAL=0
 
 echo "Starting integrated tests"
@@ -51,20 +52,28 @@ do
   BEGIN=`date +%s`
   result="FAIL"
   # $TIMEOUT is intentionally unquoted: empty -> no wrapper, else "timeout N".
-  if $TIMEOUT sh test.sh
+  $TIMEOUT sh test.sh
+  rc=$?
+  # 77: the suite could not run here, which is neither a pass nor a failure.
+  if [ $rc -eq 0 ]
   then
     let OK=$OK+1
     result="PASS"
+  elif [ $rc -eq 77 ]
+  then
+    let SKIPPED=$SKIPPED+1
+    result="SKIPPED"
   fi
   END=`date +%s`
   let TIMING=$END-$BEGIN
   echo " => ${TSTNAME}: ${result} (${TIMING}s)"
 
-  let TOTAL=$TOTAL+1
+  [ $rc -eq 77 ] || let TOTAL=$TOTAL+1
   popd >/dev/null
 done
 
 echo ""
+[ $SKIPPED -eq 0 ] || echo "Suites skipped: $SKIPPED"
 echo -n "Integrated tests result: "
 if [ $TOTAL -eq $OK ]
 then

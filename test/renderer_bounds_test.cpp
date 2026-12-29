@@ -80,4 +80,12 @@ TEST_F(RendererBoundsTest, PickingTheStandInMakesItTheChoice) {
   EXPECT_EQ(CPC.style_fallback.to_save(CPC.scr_style), 1u);
 }
 
+TEST_F(RendererBoundsTest, CancelTakesBackTheTextSize) {
+  t_CPC before = CPC;
+  before.ui_text_size = 100;
+  CPC.ui_text_size = 175;
+  options_revert_settings(CPC, before);
+  EXPECT_EQ(100u, CPC.ui_text_size);
+}
+
 }  // namespace

@@ -35,7 +35,7 @@ jobs:
     # apt (downloads cached, but a slow mirror can still stall `apt-get
     # update`), the coverage build (cold when ccache is evicted), the unit
     # suite and gcovr. The limit leaves room for a cold cache.
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       PKG_CONFIG_PATH: ${{ github.workspace }}/vendor/SDL/install/lib/pkgconfig
       LD_LIBRARY_PATH: ${{ github.workspace }}/vendor/SDL/install/lib

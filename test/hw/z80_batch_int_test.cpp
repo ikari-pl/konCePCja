@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -506,6 +507,75 @@ TEST(Z80BatchInt, NewPcEndsHalt) {
       EXPECT_EQ(r.pc, kIsland + 1);
       EXPECT_EQ(r.af >> 8, 1) << "the first instruction ran, once";
     }
+  }
+}
+
+// A chain too long for one batch step holds off both interrupts until its
+// instruction has run.
+TEST(Z80BatchInt, ALongPrefixChainHoldsInterruptsOff) {
+  constexpr int kChain = 20;
+  for (const bool nmi : {false, true}) {
+    SCOPED_TRACE(nmi);
+    auto ram = std::make_unique<Ram>();
+    std::fill_n(&ram->cells[kProg], kChain, uint8_t{0xDD});
+    ram->cells[kProg + kChain] = 0x23;  // INC IX
+    std::vector<uint8_t> zmem(z80_state_size());
+    Device cpu = z80_init(zmem.data());
+    Z80Regs r = base_init();
+    r.im = 1;
+    r.iff1 = r.iff2 = 1;
+    z80_poke(&cpu, &r);
+    const uint16_t ix = r.ix;
+    const Z80BatchIO io{ram.get(), bmem_read, bmem_write, bio_read, bio_write};
+    z80_batch_step(&cpu, &io, 0, 0xFF, 1);
+    ASSERT_FALSE(z80_batch_ready(&cpu));
+    if (nmi) z80_batch_nmi(&cpu);
+    const int irq = nmi ? 0 : 1;
+    for (int i = 0; i < kChain && !z80_batch_ready(&cpu); ++i) {
+      EXPECT_FALSE(z80_batch_will_accept(&cpu, irq));
+      z80_batch_step(&cpu, &io, irq, 0xFF, 1);
+    }
+    z80_peek(&cpu, &r);
+    EXPECT_EQ(r.pc, kProg + kChain + 1);
+    EXPECT_EQ(r.ix, static_cast<uint16_t>(ix + 1));
+    EXPECT_TRUE(z80_batch_will_accept(&cpu, irq));
+    z80_batch_step(&cpu, &io, irq, 0xFF, 1);
+    z80_peek(&cpu, &r);
+    EXPECT_EQ(r.pc, nmi ? 0x66 : 0x38);
+  }
+}
+
+// Between a DD/FD prefix and its opcode no instruction has finished: a debugger
+// edit of PC there would run the new address's first opcode with the prefix.
+TEST(Z80BatchInt, APrefixAloneIsNoInstructionBoundary) {
+  for (const uint8_t prefix : {0xDD, 0xFD}) {
+    SCOPED_TRACE(static_cast<int>(prefix));
+    auto ram = std::make_unique<Ram>();
+    ram->cells[kProg] = prefix;
+    ram->cells[kProg + 1] = 0x23;  // INC IX / INC IY
+    const auto init = base_init();
+    std::vector<uint8_t> zmem(z80_state_size());
+    Device cpu = z80_init(zmem.data());
+    Board board;
+    board_init(&board);
+    board_add(&board, iram_device(ram.get()));
+    board_add(&board, cpu);
+    board_reset(&board);
+    z80_poke(&cpu, &init);
+    EXPECT_EQ(z80_at_instruction_boundary(&cpu), 1);
+    Z80Regs r{};
+    bool between = false;
+    for (int i = 0; i < 100 && r.instr_count == 0; ++i) {
+      board.bus.clk.cpu = true;
+      board_tick(&board);
+      z80_peek(&cpu, &r);
+      if (r.instr_count == 0 && r.pc == kProg + 1) {
+        between = true;
+        EXPECT_EQ(z80_at_instruction_boundary(&cpu), 0);
+      }
+    }
+    EXPECT_TRUE(between);
+    EXPECT_EQ(z80_at_instruction_boundary(&cpu), 1);
   }
 }
 

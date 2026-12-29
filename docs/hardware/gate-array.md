@@ -89,9 +89,8 @@ Notable pins:
   contention. This is how the CPC handles the shared bus between CPU and video
   without dedicated video RAM.
 - **RGB outputs (pins 23-28):** Six analogue outputs, two per colour channel
-  (base + accent). Each channel has 3 voltage levels: base only (level 1),
-  accent only (level 2), both (level 3). This gives 3 levels per channel ×
-  3 channels = 27 colours.
+  (base + accent). Each channel has 3 levels (off, half, full), which over 3
+  channels gives 27 colours.
 - **INT (pin 29):** Active-low interrupt output connected directly to the
   Z80's INT pin. The Gate Array generates this from its 52-HSYNC counter.
 
@@ -308,36 +307,12 @@ to three voltage levels on the analogue RGB output.
 
 ### How the Gate Array generates analogue RGB
 
-Each colour channel (R, G, B) has **two output pins** — a "base" and an
-"accent" line. Each pin drives a resistor to the monitor input:
+Each colour channel (R, G, B) has three output levels: off (0.0), half (0.5) and
+full (1.0). The Gate Array decodes the 5-bit hardware colour number into one level per
+channel.
 
-```
-                                        ┌── 1KΩ ── base pin  (0 or 5V)
-  Monitor RGB input ←── summing node ──┤
-                                        └── 2KΩ ── accent pin (0 or 5V)
-```
-
-With two binary signals (on/off) per channel, each combined through a
-resistor divider, you get three distinct voltage levels:
-
-| Base | Accent | Output voltage | Colour level |
-|------|--------|---------------|--------------|
-| 0V | 0V | 0V | Off (0.0) |
-| 0V | 5V | ~1.7V | Half (0.5) |
-| 5V | 0V | ~3.3V | Full... wait, this doesn't happen |
-| 5V | 5V | ~5V | Full (1.0) |
-
-Actually the mapping isn't 1:1 with "base on, accent off" — the Gate Array's
-internal logic ensures only three of the four combinations are used per
-channel. The 5-bit hardware colour number encodes the state of all 6 output
-pins (2 per channel × 3 channels), but not all 64 possible combinations
-are valid. The Gate Array's internal decoder maps the 5-bit number to the
-correct pin pattern.
-
-The duplicate entries (0=1, 3=9, 4=16, 5=8, 2=17) arise because multiple
-5-bit numbers can map to the same set of pin states. With 32 possible
-numbers but only 27 valid colour combinations (3 levels × 3 channels), 5
-numbers must be duplicates.
+With 32 possible numbers but only 27 colours (3 levels × 3 channels), 5 numbers must
+be duplicates: 0=1, 3=9, 4=16, 5=8, 2=17.
 
 ### Colour number to RGB mapping
 
@@ -367,56 +342,6 @@ and blue contribute nothing visible. This means colours with the same
 green component are indistinguishable (e.g., blue and black both appear
 as "dark"). The emulator offers a "green screen" mode that simulates this
 by converting all colours to green luminance values.
-
-### Mode 2 anti-aliasing
-
-Mode 2 has a unique problem: at 640 pixels across a PAL display, each pixel
-is only ~1 µs / 8 = 125 ns wide. On a CRT monitor, the electron beam's spot
-size is wider than a single pixel, which means adjacent ink-0 and ink-1 pixels
-physically overlap. The result is visible "shimmer" or "fuzz" where colours
-bleed into each other — particularly distracting for text, which is Mode 2's
-primary use case.
-
-The Gate Array mitigates this with a hardware **anti-aliasing colour**. When
-either ink 0 or ink 1 is changed, the Gate Array automatically computes the
-average of both colours:
-
-```
-  anti-alias.R = (ink0.R + ink1.R) / 2
-  anti-alias.G = (ink0.G + ink1.G) / 2
-  anti-alias.B = (ink0.B + ink1.B) / 2
-```
-
-This averaged colour is stored as palette entry 33 (an internal entry not
-directly accessible via pen selection). When rendering Mode 2, the Gate Array
-uses this entry at pixel transitions — where a 0-pixel meets a 1-pixel — to
-smooth the boundary.
-
-**Example:** With ink 0 = black (0,0,0) and ink 1 = bright white (1,1,1), the
-anti-alias colour is (0.5, 0.5, 0.5) — a mid-grey that softens the harsh
-black/white edges of text characters.
-
-**Practical effect:** This is why Mode 2 text looks noticeably smoother on a
-real CPC than you'd expect from a 2-colour 640×200 display. The anti-aliasing
-is a subtle but effective touch — especially considering it's implemented in
-pure hardware with zero CPU cost.
-
-**Quirk:** The anti-alias colour only updates when pen 0 or pen 1 is written
-via command 1. If you set ink 0, then ink 1, the anti-alias reflects both.
-But if you only change ink 2 (which Mode 2 doesn't use), the anti-alias
-colour stays unchanged. The firmware always sets inks 0 and 1 when entering
-Mode 2, so this is only noticeable in demo code that manipulates the palette
-directly.
-
-In the emulator, this is implemented at `kon_cpc_ja.cpp:636`:
-```c
-if (GateArray.pen < 2) {
-   byte r = (colours[GateArray.ink_values[0]].r + colours[GateArray.ink_values[1]].r) >> 1;
-   byte g = (colours[GateArray.ink_values[0]].g + colours[GateArray.ink_values[1]].g) >> 1;
-   byte b = (colours[GateArray.ink_values[0]].b + colours[GateArray.ink_values[1]].b) >> 1;
-   GateArray.palette[33] = MapRGBSurface(back_surface, r, g, b);
-}
-```
 
 ## Command 2: Set Mode / ROM Config (bits 7-6 = 10)
 
@@ -630,12 +555,7 @@ Gate Array that implements it, not the CRTC. Key consequences:
 - **Bit 0** → always 0 in the character address (the Gate Array fetches two
   bytes per character slot, toggling bit 0 internally)
 
-The emulator implements this in `MAXlate[]`:
-```c
-MAXlate[l] = (j & 0x7FE) | ((j & 0x6000) << 1);
-// j = l << 1 (actual byte address)
-// Keeps bits 10-1 in place, shifts bits 14-13 up by 1 to make room for RA insertion
-```
+In the emulator this is `vid_byte_addr()` in `src/hw/video.cpp`.
 
 ## ROM/RAM Memory Map
 
@@ -822,10 +742,7 @@ exactly as before.
   out (c), c
 ```
 
-The emulator handles this at `kon_cpc_ja.cpp:707`:
-```c
-GateArray.RAM_ext = (~port.b.h >> 3) & 7;  // extract inverted bits 5-3
-```
+In the emulator the memory Device (`src/hw/memory.cpp`) keeps these bits as `ram_ext`.
 
 ## Interrupt Generation
 
@@ -882,7 +799,7 @@ counter driven by the CRTC's HSYNC signal.
 |-----------|-----------|------------------|---------------|
 | Standard PAL (312 lines) | 312 | 6 | 300 Hz |
 | Overscan (variable) | varies | varies | depends on R4/R9 |
-| Interlace (625 lines) | 625 | ~12 | ~600 Hz |
+| Interlace (625 lines in two fields, 40 ms) | 625 | 12 | 300 Hz |
 
 The 6 interrupts per frame occur at scan lines 0 (VSYNC-synchronised), 52,
 104, 156, 208, and 260 — though the exact positions shift slightly depending
@@ -919,8 +836,6 @@ the highest resolution the CPC can produce.
 - 2 inks available (typically ink 0 = background, ink 1 = foreground)
 - 8 pixels per byte → 80 bytes per scan line
 - Pixels are narrow (1 CPC pixel each)
-- The Gate Array generates an "anti-aliased" palette entry (average of ink 0
-  and ink 1) to reduce shimmer on 1-pixel detail
 - BASIC: `MODE 2` / Firmware: `SCR SET MODE 2` / Gate Array: `OUT &7F00, &8E`
 
 ### DISPEN and the border
@@ -1582,134 +1497,23 @@ finer positioning use busy-wait loops between interrupts. The VSYNC sync
 ensures interrupt #0 is always at the same position relative to the
 visible screen.
 
-## Emulator Implementation Notes
+## In the emulator
 
-### State representation
+| What | Where |
+|---|---|
+| Clocks, /WAIT, pens and inks, screen mode, ROM enables, interrupt | `src/hw/gate_array.cpp`; spec in `gate-array-device.md` |
+| Pixel decode, colours, the picture | `src/hw/video.cpp`; `video-device.md` |
+| ROM and RAM banking, RMR2 on the Plus | `src/hw/memory.cpp`; `memory-device.md` |
+| The Plus's own registers and interrupts | `src/hw/asic.cpp`; `asic-device.md` |
 
-In konCePCja, the Gate Array state is held in the global `t_GateArray` struct
-(defined in `koncepcja.h:358`):
+A screen mode written with command 2 waits in `req_mode` and becomes `mode` where the
+Gate Array's sync ends, so it takes effect on the next scan line.
 
-```c
-typedef struct {
-   unsigned int hs_count;          // VSYNC delay counter (counts down from 2)
-   unsigned char ROM_config;       // raw command 2 byte: bits 2-3 ROM, bits 0-1 mode
-   unsigned char lower_ROM_bank;   // which 16KB slot lower ROM occupies (Plus: 0-3)
-   bool registerPageOn;            // ASIC register page mapped at &4000 (Plus only)
-   unsigned char RAM_bank;         // active expansion RAM bank number
-   unsigned char RAM_config;       // raw byte written to RAM config port
-   unsigned char RAM_ext;          // Yarek 4MB: high 3 bits of bank from port address
-   unsigned char upper_ROM;        // selected upper/expansion ROM number (0-252)
-   unsigned int requested_scr_mode; // mode latched by command 2 (applied at HSYNC)
-   unsigned int scr_mode;          // active screen mode (updated by change_mode())
-   unsigned char pen;              // currently selected pen (0-16, where 16 = border)
-   unsigned char ink_values[17];   // hardware colour number for each pen
-   unsigned int palette[34];       // pre-computed SDL pixel values for rendering
-   unsigned char sl_count;         // scanline counter for interrupt generation (0-51)
-   unsigned char int_delay;        // interrupt delay counter
-} t_GateArray;
-```
-
-**Key subtlety:** `requested_scr_mode` vs `scr_mode` models the real hardware's
-deferred mode change. When software writes command 2, only `requested_scr_mode`
-updates. The `change_mode()` function (in `crtc.cpp:513`) copies it to
-`scr_mode` — but only at the HSYNC boundary:
-
-```c
-inline void change_mode() {
-   if (CRTC.flag_hadhsync) {
-      CRTC.flag_hadhsync = 0;
-      GateArray.scr_mode = GateArray.requested_scr_mode;
-      ModeMap = ModeMaps[GateArray.scr_mode];  // switch decode table
-   }
-}
-```
-
-### Pixel decode lookup tables
-
-The emulator avoids per-pixel bit manipulation by using pre-computed lookup
-tables that convert an entire byte into palette indices in one operation.
-There are 4 tables (one per mode), each with 512 entries:
-
-```c
-dword M0Map[0x200];   // Mode 0: 512 entries, each = 4 dwords (2 pixels × 2 bytes)
-dword M1Map[0x200];   // Mode 1: 512 entries (4 pixels × 2 bytes)
-dword M2Map[0x200];   // Mode 2: 512 entries (8 pixels × 2 bytes)
-dword M3Map[0x200];   // Mode 3: same layout as M0 but 4-colour decode
-```
-
-**How it works:** The rendering inner loop fetches two bytes from video RAM
-per character position. For each byte, it uses the byte value as an index
-into the current `ModeMap`:
-
-```c
-// Simplified rendering (actual code is more complex with render buffers)
-dword *map_entry = &ModeMap[byte_value * 2];
-// map_entry[0] = first half of pixels from this byte
-// map_entry[1] = second half of pixels from this byte
-```
-
-Each entry contains **palette indices** (not actual colours). The renderer
-then looks up `GateArray.palette[index]` to get the final SDL pixel value.
-This two-stage lookup (byte → palette index → pixel colour) means palette
-changes take effect immediately without rebuilding the decode tables.
-
-**Why 0x200 entries instead of 256?** Each table entry actually covers a pair
-of adjacent pixels, and the indexing incorporates the byte value plus some
-additional state. The half-pixel variants (`M0hMap`, `M1hMap`, etc.) are used
-when `dwXScale == 1` (the display is at native CRTC resolution without
-horizontal doubling).
-
-### Memory banking implementation
-
-The `ga_memory_manager()` function (in `kon_cpc_ja.cpp:366`) is the single
-point where all memory mapping decisions are made. It maintains two arrays:
-
-```c
-byte *membank_read[4];   // what the Z80 reads from each 16KB slot
-byte *membank_write[4];  // what the Z80 writes to each 16KB slot
-```
-
-This split read/write mapping is how ROM overlay works: `membank_read[0]`
-can point to ROM while `membank_write[0]` points to RAM underneath. The Z80
-memory access functions check the appropriate array:
-
-```c
-// Simplified:
-byte z80_read_mem(word addr) {
-   return membank_read[addr >> 14][addr & 0x3FFF];
-}
-void z80_write_mem(word addr, byte val) {
-   membank_write[addr >> 14][addr & 0x3FFF] = val;
-}
-```
-
-The function handles 8 memory configurations via a pre-computed table
-(`membank_config[8][4]`), ROM paging (lower ROM, upper ROM, Multiface II
-ROM, cartridge pages), the ASIC register page (Plus), and Silicon Disc
-bank ownership.
-
-### Raster interrupt timing
-
-The six-bit line counter advances at the falling edge of HSYNC. It resets
-at 52 and again two HSYNCs after the start of VSYNC. The latter reset
-triggers an interrupt if the counter has reached 32.
-
-With a nonzero PRI on a Plus the counter keeps running, but neither reset
-triggers an interrupt. Instead, the ASIC raises the interrupt at the
+The six-bit line counter advances at the falling edge of HSYNC. It resets at 52 and
+again two HSYNCs after the start of VSYNC. The latter reset triggers an interrupt if
+the counter has reached 32. With a nonzero PRI on a Plus the counter keeps running, but
+neither reset triggers an interrupt. Instead, the ASIC raises the interrupt at the
 rising edge of HSYNC on the programmed line.
-
-### I/O dispatch
-
-The Gate Array command handler is in `z80_OUT_handler()` at
-`kon_cpc_ja.cpp:611`. The four command types are dispatched by a
-`switch (val >> 6)` on the data byte. The memory configuration handler
-is separate (at line 697) because it has a different chip select condition.
-
-The Plus-specific RMR2 register (for lower ROM bank selection and ASIC
-register page) is handled within case 2 of the switch, guarded by
-`if (!asic.locked && (val & 0x20))`. The ASIC unlock state machine
-(`asic_poke_lock_sequence()`) is triggered by writes to the CRTC register
-select port, not the Gate Array port.
 
 ## CPU/Video Bus Contention
 

@@ -356,9 +356,9 @@ bool owned_read(sf2_state* f, uint16_t addr, uint8_t* out) {
   return false;
 }
 
-void sf2_board_reset(sf2_state* f) {
-  // The golden master's symbiface_reset: register files and FIFO clear;
-  // CMOS, the clock and the attachments persist.
+// SRST in the device control register: the two drives, and nothing else on the
+// board.
+void ide_reset(sf2_state* f) {
   for (int n = 0; n < 2; ++n) {
     ide_drive* d = &f->ide[n];
     d->status = present(f, n) ? kSrDrdy : 0;
@@ -368,6 +368,11 @@ void sf2_board_reset(sf2_state* f) {
     d->write_pending = 0;
   }
   f->active_drive = 0;
+}
+
+// The reset line. CMOS, the clock and the attachments persist.
+void sf2_board_reset(sf2_state* f) {
+  ide_reset(f);
   f->rtc_index = 0;
   f->fifo_head = f->fifo_tail = 0;
   f->last_buttons = 0;
@@ -401,7 +406,7 @@ void sf2_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
     if (lo >= 0x08 && lo <= 0x0F)
       ide_write(f, static_cast<uint8_t>(lo - 0x08), in->cpu.data);
     else if (lo == 0x06 && (in->cpu.data & 0x04))
-      sf2_board_reset(f);  // device control SRST
+      ide_reset(f);  // device control SRST
     else if (lo == 0x14 && f->rtc_index >= 14 && f->rtc_index < 64)
       f->cmos[f->rtc_index - 14] = in->cpu.data;  // time regs are read-only
     else if (lo == 0x15)

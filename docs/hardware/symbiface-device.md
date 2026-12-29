@@ -3,16 +3,15 @@
 The multi-function expansion board: **ATA/IDE (PIO)**, a **DS12887 RTC**
 with 50 bytes of CMOS NVRAM, and a **PS/2 mouse** behind a multiplexed
 FIFO. Full 16-bit I/O decode on `&FDxx` (high byte exactly `0xFD`). The
-golden master is `src/symbiface.cpp` (ours, 2026 — it keeps serving
-engine=0 until the Wave-3 cutover); this Device re-models it against the
-hw-layer contract: caller-owned media, host-fed wall clock, no host I/O
-inside a tick.
+Device keeps to the hw-layer contract: caller-owned media, host-fed wall
+clock, no host I/O inside a tick. `src/symbiface.cpp` is its host side: the
+names of the image files and the mouse packets waiting for the board.
 
-## 1. Port map (CPCWiki SYMBiFACE_II, as the golden master decodes it)
+## 1. Port map (CPCWiki SYMBiFACE_II, as this Device decodes it)
 
 | Port | Read | Write |
 |---|---|---|
-| `&FD06` | IDE alternate status (= status, no side effects) | device control: bit 2 = SRST (board reset) |
+| `&FD06` | IDE alternate status (= status, no side effects) | device control: bit 2 = SRST (resets the two drives, not the clock or the mouse) |
 | `&FD08`-`&FD0F` | IDE register file 0-7 (data, error, count, LBA0-2, drive/head, status) | (features, count, LBA0-2, drive/head, command) |
 | `&FD10`, `&FD18` | PS/2 mouse FIFO pop | — |
 | `&FD14` | RTC data (selected register) | RTC data |
@@ -77,7 +76,6 @@ entries when full (golden master). FIFO pops are empty-safe (mode 00).
 Serialized: both drives' register files + sector buffers + transfer
 state, RTC index + CMOS, mouse FIFO + last-buttons, plugged. Live wiring
 (never serialized): the two image attachments and the host-fed time.
-Reset (bus reset or SRST): the golden master's `symbiface_reset` —
-register files and FIFO clear, CMOS and attachments persist; plugged
-persists. `Sf2Regs { plugged, active_drive, ide_status, rtc_index,
+The reset line clears the register files and the FIFO; CMOS, attachments
+and plugged persist. SRST clears the drives' register files only. `Sf2Regs { plugged, active_drive, ide_status, rtc_index,
 fifo_used }` via peek.

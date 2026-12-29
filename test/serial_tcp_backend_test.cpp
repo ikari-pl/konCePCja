@@ -14,11 +14,14 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "serial_interface.h"
 
@@ -79,6 +82,12 @@ struct LocalSocket {
     fd = kBadSock;
   }
 };
+
+#ifdef MSG_NOSIGNAL
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
 
 // Poll `cond` until it holds or `ms` elapse.
 bool eventually(const std::function<bool()>& cond, int ms = 3000) {
@@ -158,4 +167,56 @@ TEST(TcpSocketBackendLive, ClosedPortNeverReportsConnected) {
   EXPECT_FALSE(client.send(0x42));
   EXPECT_FALSE(client.has_data());
   EXPECT_NE(client.status().find("Disconnected"), std::string::npos);
+}
+
+// A CPC that does not read leaves the sender's bytes with TCP, which then slows
+// it down, and all of them still arrive in order.
+TEST(TcpSocketBackendLive, AFastSenderHasToWait) {
+  LocalSocket server(/*listen=*/true);
+  ASSERT_NE(server.fd, kBadSock);
+  TcpSocketBackend client("127.0.0.1", server.port);
+  ASSERT_TRUE(client.open());
+  ASSERT_TRUE(eventually([&] { return client.connected(); }));
+  test_sock_t const peer = ::accept(server.fd, nullptr, nullptr);
+  ASSERT_NE(peer, kBadSock);
+#ifdef SO_NOSIGPIPE
+  int const one = 1;
+  setsockopt(peer, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+
+  constexpr size_t kTotal = 32u << 20;  // more than any socket buffer
+  std::atomic<size_t> sent{0};
+  std::thread sender([&] {
+    std::vector<char> chunk(65536);
+    while (sent < kTotal) {
+      for (size_t i = 0; i < chunk.size(); ++i)
+        chunk[i] = static_cast<char>((sent + i) % 251);
+      size_t at = 0;
+      while (at < chunk.size()) {
+        auto const n = ::send(peer, chunk.data() + at,
+                              static_cast<int>(chunk.size() - at), kSendFlags);
+        if (n <= 0) return;
+        at += static_cast<size_t>(n);
+      }
+      sent += chunk.size();
+    }
+  });
+  // Ask as the frame runner does, once a frame, without taking a byte.
+  size_t before = 1;
+  for (int still = 0; still < 20 && sent < kTotal;) {
+    client.has_data();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    still = sent == before ? still + 1 : 0;
+    before = sent;
+  }
+  EXPECT_LT(sent.load(), kTotal);
+  bool in_order = true;
+  for (size_t i = 0; i < 20000; ++i) {
+    if (!eventually([&] { return client.has_data(); })) break;
+    in_order &= client.recv() == i % 251;
+  }
+  EXPECT_TRUE(in_order);
+  client.close();  // unblocks the sender
+  sender.join();
+  test_sock_close(peer);
 }

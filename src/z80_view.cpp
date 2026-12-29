@@ -1,5 +1,4 @@
-/* z80_view.cpp — the Z80 debug/view surface (Gate C Wave 1 —
- * replacement-ledger).
+/* z80_view.cpp — the Z80 debug/view surface.
  *
  * The t_z80regs view struct the whole app reads (the bridge publishes Device
  * truth into it each frame), the breakpoint/watchpoint/IO-breakpoint editing
@@ -21,7 +20,6 @@
 #include "hw/memory.h"
 #include "hw/probe.h"
 #include "koncepcja.h"
-#include "memory_bus.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
 #include "z80_disassembly.h"
@@ -42,7 +40,6 @@ std::vector<Watchpoint> watchpoints;
 }  // namespace
 uint64_t g_tstate_counter = 0;
 
-// Consulted by the legacy execution loop (extern there) until S3.
 namespace {
 BreakpointHitHook g_breakpoint_hit_hook = nullptr;
 }  // namespace
@@ -55,22 +52,6 @@ uint16_t g_txt_output_hook_addr = 0;
 namespace {
 TxtOutputHook g_bdos_output_hook = nullptr;
 }  // namespace
-namespace {
-BdosSerialOutHook g_bdos_serial_out_hook;
-}  // namespace
-namespace {
-BdosSerialInHook g_bdos_serial_in_hook;
-}  // namespace
-
-// One firing site for the console output mirrors (telnet TXT_OUTPUT and the
-// CP/M BDOS C_WRITE capture): the legacy execution loop and the engine=1
-// bridge instr hook both call this, so the PC/register semantics live here
-// only and cannot drift between the engines.
-void z80_service_output_hooks(word pc, byte a, byte c, byte e) {
-  if (g_txt_output_hook && pc == g_txt_output_hook_addr) g_txt_output_hook(a);
-  if (g_bdos_output_hook && pc == 0x0005 && c == 2) g_bdos_output_hook(e);
-}
-
 void z80_set_breakpoint_hit_hook(BreakpointHitHook hook) {
   g_breakpoint_hit_hook = hook;
 }
@@ -94,13 +75,6 @@ void z80_set_txt_output_hook(TxtOutputHook hook, uint16_t address) {
 }
 
 void z80_set_bdos_output_hook(TxtOutputHook hook) { g_bdos_output_hook = hook; }
-
-void z80_set_bdos_serial_out_hook(BdosSerialOutHook hook) {
-  g_bdos_serial_out_hook = hook;
-}
-void z80_set_bdos_serial_in_hook(BdosSerialInHook hook) {
-  g_bdos_serial_in_hook = hook;
-}
 
 // --- konCePCja debug helpers ---
 namespace {
@@ -194,34 +168,10 @@ void z80_step_instruction() {
 }
 
 namespace {
-// A step-out that can never converge must not hold the caller for the whole
-// wall-clock deadline: the IPC server serves one connection at a time with
-// handle_command() inline, so those seconds freeze every client — the caller
-// cannot even send `pause`, because its next line is not read until the
-// handler returns. Bound the walk by retired instructions as well as by time.
-// There is deliberately NO instruction budget, and the deadline does NOT try
-// to diagnose WHY it expired.
-//
-// A fixed instruction count is host-dependent guesswork against a fixed
-// wall-clock deadline: the stepped path measures ~390k instr/s here, so 5s is
-// ~1.9M instructions on this machine and something else on another. A budget
-// tuned to fire inside the deadline on one host is dead code on a faster one
-// and a false "never returns" on a slower one.
-//
-// Classifying the timeout as "spinning" vs "slow" was tried too and is worse:
-// it cannot be done honestly. CPC interrupts fire every ~300us and push, so
-// stack motion proves nothing; excluding interrupt churn then mis-scores the
-// firmware's own frames and produced a false SUCCESS in testing. Deciding
-// whether a frame will ever return is the halting problem wearing a hat.
-//
-// So Stalled means exactly one thing the code can actually know for certain:
-// no sub-cycle machine is attached, so nothing can retire. Everything else
-// that runs out of time is an honest Timeout.
-// Sample the clock (and offer the CPU up) on this stride rather than once per
-// retired instruction. This is tidiness, NOT a measured win: Machine::
-// step_instruction() runs up to 4096 board_tick() calls, so it dominates and
-// neither a steady_clock::now() nor a decode is the cost driver here. The
-// budget above is what actually bounds a runaway; the clock is the backstop.
+// The step-out walk ends at its deadline and nowhere else: whether a frame will
+// ever return cannot be decided, and an instruction limit would mean a
+// different time on every host. Stalled means only that no machine is attached.
+// The clock is read once per this many instructions; more often is wasted work.
 constexpr uint64_t kStepOutClockStride = 4096;
 // Upper bound on waiting for the Z80 thread to leave z80_execute() after a
 // callee skip. A frame is 20ms, so this is generous; the point is that it
@@ -770,9 +720,8 @@ byte z80_read_mem(word addr) {
   // server already listens): a null bank must read as open bus, not crash
   // (beads-nzhe). Unit-test fixtures plant their banks and keep working.
   // Load the bank pointer once and index the local: re-reading the table
-  // mid-access (as g_memory_bus.read_raw does) could observe a different
-  // value between the null check and the dereference while a rebuild frees
-  // the banks (beads-nzhe review round 3).
+  // mid-access could observe a different value between the null check and the
+  // dereference while a rebuild frees the banks (beads-nzhe review round 3).
   byte const* const bank = membank_read[addr >> 14];
   if (bank == nullptr) return 0xFF;
   return bank[addr & 0x3fff];
@@ -800,8 +749,7 @@ byte z80_read_mem_via_write_bank(word addr) {
   // would land on (the "write bank" view of the memory hex window).
   //
   // mem_peek_ram, not mem_read_ram: the latter bypasses banking entirely and
-  // only ever sees the base 64K, so it disagreed with the legacy core's
-  // read_raw_via_write_bank for the banked 0x4000-0x7FFF window.
+  // only ever sees the base 64K, wrong for a banked 0x4000-0x7FFF window.
   if (subcycle::Machine const* m = subcycle_bridge_machine())
     return mem_peek_ram(m->mem(), addr);
   byte const* const bank = membank_write[addr >> 14];
@@ -859,9 +807,7 @@ bool eval_wp_condition(const Watchpoint& w, uint16_t addr, uint8_t val,
 }  // namespace
 
 // The one pair of fire predicates: condition eval + hit-count/pass-count
-// bookkeeping. The legacy core's exec/read/write loops and the engine=1
-// probe post-filters all funnel through these two, so conditional and
-// pass-count semantics cannot drift between the engines.
+// bookkeeping. The step walks and the probe's post-filters all ask these two.
 bool z80_bp_should_fire(Breakpoint& b, word pc) {
   if (!eval_bp_condition(b, pc)) return false;
   b.hit_count++;
@@ -976,26 +922,6 @@ std::vector<BreakpointSnapshot> z80_breakpoints_snapshot() {
 namespace {
 std::vector<IOBreakpoint> io_breakpoints;
 }  // namespace
-
-bool z80_check_io_breakpoint(word port, IOBreakpointDir access, byte val) {
-  if (io_breakpoints.empty()) return false;
-  for (auto& bp : io_breakpoints) {
-    if ((bp.dir & access) && ((port & bp.mask) == (bp.port & bp.mask))) {
-      if (bp.condition) {
-        ExprContext ctx;
-        ctx.z80 = &z80;
-        ctx.crtc = &CRTC;
-        ctx.ga = &GateArray;
-        ctx.psg = &PSG;
-        ctx.address = port;
-        ctx.value = val;
-        if (expr_eval(bp.condition.get(), ctx) == 0) continue;
-      }
-      return true;
-    }
-  }
-  return false;
-}
 
 void z80_add_io_breakpoint(word port, word mask, IOBreakpointDir dir) {
   CpcStopCoordinationGuard const coordination;

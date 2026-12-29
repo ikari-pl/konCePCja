@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <zlib.h>
 
 #include <cstdint>
 #include <filesystem>
@@ -154,6 +155,50 @@ TEST(Zip, ExtractsAStoredEntry) {
   char buf[64] = {};
   const size_t got = fread(buf, 1, sizeof(buf), out);
   EXPECT_EQ(payload, std::string(buf, got));
+  fclose(out);
+  std::error_code ec;
+  fs::remove(path, ec);
+}
+
+// An entry that inflates to more than the limit is refused, and no file is left
+// open.
+TEST(Zip, AnEntryLargerThanTheLimitIsRefused) {
+  namespace fs = std::filesystem;
+  const fs::path path =
+      fs::temp_directory_path() /
+      ("koncpc_zip_limit_" + std::to_string(startup_manifest_self_pid()));
+  constexpr size_t kSize = 100000;
+  std::vector<Bytef> raw(kSize), packed(kSize);
+  z_stream z{};
+  ASSERT_EQ(Z_OK,
+            deflateInit2(&z, 9, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY));
+  z.next_in = raw.data();
+  z.avail_in = static_cast<uInt>(raw.size());
+  z.next_out = packed.data();
+  z.avail_out = static_cast<uInt>(packed.size());
+  ASSERT_EQ(Z_STREAM_END, deflate(&z, Z_FINISH));
+  const std::string payload(reinterpret_cast<const char*>(packed.data()),
+                            z.total_out);
+  deflateEnd(&z);
+  const std::string name = "file.dsk";
+  std::vector<uint8_t> zipped = stored_zip(name, payload);
+  zipped[8] = 8;                                       // deflated: local header
+  zipped[30 + name.size() + payload.size() + 10] = 8;  // central directory
+  {
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(zipped.data()),
+              static_cast<std::streamsize>(zipped.size()));
+  }
+  zip::t_zip_info info;
+  info.filename = path.string();
+  info.extensions = ".dsk";
+  ASSERT_EQ(0, zip::dir(&info));
+  FILE* out = nullptr;
+  EXPECT_NE(0, zip::extract(info, &out, kSize - 1));
+  EXPECT_EQ(nullptr, out);
+  ASSERT_EQ(0, zip::extract(info, &out, kSize));
+  fseek(out, 0, SEEK_END);
+  EXPECT_EQ(static_cast<long>(kSize), ftell(out));
   fclose(out);
   std::error_code ec;
   fs::remove(path, ec);

@@ -250,7 +250,7 @@ TEST(AgentsDocDrift, DocumentedSoundKeysAreKeysTheConfigLoaderReads) {
   std::string const code = read_source_file("src/kon_cpc_ja.cpp");
   ASSERT_FALSE(code.empty());
   for (const std::string& key : documented) {
-    EXPECT_NE(std::string::npos, code.find("(\"sound\", \"" + key + "\""))
+    EXPECT_NE(std::string::npos, code.find("\"sound\", \"" + key + "\""))
         << "[sound] " << key
         << " is documented in AGENTS.md but loadConfiguration never reads it";
   }
@@ -296,6 +296,28 @@ TEST(ArgParseConnect, APortIsADecimalNumberFromOneTo65535) {
   EXPECT_EQ(port, 1);
   ASSERT_TRUE(koncpc_parse_port("65535", port));
   EXPECT_EQ(port, 65535);
+}
+
+TEST(ArgParseTest, ExitAfterTakesACountAndAKnownUnitOnly) {
+  ExitAfter limit{false, 7};
+  for (const char* bad : {"", "abc", "s", "ms", "f", "5m", "5 s", "-1f", "+5",
+                          "0x10", "5ss", "4294967296f", "4294968s"}) {
+    EXPECT_FALSE(koncpc_parse_exit_after(bad, limit)) << "'" << bad << "'";
+  }
+  EXPECT_FALSE(limit.frames) << "a refused length leaves the value";
+  EXPECT_EQ(limit.count, 7u);
+
+  ASSERT_TRUE(koncpc_parse_exit_after("100f", limit));
+  EXPECT_TRUE(limit.frames);
+  EXPECT_EQ(limit.count, 100u);
+  ASSERT_TRUE(koncpc_parse_exit_after("5s", limit));
+  EXPECT_FALSE(limit.frames);
+  EXPECT_EQ(limit.count, 5000u);
+  ASSERT_TRUE(koncpc_parse_exit_after("12", limit));
+  EXPECT_TRUE(limit.frames);
+  ASSERT_TRUE(koncpc_parse_exit_after("3000ms", limit));
+  EXPECT_FALSE(limit.frames);
+  EXPECT_EQ(limit.count, 3000u);
 }
 
 // A frontend builds no machine: everything that acts on one is refused, by
@@ -368,6 +390,7 @@ TEST(LaunchPaths, RelativeSlotPathSurvivesACwdChange) {
   CapriceArgs args;
   args.binFile = "loader.bin";
   args.symFilePath = "game.sym";
+  args.cfgFilePath = "my.cfg";
   koncpc_absolutize_launch_paths(slots, args, launch);
 
   const fs::path before = fs::current_path();
@@ -380,6 +403,7 @@ TEST(LaunchPaths, RelativeSlotPathSurvivesACwdChange) {
   EXPECT_EQ(fs::path(slots[0]), launch / "games" / "game.dsk");
   EXPECT_EQ(fs::path(args.binFile), launch / "loader.bin");
   EXPECT_EQ(fs::path(args.symFilePath), launch / "game.sym");
+  EXPECT_EQ(fs::path(args.cfgFilePath), launch / "my.cfg");
 }
 
 TEST(LaunchPaths, EmptyAbsoluteAndQuotedPaths) {

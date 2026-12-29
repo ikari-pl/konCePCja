@@ -197,8 +197,9 @@ the same result every time.
 
 ## Scripting and remote control
 
-Everything the windows can do is also available over a network connection on
-your own computer, so a script can do it too. That is how the project tests
+Almost everything the windows can do is also available over a network
+connection on your own computer, so a script can do it too (the Drive Sound
+Lab’s controls are an exception). That is how the project tests
 itself, and it is what makes konCePCja useful in a build pipeline: assemble
 your program, load it, run it to a breakpoint, compare a screenshot.
 
@@ -296,8 +297,9 @@ Download the zip for your computer, unpack it anywhere and double-click
 | `koncepcja-windows-ARM64.zip` | ARM PCs (Snapdragon and similar) |
 | `koncepcja-windows-Win32.zip` | 32-bit Windows |
 
-Files and folders whose names have letters outside plain English (`Żółw.dsk`,
-`C:\Users\José`) need Windows 10 version 1903 or newer.
+You need Windows 10 or later: nothing older is tested. Files and folders whose
+names have letters outside plain English (`Żółw.dsk`, `C:\Users\José`) need
+Windows 10 version 1903 or newer.
 
 Your settings are kept in `%APPDATA%\konCePCja\koncepcja.cfg`, so unpacking a
 new version over the old one does not reset them. Settings an older version

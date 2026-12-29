@@ -21,6 +21,8 @@ SHADERS=src/shaders
 OUT=$SHADERS/blobs
 mkdir -p "$OUT"
 
+COMPILED=()
+
 echo "==> SPIRV (Vulkan)"
 if command -v glslangValidator >/dev/null; then
     glslangValidator -V "$SHADERS/blit.vert.glsl"        -o "$OUT/blit.vert.spv"
@@ -28,6 +30,7 @@ if command -v glslangValidator >/dev/null; then
     glslangValidator -V "$SHADERS/crt_basic.frag.glsl"   -o "$OUT/crt_basic.frag.spv"
     glslangValidator -V "$SHADERS/crt_full.frag.glsl"    -o "$OUT/crt_full.frag.spv"
     glslangValidator -V "$SHADERS/crt_lottes.frag.glsl"  -o "$OUT/crt_lottes.frag.spv"
+    COMPILED+=(spirv)
     echo "    ok: blit.{vert,frag}.spv, crt_{basic,full,lottes}.frag.spv"
 else
     echo "    skip: glslangValidator not installed"
@@ -49,6 +52,7 @@ if command -v dxc >/dev/null; then
         IFS=: read -r prof src dst <<< "$job"
         dxc -T "$prof" -E main "$SHADERS/$src" -Fo "$OUT/$dst"
     done
+    COMPILED+=(dxbc)
     echo "    ok: blit.{vert,frag}.dxbc, crt_{basic,full,lottes}.frag.dxbc"
 elif command -v fxc >/dev/null; then
     for job in "${DXBC_JOBS[@]}"; do
@@ -56,18 +60,22 @@ elif command -v fxc >/dev/null; then
         # Double-slash escapes /T, /E, /Fo through msys/git-bash path translation.
         fxc //T "$prof" //E main "$SHADERS/$src" //Fo "$OUT/$dst"
     done
+    COMPILED+=(dxbc)
     echo "    ok: blit.{vert,frag}.dxbc, crt_{basic,full,lottes}.frag.dxbc"
 else
     echo "    skip: neither dxc nor fxc installed"
 fi
 
-# Regenerate the embedded blob C++ headers from whatever blobs we have.
-# Missing blobs become empty placeholders (the runtime treats them as
-# "DXBC not available" and falls back).
+# Regenerate the embedded C++ headers of the formats compiled above only: a
+# format without its compiler here has no blobs, and regenerating it would put
+# empty placeholders over the committed bytecode.
 echo
 echo "==> Regenerating C++ headers"
 if command -v python3 >/dev/null; then
-    python3 "$(dirname "$0")/blob_to_header.py"
+    # "+" form: macOS's bash 3.2 calls an empty array unset.
+    for format in ${COMPILED[@]+"${COMPILED[@]}"}; do
+        python3 scripts/blob_to_header.py --format "$format"
+    done
 else
     echo "    skip: python3 not installed — re-run blob_to_header.py manually"
 fi

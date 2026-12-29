@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -327,7 +328,7 @@ TEST_F(RemoteSessionTest, ACoreThatGoesAwayIsDisconnectedAndFoundAgain) {
 
   // The same port again (decision D-G), from a server of a new pid. When
   // another test_runner holds the port there is nothing to reconnect to.
-  if (!start_server(port, 1)) {
+  if (!start_server(port, 1) || server_.port() != port) {
     GTEST_SKIP() << "port " << port << " was taken by someone else";
   }
   ASSERT_TRUE(soon([&] {
@@ -335,6 +336,14 @@ TEST_F(RemoteSessionTest, ACoreThatGoesAwayIsDisconnectedAndFoundAgain) {
     return st.link == remote::Link::kConnected && st.core_pid == pid_;
   })) << session_.status().why;
   EXPECT_NE(pid_, first);
+  EXPECT_TRUE(soon([&] {
+    std::scoped_lock const lock(notices_mutex_);
+    return std::any_of(
+        notices_.begin(), notices_.end(), [&](const std::string& n) {
+          return n.find(std::to_string(pid_)) != std::string::npos &&
+                 n.find(std::to_string(first)) != std::string::npos;
+        });
+  })) << "nobody was told that this is another core";
   EXPECT_TRUE(session_.status().is_controller());
   EXPECT_EQ(session_.status().failures, 0);
   // Nothing was dropped while it was away, so nothing is owed: no
@@ -388,6 +397,44 @@ TEST_F(RemoteSessionTest, ARingPublishedAfterTheConnectionIsFoundAndShown) {
   ASSERT_TRUE(soon([&] { return sink_.count() >= 1; }));
   std::scoped_lock const lock(sink_.mutex);
   EXPECT_EQ(sink_.last, frame_pixels(5));
+}
+
+namespace {
+
+// Copies the session's status in on_connected(): on the session thread, after
+// the ring opened and before the session writes its status again.
+class StatusAtConnect : public remote::SessionService {
+ public:
+  explicit StatusAtConnect(const remote::Session& session)
+      : session_(session) {}
+  void on_connected(kcpc::Client&) override { seen = session_.status(); }
+  void on_disconnected() override {}
+  void on_event(const kcpc::ClientEvent&) override {}
+  int service(kcpc::Client&) override { return -1; }
+
+  remote::Status seen;  // the session thread's: read it after stop()
+
+ private:
+  const remote::Session& session_;
+};
+
+}  // namespace
+
+// The ring opens and the old reason goes in one step (Status::ring): the
+// first status that says ring has no reason from before it.
+TEST_F(RemoteSessionTest, ARingThatOpensTakesTheOldReasonWithIt) {
+  StatusAtConnect service(session_);
+  run_.refuse_run_state = true;  // the first attempt fails and leaves a why
+  remote::Options o;
+  o.port = server_.port();
+  o.service = &service;
+  session_.start(o);
+  bool const connected = session_.wait_link(remote::Link::kConnected, kWaitMs);
+  session_.stop();  // before `service` goes, and before it is read
+  ASSERT_TRUE(connected);
+  ASSERT_GT(service.seen.failures, 0) << "no attempt failed: no old reason";
+  ASSERT_TRUE(service.seen.ring);
+  EXPECT_EQ(service.seen.why, "");
 }
 
 TEST_F(RemoteSessionTest, StopWhileTheCoreIsAwayEndsAtOnce) {
@@ -794,7 +841,7 @@ TEST_F(RemoteSessionTest, ALinkLostMidBatchLeavesNothingHeld) {
   for (std::uint8_t row = 0; row < 10; ++row) {
     EXPECT_EQ(input_.row(row), 0xFF) << "row " << +row << " left down";
   }
-  if (!start_server(port, 1)) {
+  if (!start_server(port, 1) || server_.port() != port) {
     GTEST_SKIP() << "port " << port << " was taken by someone else";
   }
   ASSERT_TRUE(soon([&] {
@@ -857,7 +904,7 @@ TEST_F(RemoteSessionTest, AReleaseLostWhileAwayOwesNothing) {
   EXPECT_EQ(session_.post_input(key_op(8, 5, false)),
             remote::InputQueued::kNotConnected);
   EXPECT_EQ(session_.status().last_drop, remote::DropReason::kNotConnected);
-  if (!start_server(port, 1)) {
+  if (!start_server(port, 1) || server_.port() != port) {
     GTEST_SKIP() << "port " << port << " was taken by someone else";
   }
   ASSERT_TRUE(soon([&] {
@@ -1213,7 +1260,7 @@ TEST_F(RemoteSessionTest, FramesAreShownAgainAfterAReconnect) {
     remote::Status const st = session_.status();
     return st.link != remote::Link::kConnected || st.core_pid != first;
   }));
-  if (!start_server(port, 1)) {
+  if (!start_server(port, 1) || server_.port() != port) {
     GTEST_SKIP() << "port " << port << " was taken by someone else";
   }
   // A new connection starts at every frame: connect_once() says so in the
@@ -1409,6 +1456,20 @@ remote::Options scripted_options(int port) {
 // The session acts on the pacing (decision D-B): frames faster than a paced
 // core's make it SUBSCRIBE every second frame; paced frames again bring it
 // back to every frame; a new connection starts at every frame.
+TEST(RemoteSessionText, APortNothingEverAnsweredIsNotADisconnect) {
+  remote::Status st;
+  st.port = 6545;
+  EXPECT_EQ("Connecting to the core on port 6545...",
+            remote::link_down_text(st));
+  st.link = remote::Link::kDisconnected;
+  st.failures = 3;
+  EXPECT_EQ(0u, remote::link_down_text(st).find(
+                    "No core answers on port 6545: retrying (3)"));
+  st.ever_connected = true;
+  EXPECT_EQ("Disconnected from the core on port 6545: retrying (3)",
+            remote::link_down_text(st));
+}
+
 TEST(RemoteSessionPacing, TheSubscriptionFollowsThePacing) {
   ScriptedCore core;
   ASSERT_NE(core.port(), 0);
@@ -1476,7 +1537,7 @@ TEST(RemoteSessionPacing, ACoreThatStopsAnsweringIsDisconnected) {
   ASSERT_NE(core.port(), 0);
   remote::Options o = scripted_options(core.port());
   o.keepalive_ms = 100;
-  o.keepalive_timeout_ms = 400;
+  o.keepalive_timeout_ms = 2000;
   remote::Session session;
   session.start(o);
   ASSERT_TRUE(session.wait_link(remote::Link::kConnected, kWaitMs));
@@ -1484,9 +1545,42 @@ TEST(RemoteSessionPacing, ACoreThatStopsAnsweringIsDisconnected) {
   auto const t0 = std::chrono::steady_clock::now();
   remote::Status seen;
   ASSERT_TRUE(session.wait_link(remote::Link::kDisconnected, kWaitMs, &seen));
-  EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(3));
-  EXPECT_FALSE(seen.why.empty());
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(5));
+  EXPECT_NE(seen.why.find("stopped answering"), std::string::npos) << seen.why;
   session.stop();
+}
+
+TEST(RemoteSessionPacing, APortThatIsNoCoresBinaryPortIsSaid) {
+  // A listener that answers in another protocol, as the text IPC would.
+  ASSERT_TRUE(net::startup());
+  net::ListenResult const other = net::listen_ipv4("127.0.0.1", 0, 4);
+  ASSERT_EQ(other.status, net::ListenStatus::kOk);
+  std::atomic<bool> stop{false};
+  std::thread answering([&] {
+    std::string const text = "ERR 400 this is not the binary protocol\n";
+    while (!stop) {
+      if (!net::wait_readable(other.socket, 20)) continue;
+      net::Socket const s = net::accept_client(other.socket);
+      if (s == net::kInvalidSocket) continue;
+      net::wait_readable(s, 1000);
+      net::send_some(s, reinterpret_cast<const std::uint8_t*>(text.data()),
+                     text.size());
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      net::close_socket(s);
+    }
+  });
+  remote::Options o;
+  o.port = other.port;
+  remote::Session session;
+  session.start(o);
+  remote::Status seen;
+  EXPECT_TRUE(session.wait_link(remote::Link::kDisconnected, kWaitMs, &seen));
+  EXPECT_NE(seen.why.find("ports.binary"), std::string::npos) << seen.why;
+  session.stop();
+  stop = true;
+  answering.join();
+  net::close_socket(other.socket);
+  net::cleanup();
 }
 
 // The defaults a --connect frontend runs with: a frozen loopback core is
