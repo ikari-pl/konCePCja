@@ -62,6 +62,7 @@ void imgui_render_menu();
 // hub_media_buttons for the enable logic); exposed for the render tests.
 struct HubMediaButtons;
 void imgui_render_hub_media_row(const HubMediaButtons& media, float width);
+void imgui_render_handheld_tape(bool loaded, float w, float row_h);
 // Free every cached save-state slot thumbnail GPU texture.  Must be called
 // before video_shutdown() (e.g. on a renderer switch) so stale texture handles
 // are never used or freed against a destroyed render device.

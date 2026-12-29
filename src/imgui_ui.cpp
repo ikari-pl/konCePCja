@@ -626,6 +626,72 @@ void imgui_init_ui() {
 // Main dispatcher
 // ─────────────────────────────────────────────────
 
+namespace {
+void seek_tape_block(int block) {
+  if (block < 0 || block >= static_cast<int>(g_host_tape.block_offsets.size()))
+    return;
+  CPC.tape_play_button = 0;
+  g_host_tape.current_block = block;
+  // The deck applies the ordinal on the Z80 thread at a frame boundary.
+  subcycle_bridge_request_tape_seek(static_cast<uint32_t>(block));
+}
+
+void render_tape_eject_confirmation() {
+  // ── Eject Tape confirmation popup ──
+  if (imgui_state.eject_confirm_tape) {
+    ImGui::OpenPopup("Eject Tape?##sb");
+  }
+  if (ImGui::BeginPopupModal("Eject Tape?##sb", nullptr,
+                             ImGuiWindowFlags_AlwaysAutoResize)) {
+    ImGui::TextUnformatted("Eject tape?");
+    ImGui::Spacing();
+    if (ImGui::Button("Cancel", ImVec2(ui_dpi_px(80), ui_dpi_px(0)))) {
+      imgui_state.eject_confirm_tape = false;
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::SetItemDefaultFocus();  // keeping the tape is the safe choice
+    ImGui::SameLine();
+    if (ImGui::Button("Eject", ImVec2(ui_dpi_px(80), ui_dpi_px(0)))) {
+      tape_eject();
+      CPC.tape.file.clear();
+      g_host_tape.block_offsets.clear();
+      g_host_tape.current_block = 0;
+      imgui_state.eject_confirm_tape = false;
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  } else {
+    imgui_state.eject_confirm_tape = false;
+  }
+}
+}  // namespace
+
+void imgui_render_handheld_tape(bool loaded, float w, float row_h) {
+  bool const playing = loaded && CPC.tape_play_button;
+  int const block = g_host_tape.current_block;
+  int const count = static_cast<int>(g_host_tape.block_offsets.size());
+  ImGui::TextUnformatted(loaded ? "loaded" : "(none)");
+  // Use distinct text labels even when the atlas lacks transport glyphs.
+  float const half = (w - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+  auto const button = [half, row_h](const char* label, bool enabled) {
+    ImGui::BeginDisabled(!enabled);
+    bool const pressed = ImGui::Button(label, ImVec2(half, row_h));
+    ImGui::EndDisabled();
+    return pressed;
+  };
+  if (button("|<", loaded && block > 0)) seek_tape_block(block - 1);
+  ImGui::SameLine();
+  if (button(">|", loaded && block < count - 1)) seek_tape_block(block + 1);
+  if (button(">", loaded && !playing)) CPC.tape_play_button = 0x10;
+  ImGui::SameLine();
+  if (button("[]", playing)) CPC.tape_play_button = 0;
+  ImGui::BeginDisabled(!loaded);
+  if (ImGui::Button("EJECT", ImVec2(w, row_h)))
+    imgui_state.eject_confirm_tape = true;
+  ImGui::EndDisabled();
+  render_tape_eject_confirmation();
+}
+
 // ── Handheld control panels ────────────────────────────────────────────────
 // A wide-and-short panel has no room for horizontal bars, so the chrome lives
 // in two vertical columns flanking the centred CPC screen. Everything here is
@@ -736,25 +802,9 @@ void imgui_render_handheld_panels() {
     ImGui::Dummy(ImVec2(0, row_h * 0.3f));
     ImGui::Separator();
     ImGui::TextUnformatted("TAPE");
-    ImGui::TextUnformatted(pbTapeImage.empty() ? "(none)" : "loaded");
-    // A 216 px column cannot hold five transports in one row at finger size,
-    // so lay them out as a grid that grows downwards instead of clipping.
-    float const gap = ImGui::GetStyle().ItemSpacing.x;
-    float const half = (w - gap) * 0.5f;
-    struct TapeBtn { const char* label; int cp; const char* utf8; };
-    static TapeBtn const btns[] = {
-        {"|<", 0x25C0, "\xe2\x97\x80"}, {">|", 0x25B6, "\xe2\x96\xb6"},
-        {">",  0x25B6, "\xe2\x96\xb6"}, {"[]", 0x25A0, "\xe2\x96\xa0"},
-    };
-    for (int i = 0; i < 4; i++) {
-      std::string const cap =
-          std::string(ui_glyph(static_cast<ImWchar>(btns[i].cp), btns[i].utf8,
-                               btns[i].label)) +
-          "##hh_tape" + std::to_string(i);
-      ImGui::Button(cap.c_str(), ImVec2(half, row_h));
-      if ((i % 2) == 0) ImGui::SameLine();
+    if (!koncpc_connect_mode()) {
+      imgui_render_handheld_tape(!pbTapeImage.empty(), w, row_h);
     }
-    ImGui::Button("EJECT", ImVec2(w, row_h));
   }
   ImGui::End();
 }
@@ -2804,16 +2854,7 @@ void imgui_render_statusbar() {
         if (ImGui::SmallButton(
                 (std::string(ui_glyph(9664, "\xe2\x97\x80", "|<")) + "##sb_prev")
                     .c_str())) {  // ◀
-          int const prev = g_host_tape.current_block - 1;
-          if (prev >= 0 &&
-              prev < static_cast<int>(g_host_tape.block_offsets.size())) {
-            CPC.tape_play_button = 0;
-            g_host_tape.current_block = prev;
-            // engine=1: the sub-cycle deck is a separate device — request the
-            // same block seek by ordinal (applied on the Z80 thread at the
-            // frame boundary; the deck walks its own cdt to that block).
-            subcycle_bridge_request_tape_seek(static_cast<uint32_t>(prev));
-          }
+          seek_tape_block(g_host_tape.current_block - 1);
         }
         {  // Draw bar on left side of prev button
           ImVec2 const rmin = ImGui::GetItemRectMin();
@@ -2865,14 +2906,7 @@ void imgui_render_statusbar() {
         if (ImGui::SmallButton(
                 (std::string(ui_glyph(9654, "\xe2\x96\xb6", ">|")) + "##sb_next")
                     .c_str())) {  // ▶
-          int const next = g_host_tape.current_block + 1;
-          if (next < static_cast<int>(g_host_tape.block_offsets.size())) {
-            CPC.tape_play_button = 0;
-            g_host_tape.current_block = next;
-            // engine=1: mirror the seek onto the sub-cycle deck by ordinal (see
-            // Prev).
-            subcycle_bridge_request_tape_seek(static_cast<uint32_t>(next));
-          }
+          seek_tape_block(g_host_tape.current_block + 1);
         }
         {  // Draw bar on right side of next button
           ImVec2 const rmin = ImGui::GetItemRectMin();
@@ -3299,32 +3333,7 @@ void imgui_render_statusbar() {
       ImGui::EndPopup();
     }
 
-    // ── Eject Tape confirmation popup ──
-    if (imgui_state.eject_confirm_tape) {
-      ImGui::OpenPopup("Eject Tape?##sb");
-    }
-    if (ImGui::BeginPopupModal("Eject Tape?##sb", nullptr,
-                               ImGuiWindowFlags_AlwaysAutoResize)) {
-      ImGui::TextUnformatted("Eject tape?");
-      ImGui::Spacing();
-      if (ImGui::Button("Cancel", ImVec2(ui_dpi_px(80), ui_dpi_px(0)))) {
-        imgui_state.eject_confirm_tape = false;
-        ImGui::CloseCurrentPopup();
-      }
-      ImGui::SetItemDefaultFocus();  // keeping the tape is the safe choice
-      ImGui::SameLine();
-      if (ImGui::Button("Eject", ImVec2(ui_dpi_px(80), ui_dpi_px(0)))) {
-        tape_eject();
-        CPC.tape.file.clear();
-        g_host_tape.block_offsets.clear();
-        g_host_tape.current_block = 0;
-        imgui_state.eject_confirm_tape = false;
-        ImGui::CloseCurrentPopup();
-      }
-      ImGui::EndPopup();
-    } else {
-      imgui_state.eject_confirm_tape = false;
-    }
+    render_tape_eject_confirmation();
   }
   ImGui::End();
   ImGui::PopStyleColor();

@@ -115,3 +115,39 @@ TEST_F(PauseHubRenderTest, EjectAndDevToolsDoNotFireUnclicked) {
   EXPECT_FALSE(imgui_state.eject_confirm_tape);
   EXPECT_FALSE(imgui_state.show_devtools);
 }
+
+TEST_F(PauseHubRenderTest, HandheldTapeButtonsControlPlaybackAndConfirmEject) {
+  HeadlessImGui gui;
+  bool loaded = false;
+  ImVec2 origin;
+  CPC.tape_play_button = 0;
+  auto const draw = [&] {
+    ImGui::SetNextWindowSize(ImVec2(260, 260));
+    ImGui::Begin("Handheld");
+    origin = ImGui::GetCursorScreenPos();
+    origin.y += ImGui::GetTextLineHeightWithSpacing();
+    imgui_render_handheld_tape(loaded, 200, 36);
+    ImGui::End();
+  };
+  ASSERT_GT(gui.settled_frames(draw), 0);
+  auto const click = [&](float x, int row) {
+    auto& io = ImGui::GetIO();
+    io.AddMousePosEvent(
+        origin.x + x,
+        origin.y + 18 + row * (36 + ImGui::GetStyle().ItemSpacing.y));
+    gui.frame(draw);
+    io.AddMouseButtonEvent(0, true);
+    gui.frame(draw);
+    io.AddMouseButtonEvent(0, false);
+    gui.frame(draw);
+  };
+  click(50, 1);
+  EXPECT_EQ(0u, CPC.tape_play_button);
+  loaded = true;
+  click(50, 1);
+  EXPECT_EQ(0x10u, CPC.tape_play_button);
+  click(150, 1);
+  EXPECT_EQ(0u, CPC.tape_play_button);
+  click(100, 2);
+  EXPECT_TRUE(imgui_state.eject_confirm_tape);
+}

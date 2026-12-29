@@ -9,7 +9,8 @@
 // need is the launcher's own fd for /dev/dri/card0 and two ioctls issued from
 // inside its process:
 //
-//   kill -USR1 <pid>   ->  save the CRTC, drmDropMaster   (panel is free)
+//   kill -USR1 <pid>   ->  save the CRTC, drmDropMaster, stop on success
+//   kill -CONT <pid>   ->  resume the launcher before asking it to reacquire
 //   kill -USR2 <pid>   ->  drmSetMaster, restore the CRTC (panel is back)
 //
 // This is a working stand-in for lv_linux_drm_release()/acquire() upstream.
@@ -63,6 +64,9 @@ static void on_release(int sig) {
     drmModeFreeResources(res);
   }
   int rc = drmDropMaster(g_drm_fd);
+  // A stopped launcher acknowledges the handover and cannot issue a page
+  // flip while another client owns the panel.
+  if (rc == 0) kill(getpid(), SIGSTOP);
   fprintf(stderr, "[drm_yield] drmDropMaster(fd=%d) rc=%d\n", g_drm_fd, rc);
 }
 

@@ -27,24 +27,18 @@ yield_display() {
   pid=$(launcher_pid)
   [ -n "$pid" ] || return 1
   grep -q drm_yield "/proc/$pid/maps" 2>/dev/null || return 1
+  # Only the preload knows when drmDropMaster succeeded. It suspends the
+  # launcher at that point, before LVGL can issue another page flip.
+  stopped() { grep -q '^State:[[:space:]]*T' "/proc/$pid/status" 2>/dev/null; }
+  stopped && return 1
   kill -USR1 "$pid" 2>/dev/null || return 1
-  # Dropping master is not enough on its own: LVGL keeps calling
-  # drmModePageFlip, which now fails with EACCES, and its flip-pending flag
-  # never clears because no completion event can arrive -- the UI then waits
-  # forever and looks frozen even after the panel is handed back. Suspending
-  # the process stops it issuing ioctls at all while it has no display.
-  kill -STOP "$pid" 2>/dev/null
   i=0
-  while [ $i -lt 20 ]; do
-    holders=$(for p in /proc/[0-9]*; do
-                ls -l "$p/fd" 2>/dev/null | grep -q "dri/card0" && echo x
-              done | wc -l)
-    # the launcher keeps the device open, it just is not master any more,
-    # so probe by trying to become master ourselves
-    [ $i -gt 1 ] && return 0
-    i=$((i + 1)); sleep 1
+  while [ "$i" -lt 3 ]; do
+    stopped && return 0
+    i=$((i + 1))
+    sleep 1
   done
-  return 0
+  stopped
 }
 
 reclaim_display() {

@@ -69,7 +69,9 @@ endif()
 
 set(SDL_STATIC ON  CACHE BOOL "" FORCE)
 set(SDL_TEST   OFF CACHE BOOL "" FORCE)
-add_subdirectory(vendor/SDL EXCLUDE_FROM_ALL)
+set(KONCPC_SDL_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/SDL" CACHE PATH
+    "SDL sources (the static K230 build uses a private copy)")
+add_subdirectory("${KONCPC_SDL_SOURCE}" vendor/SDL EXCLUDE_FROM_ALL)
 
 # ── External dependencies (vcpkg provides these on Windows) ──
 find_package(Freetype REQUIRED)

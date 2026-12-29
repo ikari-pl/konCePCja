@@ -29,15 +29,30 @@ JOBS="${JOBS:-6}"
 # SDL_dynapi.h deliberately rejects -DSDL_DYNAMIC_API=0 from the command line
 # ("Nope, you have to edit this file to force this off"), so flip the first
 # arm of its platform chain instead. Idempotent.
-DYNAPI=/src/vendor/SDL/src/dynapi/SDL_dynapi.h
+BUILD=/src/build-rv64/static
+# /src is the host checkout. Keep the platform override in the build tree
+# and refresh it from the pinned submodule on each invocation.
+SDL_SRC="$BUILD/sdl-source"
+mkdir -p "$BUILD"
+rm -rf "$SDL_SRC"
+mkdir "$SDL_SRC"
+tar -C /src/vendor/SDL --exclude=./.git --exclude=./build --exclude=./install \
+  -cf "$BUILD/sdl-source.tar" .
+tar -C "$SDL_SRC" -xf "$BUILD/sdl-source.tar"
+rm "$BUILD/sdl-source.tar"
+DYNAPI="$SDL_SRC/src/dynapi/SDL_dynapi.h"
 if ! grep -q 'koncepcja: forced off' "$DYNAPI"; then
   sed -i 's|^#if defined(SDL_PLATFORM_PRIVATE).*$|#if 1 // koncepcja: forced off for static builds (dlopen breaks on foreign glibc)|' "$DYNAPI"
   echo "patched SDL_dynapi.h"
 fi
-BUILD=/src/build-rv64/static
+grep -q 'koncepcja: forced off' "$DYNAPI" || {
+  echo "SDL dynamic API override was not applied" >&2
+  exit 1
+}
 LIBDIR=/usr/lib/riscv64-linux-gnu
 
 cmake -S /src -B "$BUILD" \
+  -DKONCPC_SDL_SOURCE="$SDL_SRC" \
   -DCMAKE_BUILD_TYPE=Release \
   -DKONCPC_BUILD_MODERN_UI=ON \
   -DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_KMSDRM=OFF -DSDL_ALSA=ON \
