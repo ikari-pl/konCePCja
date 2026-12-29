@@ -18,6 +18,7 @@ class HostStateTest : public ::testing::Test {
   void TearDown() override {
     host_frame_metrics_publish(saved_metrics_);
     g_host_tape = saved_tape_;
+    host_tape_publish(saved_tape_.motor, saved_tape_.playing);
     host_status_publish(saved_status_);
   }
 
@@ -107,3 +108,24 @@ TEST_F(HostStateTest, StatusPublishReplacesTheWholeStatus) {
 }
 
 }  // namespace
+
+TEST_F(HostStateTest, TapeSnapshotOwnsBothRingsAndTheMatchingBlock) {
+  g_host_tape = HostTapeView{};
+  g_host_tape.block_offsets.resize(3);
+  g_host_tape.current_block = 2;
+  host_tape_push_wave(127);
+  host_tape_push_decoded(1);
+  host_tape_publish(true, true);
+  g_host_tape = HostTapeView{};
+  const auto seen = host_tape_scope();
+  EXPECT_EQ(2, seen.current_block);
+  EXPECT_EQ(3, seen.blocks);
+  EXPECT_TRUE(seen.motor && seen.playing);
+  EXPECT_EQ(1, seen.wave_head);
+  EXPECT_EQ(127, seen.wave_buf[0]);
+  EXPECT_EQ(1, seen.decoded_head);
+  EXPECT_EQ(1, seen.decoded_buf[0]);
+  host_tape_publish(false, false);
+  EXPECT_EQ(0, host_tape_scope().decoded_head);
+  EXPECT_EQ(0, host_tape_scope().blocks);
+}

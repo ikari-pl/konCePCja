@@ -132,12 +132,12 @@ std::string cmd_cart(const Words& parts, const std::string& /*line*/) {
 std::string cmd_tape(const Words& parts, const std::string& /*line*/) {
   if (parts.size() < 2) return "ERR 400 bad-args\n";
   subcycle::Machine* mach = subcycle_bridge_machine();
-  if (parts[1] == "play") {
-    CPC.tape_play_button = 0x10;
-    return ok_with_context();
-  }
-  if (parts[1] == "stop") {
-    CPC.tape_play_button = 0;
+  if (parts[1] == "play" || parts[1] == "stop") {
+    CpcPauseLease lease;
+    if (!lease.idle()) return z80_not_idle(lease);
+    CPC.tape_play_button = parts[1] == "play" ? 0x10 : 0;
+    host_tape_publish(CPC.tape_motor, CPC.tape_play_button);
+    lease.restore_run_state();
     return ok_with_context();
   }
   if (parts[1] == "rewind") {
@@ -168,10 +168,13 @@ std::string cmd_tape(const Words& parts, const std::string& /*line*/) {
     // Z80 thread at the frame boundary. Range-checked against the host
     // block table.
     if (!mach) return "ERR 409 subcycle-engine-only\n";
-    if (g_host_tape.block_offsets.empty()) return "ERR 409 no-tape\n";
+    CpcPauseLease lease;
+    if (!lease.idle()) return z80_not_idle(lease);
+    const int nblk = static_cast<int>(g_host_tape.block_offsets.size());
+    lease.restore_run_state();
+    if (nblk == 0) return "ERR 409 no-tape\n";
     try {
       const int blk = std::stoi(parts[2]);
-      const int nblk = static_cast<int>(g_host_tape.block_offsets.size());
       if (blk < 0 || blk >= nblk) return "ERR 400 block-out-of-range\n";
       subcycle_bridge_request_tape_seek(static_cast<uint32_t>(blk));
       return ok_with_context();
@@ -183,6 +186,8 @@ std::string cmd_tape(const Words& parts, const std::string& /*line*/) {
   }
   if (parts[1] == "status") {
     std::ostringstream os;
+    CpcPauseLease lease;
+    if (!lease.idle()) return z80_not_idle(lease);
     os << "OK play=" << (CPC.tape_play_button ? 1 : 0);
     if (mach) {
       TapeRegs tr{};
@@ -198,6 +203,7 @@ std::string cmd_tape(const Words& parts, const std::string& /*line*/) {
     // gate so it reports under either engine. Trailing field: existing
     // parsers keyed to the front of the line are unaffected.
     os << " file=\"" << CPC.tape.file << "\"";
+    lease.restore_run_state();
     os << "\n";
     return os.str();
   }
