@@ -141,6 +141,10 @@ void imgui_render_plotter_preview();
 
 // ── Updates (design §5.3, §5.4); what they show is in update_ui.h ──
 struct UpdaterView;
+class UpdateViewCache;
+// After Pause, draw the notice if it fits and position the action buttons.
+// right_w reserves room for the FPS or PAUSED label.
+void imgui_layout_update_row(float right_w, const UpdateViewCache* cache);
 class CommandPalette;
 // The topbar's update notice for `v`: "konCePCja X is available — What's
 // new · Download · Skip this version · ✕", drawn on the current line. Draws
