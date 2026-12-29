@@ -410,23 +410,44 @@ inline void move_user_files(const std::filesystem::path& src,
     fail(dst.parent_path(), ec);
     return;
   }
-  // Copied under a temporary name and renamed into place: a copy that fails
-  // partway must not leave a truncated file at `dst`, which the next launch
-  // would take for the moved file (and then the next update deletes the
-  // original). A temporary left by a crashed run is replaced.
-  fs::path tmp = dst;
-  tmp += ".koncepcja-tmp";
+  // Install without replacing anything, even if another launch has
+  // populated dst since the check above. A symlink is already atomic.
   if (fs::is_symlink(st)) {
-    fs::remove(tmp, ec);
-    fs::copy_symlink(src, tmp, ec);
+    fs::copy_symlink(src, dst, ec);
   } else {
-    fs::copy_file(src, tmp, fs::copy_options::overwrite_existing, ec);
-  }
-  if (!ec) fs::rename(tmp, dst, ec);
-  if (ec) {
-    fail(src, ec);
+    // Only clean up a name we claimed ourselves. A stale-looking temporary
+    // may be a user's file. The directory is on the destination volume so
+    // linking the finished copy into place is atomic and never clobbers.
+    fs::path staging;
+    // Keep staging distinct even for a file called .koncepcja-move-0
+    // on a case-insensitive volume.
+    const std::string prefix = dst.filename().native().find('.') == 0
+                                   ? "_koncepcja-move-"
+                                   : ".koncepcja-move-";
+    for (unsigned int attempt = 0; attempt < 100; ++attempt) {
+      auto candidate = dst.parent_path() / (prefix + std::to_string(attempt));
+      if (fs::create_directory(candidate, ec)) {
+        staging = std::move(candidate);
+        break;
+      }
+      if (ec && ec != std::errc::file_exists) break;
+    }
+    if (staging.empty()) {
+      fail(dst, ec ? ec : std::make_error_code(std::errc::file_exists));
+      return;
+    }
+    const auto tmp = staging / "copy";
+    fs::copy_file(src, tmp, ec);
+    if (!ec) fs::create_hard_link(tmp, dst, ec);
     std::error_code ignored;
     fs::remove(tmp, ignored);
+    fs::remove(staging, ignored);
+  }
+  if (ec) {
+    if (ec == std::errc::file_exists)
+      out.kept.push_back(src.string());
+    else
+      fail(src, ec);
     return;
   }
   fs::remove(src, ec);

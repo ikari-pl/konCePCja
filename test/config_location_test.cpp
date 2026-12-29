@@ -542,14 +542,27 @@ TEST(WritableDirCache, ResolvesOncePerKey) {
   EXPECT_EQ(3, resolved);
 }
 
-TEST(MoveUserFiles, AStaleTemporaryFromACrashedRunIsReplaced) {
+TEST(MoveUserFiles, DestinationCanItselfHaveATemporaryName) {
+  TempTree t;
+  t.write("app/snap/.koncepcja-move-0", "mine");
+  UserFileMoves r;
+  move_user_files(t.root / "app/snap", t.root / "user/snap", r);
+  ASSERT_EQ(1u, r.moved.size());
+  EXPECT_EQ("mine", t.read("user/snap/.koncepcja-move-0"));
+  EXPECT_FALSE(fs::exists(t.root / "app/snap"));
+}
+
+TEST(MoveUserFiles, TemporaryNamesAlreadyInUseArePreserved) {
   TempTree t;
   t.write("app/imgui.ini", "whole");
-  t.write("profile/imgui.ini.koncepcja-tmp", "trunc");
+  t.write("profile/imgui.ini.koncepcja-tmp", "mine");
+  t.write("profile/.koncepcja-move-0/copy", "other launch");
   UserFileMoves r;
   move_user_files(t.root / "app/imgui.ini", t.root / "profile/imgui.ini", r);
   EXPECT_EQ("whole", t.read("profile/imgui.ini"));
-  EXPECT_FALSE(fs::exists(t.root / "profile/imgui.ini.koncepcja-tmp"));
+  EXPECT_EQ("mine", t.read("profile/imgui.ini.koncepcja-tmp"));
+  EXPECT_EQ("other launch", t.read("profile/.koncepcja-move-0/copy"));
+  EXPECT_FALSE(fs::exists(t.root / "profile/.koncepcja-move-1"));
   EXPECT_FALSE(fs::exists(t.root / "app/imgui.ini"));
   EXPECT_EQ(1u, r.moved.size());
 }
@@ -566,7 +579,7 @@ TEST(MoveUserFiles, AFailedCopyLeavesNothingAtTheDestination) {
                   fs::perms::owner_read | fs::perms::owner_write);
   EXPECT_EQ(1u, r.failed.size());
   EXPECT_FALSE(fs::exists(t.root / "user/snap/a.sna"));
-  EXPECT_FALSE(fs::exists(t.root / "user/snap/a.sna.koncepcja-tmp"));
+  EXPECT_TRUE(fs::is_empty(t.root / "user/snap"));
   BundleMigration migration;
   migration.record(r, "snap_path");
   EXPECT_TRUE(migration.pending());
