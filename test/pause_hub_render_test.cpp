@@ -106,16 +106,6 @@ TEST_F(PauseHubRenderTest, TheMediaRowItselfDraws) {
       << "enabled vs disabled changes colour, not geometry";
 }
 
-TEST_F(PauseHubRenderTest, EjectAndDevToolsDoNotFireUnclicked) {
-  // Rendering must not raise the eject confirmations or toggle DevTools by
-  // itself — only a click may (the buttons share the Media menu's flow).
-  HeadlessImGui gui;
-  gui.settled_frames([] { imgui_render_menu(); });
-  EXPECT_EQ(-1, imgui_state.eject_confirm_drive);
-  EXPECT_FALSE(imgui_state.eject_confirm_tape);
-  EXPECT_FALSE(imgui_state.show_devtools);
-}
-
 TEST_F(PauseHubRenderTest, HandheldTapeButtonsControlPlaybackAndConfirmEject) {
   HeadlessImGui gui;
   bool loaded = false;
@@ -150,4 +140,14 @@ TEST_F(PauseHubRenderTest, HandheldTapeButtonsControlPlaybackAndConfirmEject) {
   EXPECT_EQ(0u, CPC.tape_play_button);
   click(100, 2);
   EXPECT_TRUE(imgui_state.eject_confirm_tape);
+}
+
+TEST_F(PauseHubRenderTest, EjectAndDevToolsDoNotFireUnclicked) {
+  // Rendering must not raise the eject confirmations or toggle DevTools by
+  // itself — only a click may (the buttons share the Media menu's flow).
+  HeadlessImGui gui;
+  gui.settled_frames([] { imgui_render_menu(); });
+  EXPECT_EQ(-1, imgui_state.eject_confirm_drive);
+  EXPECT_FALSE(imgui_state.eject_confirm_tape);
+  EXPECT_FALSE(imgui_state.show_devtools);
 }
