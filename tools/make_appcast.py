@@ -3,7 +3,7 @@
 `update::kFeedUrl` (src/update_core.h).
 
   make_appcast.py --releases releases.json --sigs DIR --out appcast.xml
-                  [--max-items 10] [--min-macos 13.0]
+                  [--max-items 10] [--min-macos 13.0] [--zsync-list FILE]
 
 --releases is the JSON of GitHub's releases API
 (`gh api repos/ikari-pl/konCePCja/releases`). --sigs is a directory holding
@@ -104,15 +104,19 @@ def pub_date(iso):
         when.replace(tzinfo=datetime.timezone.utc))
 
 
+APPIMAGE_ARCHES = ("x86_64", "aarch64")
+LAST_WITHOUT_ZSYNC = (6, 14, 0)
+
+
 def required_assets(version):
     """Match the filenames in the three platform publish jobs."""
     # Releases through 6.14.0 predate AppImageUpdate.
-    suffixes = ("", ".zsync") if tuple(map(int, version.split("."))) > (6, 14, 0) else ("",)
+    suffixes = ("", ".zsync") if tuple(map(int, version.split("."))) > LAST_WITHOUT_ZSYNC else ("",)
     return {
         DMG, EDSIG,
         *(f"koncepcja-windows-{arch}.zip" for arch in ("Win32", "x64", "ARM64")),
         *(f"konCePCja-{version}-{arch}.AppImage{suffix}"
-          for arch in ("x86_64", "aarch64") for suffix in suffixes),
+          for arch in APPIMAGE_ARCHES for suffix in suffixes),
         *(f"koncepcja_{version}-1_{arch}.deb" for arch in ("amd64", "arm64")),
     }
 
@@ -184,6 +188,20 @@ def candidates(releases, sigs_dir):
 
 
 def build_feed(releases, sigs_dir, max_items=10, min_macos="13.0"):
+    return render_feed(candidates(releases, sigs_dir)[:max_items], min_macos)
+
+
+def zsync_list(selected):
+    """Pages downloads only the control files for the first feed item."""
+    if not selected or selected[0][0] <= LAST_WITHOUT_ZSYNC:
+        return ""
+    tag = selected[0][1]["tag_name"]
+    return "".join(f"{tag} konCePCja-{tag[1:]}-{arch}.AppImage.zsync "
+                   f"konCePCja-{arch}.AppImage.zsync\n"
+                   for arch in APPIMAGE_ARCHES)
+
+
+def render_feed(selected, min_macos):
     if not MACOS_RE.fullmatch(min_macos):
         raise ValueError(f"--min-macos {min_macos!r} is not a macOS version")
     lines = [
@@ -195,7 +213,7 @@ def build_feed(releases, sigs_dir, max_items=10, min_macos="13.0"):
         "    <description>konCePCja releases</description>",
         "    <language>en</language>",
     ]
-    for version, rel, sig, date in candidates(releases, sigs_dir)[:max_items]:
+    for version, rel, sig, date in selected:
         v = ".".join(str(n) for n in version)
         tag = rel["tag_name"]
         page = f"{REPO_URL}/releases/tag/{tag}"
@@ -247,6 +265,7 @@ def main(argv=None):
     ap.add_argument("--sigs", required=True,
                     help="directory of <tag>.edsig files")
     ap.add_argument("--out", required=True, help="appcast.xml to write")
+    ap.add_argument("--zsync-list", help="write tag, release asset and Pages name per architecture")
     ap.add_argument("--max-items", type=int, default=10)
     ap.add_argument("--min-macos", default="13.0",
                     help="minimum macOS of a release whose .edsig names none")
@@ -257,7 +276,8 @@ def main(argv=None):
         note(f"{args.releases} is not a list of releases")
         return 1
     try:
-        xml = build_feed(releases, args.sigs, args.max_items, args.min_macos)
+        selected = candidates(releases, args.sigs)[:args.max_items]
+        xml = render_feed(selected, args.min_macos)
     except ValueError as e:
         note(str(e))
         return 1
@@ -268,6 +288,9 @@ def main(argv=None):
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.write(xml)
     os.replace(tmp, args.out)
+    if args.zsync_list:
+        with open(args.zsync_list, "w", encoding="utf-8") as f:
+            f.write(zsync_list(selected))
     print(f"make_appcast: wrote {args.out} with {count} item(s)")
     return 0
 
