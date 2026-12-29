@@ -1,7 +1,7 @@
 /* The update checker thread, driven by a fake fetch and a fake clock, and
  * the transfer rules every real fetcher shares (size cap, cancel, status).
- * Nothing here reaches the network. State changes are awaited by polling
- * status() with a deadline, never by a bare sleep.
+ * Only the Windows cancellation test opens a socket, on loopback. State changes
+ * are awaited by polling status() with a deadline, never by a bare sleep.
  */
 
 #include "update_check.h"
@@ -22,6 +22,7 @@
 #include <thread>
 #include <utility>
 
+#include "net_socket.h"
 #include "update_fetch.h"
 
 namespace {
@@ -695,6 +696,42 @@ TEST(UpdateChecker, SkipDuringARecheckDropsTheKeptOffer) {
 }
 
 // --- What every real fetcher does with the bytes and status it got. ---
+
+#ifdef _WIN32
+TEST(UpdateCheckerFetch, StopCancelsAnUnansweredWinHttpHandshake) {
+  ASSERT_TRUE(net::startup());
+  const auto listener = net::listen_ipv4("127.0.0.1", 0, 1);
+  ASSERT_NE(listener.socket, net::kInvalidSocket);
+  const std::string url =
+      "https://127.0.0.1:" + std::to_string(listener.port) + "/";
+  UpdateChecker checker(
+      [&url](const std::string&, const std::atomic<bool>& cancel) {
+        return update_fetch_https(url, cancel);
+      },
+      clock_at(kNow), Version{6, 10, 0}, utc_midnight);
+  checker.start(Consent::NotAsked, 0, std::nullopt, 3600);
+  checker.check_now();
+  // Wait for the TLS ClientHello, then leave the socket open and silent.
+  // This proves the request reached WinHTTP and the server before stop().
+  net::Socket client = net::kInvalidSocket;
+  if (net::wait_readable(listener.socket, 5000)) {
+    client = net::accept_client(listener.socket);
+  }
+  EXPECT_NE(client, net::kInvalidSocket);
+  if (client != net::kInvalidSocket) {
+    std::uint8_t first = 0;
+    EXPECT_TRUE(net::wait_readable(client, 5000));
+    EXPECT_EQ(1u, net::recv_some(client, &first, 1).bytes);
+    EXPECT_EQ(0x16, first);
+  }
+  const auto start = std::chrono::steady_clock::now();
+  checker.stop();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+  if (client != net::kInvalidSocket) net::close_socket(client);
+  net::close_socket(listener.socket);
+  net::cleanup();
+}
+#endif
 
 TEST(UpdateCheckerFetch, AppendKeepsAtMostOneByteOverTheCap) {
   std::string body;

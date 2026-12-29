@@ -308,7 +308,7 @@ TEST(OptionsRevertSettings, UndoesEditsAndLeavesTheRestOfTheMachineAlone) {
   EXPECT_EQ(-1, live.crtc_type);
   EXPECT_EQ(1, live.joysticks);
   EXPECT_EQ(100u, live.snd_stereo_width);
-  EXPECT_EQ(100u, live.snd_channel_b);
+  EXPECT_EQ(45u, live.snd_channel_b);
   EXPECT_NE(saved.paused, live.paused);
   EXPECT_EQ("new.dsk", live.driveB.file);
   EXPECT_EQ("new.rom", live.rom_file[5]) << "the window restores slots itself";

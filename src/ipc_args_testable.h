@@ -14,6 +14,23 @@
 
 namespace ipc_args {
 
+// `text` in double quotes: a quote or backslash in it escaped with one, a
+// line break as \n or \r, so a reply is always one line.
+inline std::string quoted_field(const std::string& text) {
+  std::string out = "\"";
+  for (char const c : text) {
+    if (c == '\n') {
+      out += "\\n";
+    } else if (c == '\r') {
+      out += "\\r";
+    } else {
+      if (c == '"' || c == '\\') out += '\\';
+      out += c;
+    }
+  }
+  return out + "\"";
+}
+
 inline bool is_blank(char c) { return c == ' ' || c == '\t'; }
 
 // Where the quoted word that opens at `open` closes, or npos when that quote

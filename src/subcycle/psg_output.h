@@ -38,10 +38,14 @@ inline constexpr std::array<long, 32> kPsgDac = {
     24434, 24434, 32278, 32278, 41637, 41637, 52795, 52795, 65536, 65536,
 };
 
-// How the three channels are spread over the two sides, both in percent.
+// How the three channels are spread over the two sides, both in percent. The
+// default is what the boards do: A and C reach their side through 10K each, B
+// reaches both sides through 22K each, so B is 10/22 of them (6128: R130 to
+// R133, 6128 Plus: R164 to R167, GX4000: R64 to R67, in Amstrad's service
+// manuals).
 struct PsgMix {
-  int width = 100;   // 100: A left only, C right only; 0: the same on both
-  int centre = 100;  // how loud B is on each side
+  int width = 100;  // 100: A left only, C right only; 0: the same on both
+  int centre = 45;  // how loud B is on each side
   bool operator==(const PsgMix& o) const {
     return width == o.width && centre == o.centre;
   }

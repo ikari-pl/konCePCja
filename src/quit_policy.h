@@ -20,10 +20,16 @@
 //
 // KONCPC_NO_DIALOGS=1 in the environment suppresses the dialog for every
 // path. Harnesses set it so no test can ever raise a modal.
+inline bool koncpc_quit_can_prompt(bool headless, bool ask_if_unsaved,
+                                   bool dialogs_suppressed) {
+  return !headless && !dialogs_suppressed && ask_if_unsaved;
+}
+
 inline bool koncpc_quit_should_prompt(bool headless, bool ask_if_unsaved,
                                       bool drive_altered,
                                       bool dialogs_suppressed) {
-  return !headless && !dialogs_suppressed && ask_if_unsaved && drive_altered;
+  return koncpc_quit_can_prompt(headless, ask_if_unsaved, dialogs_suppressed) &&
+         drive_altered;
 }
 
 // What a quit with nothing written back would lose: a disc in either drive
