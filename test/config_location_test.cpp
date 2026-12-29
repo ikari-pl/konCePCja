@@ -349,15 +349,16 @@ TEST(ConfigLocation, NestedMacOSSettingsAgreeInEitherOrder) {
     t.write(cwd / "foo/bar/game.cpr", "cart");
     t.write(cwd / "foo/a.sna", "snap");
     BundleMigration migration;
+    std::vector<BundleSettingMove> settings;
     for (bool parent : {parent_first, !parent_first}) {
       const auto* key = parent ? "snap_path" : "cart_path";
       const auto* value = parent ? "foo" : "foo/bar";
       const auto target = config_relocate_out_of_bundle(
           "file", key, value, resources.string(), user.string(), cwd);
       EXPECT_EQ(user / value, fs::path(target));
-      migrate_bundle_setting(cwd / value, resources, user, target, key,
-                             migration);
+      settings.push_back({cwd / value, target, key});
     }
+    migrate_bundle_settings(settings, resources, user, migration);
     EXPECT_FALSE(migration.pending());
     EXPECT_EQ("cart", t.read(user / "foo/bar/game.cpr"));
     EXPECT_EQ("snap", t.read(user / "foo/a.sna"));
@@ -365,6 +366,57 @@ TEST(ConfigLocation, NestedMacOSSettingsAgreeInEitherOrder) {
 }
 
 #ifndef _WIN32
+TEST(ConfigLocation, PendingParentProtectsNestedTargetsInEitherOrder) {
+  for (bool parent_first : {true, false}) {
+    TempTree t;
+    const auto resources = t.root / "Contents/Resources";
+    const auto user = t.root / "user";
+    const auto foo = resources / "foo";
+    t.write(foo / "bar/game.cpr", "cart");
+    fs::create_directory_symlink("bar", foo / "alias");
+    t.write(resources / "foobar/file", "other");
+    std::vector<BundleSettingMove> settings{
+        {foo, user / "foo", "snap_path"},
+        {foo / "bar", user / "foo/bar", "cart_path"},
+        {resources / "foobar", user / "foobar", "tape_path"}};
+    if (!parent_first) std::swap(settings[0], settings[1]);
+    BundleMigration first;
+    migrate_bundle_settings(settings, resources, user, first);
+    first.check_sources(resources.parent_path(), user);
+    EXPECT_TRUE(first.retry("snap_path"));
+    EXPECT_TRUE(first.retry("cart_path"));
+    EXPECT_FALSE(first.retry("tape_path"));
+    EXPECT_EQ("other", t.read(user / "foobar/file"));
+    EXPECT_EQ("cart", t.read(foo / "alias/game.cpr"));
+    EXPECT_FALSE(fs::exists(user / "foo"));
+
+    fs::remove(foo / "alias");
+    BundleMigration next;
+    migrate_bundle_settings(settings, resources, user, next);
+    next.check_sources(resources.parent_path(), user);
+    EXPECT_FALSE(next.pending());
+    EXPECT_EQ("cart", t.read(user / "foo/bar/game.cpr"));
+  }
+}
+
+TEST(ConfigLocation, PendingLegacyTreeProtectsNestedCustomSetting) {
+  TempTree t;
+  const auto resources = t.root / "Contents/Resources";
+  const auto user = t.root / "user";
+  const auto disk = resources / "disk";
+  t.write(disk / "games/game.dsk", "disk");
+  fs::create_directory_symlink("games", disk / "alias");
+  UserFileMoves report;
+  move_user_files(disk, user / "disk", report);
+  BundleMigration migration;
+  migration.record(report, {}, disk);
+  migrate_bundle_settings({{disk / "games", user / "disk/games", "dsk_path"}},
+                          resources, user, migration);
+  EXPECT_TRUE(migration.retry("dsk_path"));
+  EXPECT_EQ("disk", t.read(disk / "alias/game.dsk"));
+  EXPECT_FALSE(fs::exists(user / "disk"));
+}
+
 TEST(ConfigLocation, LinkedSettingsStayPendingAcrossConfigChanges) {
   TempTree t;
   const auto contents = t.root / "Test.app/Contents";

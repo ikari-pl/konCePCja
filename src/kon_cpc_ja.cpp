@@ -3482,13 +3482,13 @@ void koncpc_move_user_files_out_of_bundle() {
   const std::string profile_dir =
       profile.empty() ? std::string()
                       : std::filesystem::path(profile).parent_path().string();
-  UserFileMoves report;
   for (const auto& [from, to] :
        bundle_user_file_moves(bundle, bundle_user_data_dir(), profile_dir)) {
+    UserFileMoves report;
     move_user_files(from, to, report);
+    g_bundle_migration.record(report, {}, from);
+    log_bundle_moves(report);
   }
-  g_bundle_migration.record(report);
-  log_bundle_moves(report);
 }
 
 std::string koncpc_pref_dir() {
@@ -3957,6 +3957,7 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   std::error_code cwd_error;
   const auto cwd = bundle.empty() ? std::filesystem::path{}
                                   : std::filesystem::current_path(cwd_error);
+  std::vector<BundleSettingMove> bundle_moves;
   const auto read_path = [&](const char* section, const char* key,
                              const std::string& fallback) {
     const std::string value =
@@ -3968,8 +3969,7 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
       // custom directory must follow the same relocation as its setting.
       auto source = (cwd / value).lexically_normal();
       if (!source.has_filename()) source = source.parent_path();
-      log_bundle_moves(migrate_bundle_setting(source, bundle, user_dir, moved,
-                                              key, g_bundle_migration));
+      bundle_moves.push_back({source, moved, key});
       LOG_INFO(section << "." << key << ": '" << value
                        << "' is inside the app bundle; using '" << moved
                        << "'");
@@ -4013,6 +4013,10 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   for (const TextSetting& t : text_settings(CPC, chAppPath)) {
     *t.value = t.path ? read_path(t.section, t.key, t.fallback)
                       : conf.getStringValue(t.section, t.key, t.fallback);
+  }
+  for (const auto& report : migrate_bundle_settings(
+           std::move(bundle_moves), bundle, user_dir, g_bundle_migration)) {
+    log_bundle_moves(report);
   }
   CPC.current_snap_path = CPC.snap_path;
   CPC.current_cart_path = CPC.cart_path;

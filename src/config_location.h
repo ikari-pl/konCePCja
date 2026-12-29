@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -303,6 +304,21 @@ class BundleMigration {
     if (!source.empty()) sources_.insert(source);
   }
 
+  // A failed migration may have left a link pointing at this subtree.
+  // Keep the entire tree intact, including when a 6.10 folder was checked
+  // before the custom settings were read.
+  bool defer_if_pending(const std::filesystem::path& source,
+                        const std::string& key) {
+    for (const auto& pending : sources_) {
+      const auto relative = source.lexically_relative(pending);
+      if (!relative.empty() && *relative.begin() != "..") {
+        retry_.insert(key);
+        return true;
+      }
+    }
+    return false;
+  }
+
   // A later launch can use a different -c or omit an -O. Remember custom
   // sources outside the bundle, independently of any one config. Only check
   // for leftovers here: a saved name never authorizes moving a file.
@@ -535,6 +551,33 @@ inline UserFileMoves migrate_bundle_setting(
   }
   migration.record(report, key, source);
   return report;
+}
+
+struct BundleSettingMove {
+  std::filesystem::path source;
+  std::filesystem::path destination;
+  std::string key;
+};
+
+// Normalized paths sort by component, placing parents before descendants.
+// A successful parent move leaves nothing to move below it. A pending
+// parent must keep its descendants in place regardless of INI key order.
+inline std::vector<UserFileMoves> migrate_bundle_settings(
+    std::vector<BundleSettingMove> settings,
+    const std::filesystem::path& resources, const std::filesystem::path& user,
+    BundleMigration& migration) {
+  std::sort(settings.begin(), settings.end(),
+            [](const BundleSettingMove& a, const BundleSettingMove& b) {
+              return a.source < b.source;
+            });
+  std::vector<UserFileMoves> reports;
+  for (const auto& setting : settings) {
+    if (migration.defer_if_pending(setting.source, setting.key)) continue;
+    reports.push_back(migrate_bundle_setting(setting.source, resources, user,
+                                             setting.destination, setting.key,
+                                             migration));
+  }
+  return reports;
 }
 
 // True when this process can create a file in `dir` (which is created first
