@@ -413,8 +413,8 @@ Use `commands` when you only need the list of names.
 #block(breakable: false)[
 #idx("screenshot (IPC)")*screenshot* #h(4pt) Save the machine frame as PNG. The window form needs a graphical window.
 
-`screenshot [<path>`\
-`window <path>]`
+`screenshot [path]`\
+`screenshot window <path>`
 ]
 
 #block(breakable: false)[
