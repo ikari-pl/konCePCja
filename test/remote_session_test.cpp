@@ -144,8 +144,7 @@ class RemoteSessionTest : public ::testing::Test {
       // instruction): the stop is posted while the reply is made, so it
       // follows the reply on the wire.
       c.run = [this](const kcpc::Cause& cause, kcpc::Stamp& stamp) {
-        run_.runs.fetch_add(1);
-        run_.last_cause = cause;
+        run_.note_run(cause);
         kcpc::Event e;
         e.opcode = Opcode::kEvtStopped;
         e.frame = 60;
@@ -264,7 +263,7 @@ TEST_F(RemoteSessionTest, PauseAndRunReachTheCoreAsThisClient) {
   std::uint32_t const me = session_.status().client_id;
   ASSERT_TRUE(session_.call(remote::Command::kPause, kWaitMs).ok());
   EXPECT_EQ(run_.pauses.load(), 1);
-  EXPECT_EQ(run_.last_cause.client, me);
+  EXPECT_EQ(run_.last().cause.client, me);
   EXPECT_TRUE(session_.status().paused);
   ASSERT_TRUE(session_.call(remote::Command::kTogglePause, kWaitMs).ok());
   EXPECT_EQ(run_.runs.load(), 1);
@@ -374,6 +373,41 @@ TEST_F(RemoteSessionTest, ACoreThatGoesAwayIsDisconnectedAndFoundAgain) {
   // Nothing was dropped while it was away, so nothing is owed: no
   // KEYS_RELEASE that would let go of keys other sources hold.
   EXPECT_EQ(input_.count(&kcpc_fake::FakeInput::release_alls), 0);
+}
+
+TEST_F(RemoteSessionTest, AReplacementCoreStartsWithoutTheOldPicture) {
+  start_session(nullptr, 50);
+  publish(7);
+  ASSERT_TRUE(soon([&] { return sink_.count() != 0; }));
+  const int port = server_.port();
+  server_.stop();
+  with_ring_ = false;
+  run_.paused = true;
+  if (!start_server(port, 1) || server_.port() != port)
+    GTEST_SKIP() << "port " << port << " was taken by someone else";
+  ASSERT_TRUE(soon([&] {
+    const auto s = session_.status();
+    return s.link == remote::Link::kConnected && s.core_pid == pid_;
+  }));
+  EXPECT_TRUE(session_.status().paused);
+  EXPECT_EQ(0u, session_.status().seq);
+  std::vector<std::uint8_t> rgb;
+  std::uint64_t seq = 0;
+  bool paused = false;
+  EXPECT_FALSE(session_.copy_shown(rgb, seq, paused));
+  {
+    std::scoped_lock const lock(sink_.mutex);
+    EXPECT_EQ(sink_.last, std::vector<std::uint8_t>(kStride * kHeight));
+  }
+  // The replacement starts its own sequence at one too.
+  ASSERT_TRUE(writer_.init(region_.data(), region_.size(), kWidth, kHeight,
+                           kStride, 100));
+  publish(8);
+  with_ring_ = true;
+  ASSERT_TRUE(soon([&] {
+    return session_.copy_shown(rgb, seq, paused) && rgb == frame_pixels(8);
+  }));
+  EXPECT_EQ(1u, seq);
 }
 
 TEST_F(RemoteSessionTest, AStopThatOvertakesTheRunReplyWins) {
@@ -1177,7 +1211,11 @@ TEST_F(RemoteSessionTest, ThePumpLooksWhileNoFrameComes) {
 TEST_F(RemoteSessionTest, ARingThatNoLongerReadsIsOpenedAgain) {
   start_session(nullptr, /*ring_retry_ms=*/100);
   publish(1);
-  ASSERT_TRUE(soon([&] { return sink_.count() == 1; }));
+  // Opening the ring and the frame event can both present frame 1.
+  ASSERT_TRUE(soon([&] {
+    std::scoped_lock const lock(sink_.mutex);
+    return sink_.last == frame_pixels(1);
+  }));
   ASSERT_TRUE(session_.status().ring);
   auto* header = static_cast<kcpc::FbRingHeader*>(region_.data());
   std::uint32_t const magic = header->magic.load();

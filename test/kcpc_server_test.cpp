@@ -973,11 +973,11 @@ TEST_F(KcpcReadsTest, MemReadPassesTheRequestThrough) {
   exchange(Opcode::kMemRead, 2,
            mem_read_payload(kcpc::MemSpace::kRomUpper, 7, 0x1234, 0x20), frame);
   ASSERT_EQ(frame.status(), Status::kOk);
-  EXPECT_EQ(reads_.last.space,
+  EXPECT_EQ(reads_.last().space,
             static_cast<std::uint8_t>(kcpc::MemSpace::kRomUpper));
-  EXPECT_EQ(reads_.last.bank, 7);
-  EXPECT_EQ(reads_.last.addr, 0x1234U);
-  EXPECT_EQ(reads_.last.len, 0x20U);
+  EXPECT_EQ(reads_.last().bank, 7);
+  EXPECT_EQ(reads_.last().addr, 0x1234U);
+  EXPECT_EQ(reads_.last().len, 0x20U);
   ASSERT_EQ(frame.payload.size(), kcpc::kMemReadReplyOverhead + 0x20U);
   for (std::uint32_t i = 0; i < 0x20; ++i) {
     ASSERT_EQ(frame.payload[kcpc::kMemReadReplyOverhead + i],
@@ -1488,9 +1488,9 @@ TEST_F(KcpcControlTest, RegsSetPassesTheMaskAndRepliesWithTheBlock) {
            frame);
   ASSERT_EQ(frame.status(), Status::kOk);
   EXPECT_EQ(frame.payload.size(), 4U + 12U + kcpc::kRegsSize);
-  EXPECT_EQ(writes_.last_mask, 1U << 3);
-  EXPECT_EQ(writes_.last_regs.hl, 0xBEEF);
-  EXPECT_EQ(writes_.last_regs.pc, 0x1234);
+  EXPECT_EQ(writes_.last().mask, 1U << 3);
+  EXPECT_EQ(writes_.last().regs.hl, 0xBEEF);
+  EXPECT_EQ(writes_.last().regs.pc, 0x1234);
 
   kcpc::Reader r(frame.payload);
   r.skip(4);
@@ -1541,7 +1541,7 @@ TEST_F(KcpcControlTest, RegsSetRefusesWhatCannotBeSet) {
   // An empty mask is a valid way to ask for the block.
   exchange(*client, Opcode::kRegsSet, id++, regs_set_payload(0, good), frame);
   EXPECT_EQ(frame.status(), Status::kOk);
-  EXPECT_EQ(writes_.last_mask, 0U);
+  EXPECT_EQ(writes_.last().mask, 0U);
 }
 
 TEST_F(KcpcControlTest, MemWritePassesTheBytesThrough) {
@@ -1560,16 +1560,16 @@ TEST_F(KcpcControlTest, MemWritePassesTheBytesThrough) {
   kcpc::Stamp stamp;
   ASSERT_TRUE(kcpc::read_stamp(r, stamp));
   EXPECT_EQ(stamp.frame, 91U);
-  EXPECT_EQ(writes_.last_write.space,
+  EXPECT_EQ(writes_.last().write.space,
             static_cast<std::uint8_t>(kcpc::MemSpace::kPhysRam));
-  EXPECT_EQ(writes_.last_write.addr, 0x8123U);
-  EXPECT_EQ(writes_.written, data);
+  EXPECT_EQ(writes_.last().write.addr, 0x8123U);
+  EXPECT_EQ(writes_.last().written, data);
 
   // No bytes at all is a write of nothing, and still a write.
   exchange(*client, Opcode::kMemWrite, 3,
            mem_write_payload(kcpc::MemSpace::kCpuRam, 0x10000, {}), frame);
   EXPECT_EQ(frame.status(), Status::kOk);
-  EXPECT_TRUE(writes_.written.empty());
+  EXPECT_TRUE(writes_.last().written.empty());
 }
 
 TEST_F(KcpcControlTest, MemWriteRefusesTheSpacesThatAreNotRam) {
@@ -1903,9 +1903,9 @@ TEST_F(KcpcEventsTest, AnEventFollowsTheResponseToTheRequestThatCausedIt) {
   EXPECT_EQ(event_frame(frame), 56U);
   expect_event(*controller, Opcode::kEvtStopped, frame);
   EXPECT_EQ(event_frame(frame), 999U) << "events arrive in the order posted";
-  EXPECT_EQ(run_.last_cause.client, hello.client_id - 1)
+  EXPECT_EQ(run_.last().cause.client, hello.client_id - 1)
       << "the machine is told which client asked";
-  EXPECT_EQ(run_.last_cause.request, 3U);
+  EXPECT_EQ(run_.last().cause.request, 3U);
 }
 
 TEST_F(KcpcEventsTest, RunControlNeedsControlAndRunStateDoesNot) {
@@ -1943,8 +1943,8 @@ TEST_F(KcpcEventsTest, RunControlNeedsControlAndRunStateDoesNot) {
   ASSERT_EQ(frame.status(), Status::kOk);
   EXPECT_EQ(frame.payload.size(), 4U + 12U);
   EXPECT_EQ(run_.runs, 1);
-  EXPECT_EQ(run_.last_cause.client, controller_hello.client_id);
-  EXPECT_EQ(run_.last_cause.request, 2U);
+  EXPECT_EQ(run_.last().cause.client, controller_hello.client_id);
+  EXPECT_EQ(run_.last().cause.request, 2U);
 
   run_.refuse = Status::kBusy;
   exchange(*controller, Opcode::kPause, 3, {}, frame);
@@ -1958,10 +1958,10 @@ TEST_F(KcpcEventsTest, ResetPassesTheStayPausedFlag) {
   Frame frame;
   exchange(*controller, Opcode::kReset, 2, {1, 0, 0, 0}, frame);
   ASSERT_EQ(frame.status(), Status::kOk);
-  EXPECT_TRUE(run_.last_stay_paused);
+  EXPECT_TRUE(run_.last().stay_paused);
   exchange(*controller, Opcode::kReset, 3, {0, 0, 0, 0}, frame);
   ASSERT_EQ(frame.status(), Status::kOk);
-  EXPECT_FALSE(run_.last_stay_paused);
+  EXPECT_FALSE(run_.last().stay_paused);
   exchange(*controller, Opcode::kReset, 4, {1}, frame);
   EXPECT_EQ(frame.status(), Status::kBadPayload) << "three reserved bytes";
   EXPECT_EQ(run_.resets, 2);
@@ -1995,14 +1995,14 @@ TEST_F(KcpcEventsTest, StepIsCheckedBeforeTheMachineIsAsked) {
   exchange(*controller, Opcode::kStep, 7, step_payload(in, 0), frame);
   ASSERT_EQ(frame.status(), Status::kOk);
   EXPECT_EQ(frame.payload.size(), 4U) << "the reply is the status alone";
-  EXPECT_EQ(run_.last_step.mode, in);
-  EXPECT_EQ(run_.last_step.count, 1U) << "count 0 means 1";
-  EXPECT_EQ(run_.last_cause.request, 7U);
+  EXPECT_EQ(run_.last().step.mode, in);
+  EXPECT_EQ(run_.last().step.count, 1U) << "count 0 means 1";
+  EXPECT_EQ(run_.last().cause.request, 7U);
 
   exchange(*controller, Opcode::kStep, 8,
            step_payload(frames, kcpc::kMaxStepInCount + 1), frame);
   ASSERT_EQ(frame.status(), Status::kOk) << "the limit is step in's";
-  EXPECT_EQ(run_.last_step.count, kcpc::kMaxStepInCount + 1);
+  EXPECT_EQ(run_.last().step.count, kcpc::kMaxStepInCount + 1);
 
   run_.refuse = Status::kBusy;  // a step is already in progress
   exchange(*controller, Opcode::kStep, 9, step_payload(in, 1), frame);
@@ -2302,7 +2302,7 @@ TEST_F(KcpcBreakpointsTest, AnyoneListsAndOnlyTheControllerEdits) {
   conditional.pass_count = 3;
   conditional.hit_count = 2;
   conditional.condition = "a = 5";
-  bps_.entries = {conditional, watch_bp(0x9000, 16, kcpc::kBpAccessBoth)};
+  bps_.set_entries({conditional, watch_bp(0x9000, 16, kcpc::kBpAccessBoth)});
   exchange(*observer, Opcode::kBpList, id++, {}, frame);
   ASSERT_EQ(frame.status(), Status::kOk);
   kcpc::Reader r(frame.payload);
@@ -2371,9 +2371,9 @@ TEST_F(KcpcBreakpointsTest, AnEntryIsCheckedBeforeTheMachineIsAsked) {
            bp_payload(watch_bp(0xFFFE, 2, kcpc::kBpAccessRead)), frame);
   ASSERT_EQ(frame.status(), Status::kOk);
   EXPECT_EQ(reply_generation(frame), 41U);
-  EXPECT_EQ(bps_.last_entry.addr, 0xFFFEU);
-  EXPECT_EQ(bps_.last_cause.client, hello.client_id);
-  EXPECT_EQ(bps_.last_cause.request, id);
+  EXPECT_EQ(bps_.last().entry.addr, 0xFFFEU);
+  EXPECT_EQ(bps_.last().cause.client, hello.client_id);
+  EXPECT_EQ(bps_.last().cause.request, id);
   ++id;
 
   // The entry the delete names is on the machine's list (a delete of one
@@ -2383,19 +2383,22 @@ TEST_F(KcpcBreakpointsTest, AnEntryIsCheckedBeforeTheMachineIsAsked) {
   io.access = kcpc::kBpAccessWrite;
   io.addr = 0x7F00;
   io.len_or_mask = 0xFF00;
-  bps_.entries.push_back(io);
+  {
+    std::scoped_lock const lock(bps_.mutex);
+    bps_.entries.push_back(io);
+  }
   exchange(*controller, Opcode::kBpDel, id++,
            bp_del_payload(static_cast<std::uint8_t>(kcpc::BpKind::kIo), 0x7F00,
                           0xFF00),
            frame);
   ASSERT_EQ(frame.status(), Status::kOk);
   EXPECT_EQ(reply_generation(frame), 42U);
-  EXPECT_EQ(bps_.last_del.addr, 0x7F00U);
-  EXPECT_EQ(bps_.last_del.len_or_mask, 0xFF00U);
+  EXPECT_EQ(bps_.last().del.addr, 0x7F00U);
+  EXPECT_EQ(bps_.last().del.len_or_mask, 0xFF00U);
 
   exchange(*controller, Opcode::kBpClear, id++, {kcpc::kBpKindAll}, frame);
   ASSERT_EQ(frame.status(), Status::kOk);
-  EXPECT_EQ(bps_.last_clear_kind, kcpc::kBpKindAll);
+  EXPECT_EQ(bps_.last().clear_kind, kcpc::kBpKindAll);
 }
 
 TEST_F(KcpcBreakpointsTest, TheMachinesRefusalsKeepTheirStatusAndWords) {
@@ -2405,13 +2408,22 @@ TEST_F(KcpcBreakpointsTest, TheMachinesRefusalsKeepTheirStatusAndWords) {
   Frame frame;
 
   bps_.refuse = Status::kBadPayload;
-  bps_.refusal = "the condition does not parse: unexpected ')'";
+  {
+    std::scoped_lock const lock(bps_.mutex);
+    bps_.refusal = "the condition does not parse: unexpected ')'";
+  }
   exchange(*controller, Opcode::kBpAdd, 2, bp_payload(exec_bp(0x4000)), frame);
   EXPECT_EQ(frame.status(), Status::kBadPayload);
-  EXPECT_EQ(frame.message(), bps_.refusal);
+  {
+    std::scoped_lock const lock(bps_.mutex);
+    EXPECT_EQ(frame.message(), bps_.refusal);
+  }
 
   bps_.refuse = Status::kLimitReached;
-  bps_.refusal.clear();
+  {
+    std::scoped_lock const lock(bps_.mutex);
+    bps_.refusal.clear();
+  }
   exchange(*controller, Opcode::kBpAdd, 3, bp_payload(exec_bp(0x4000)), frame);
   EXPECT_EQ(frame.status(), Status::kLimitReached);
   EXPECT_NE(frame.message().find("32"), std::string::npos) << frame.message();
@@ -2462,9 +2474,9 @@ TEST_F(KcpcBreakpointsTest, TheWalkingStepsReachTheMachineWithADeadline) {
   exchange(*controller, Opcode::kStep, 2, step_payload(over, 0), frame);
   ASSERT_EQ(frame.status(), Status::kOk);
   EXPECT_EQ(frame.payload.size(), 4U);
-  EXPECT_EQ(run_.last_step.mode, over);
-  EXPECT_EQ(run_.last_step.count, 1U) << "count 0 means 1";
-  EXPECT_EQ(run_.last_step.timeout_ms, kcpc::kDefaultStepTimeoutMs)
+  EXPECT_EQ(run_.last().step.mode, over);
+  EXPECT_EQ(run_.last().step.count, 1U) << "count 0 means 1";
+  EXPECT_EQ(run_.last().step.timeout_ms, kcpc::kDefaultStepTimeoutMs)
       << "timeout 0 means the default";
 
   kcpc::Writer w;
@@ -2475,21 +2487,21 @@ TEST_F(KcpcBreakpointsTest, TheWalkingStepsReachTheMachineWithADeadline) {
   kcpc::write_step_request(w, step);
   exchange(*controller, Opcode::kStep, 3, w.take(), frame);
   ASSERT_EQ(frame.status(), Status::kOk);
-  EXPECT_EQ(run_.last_step.addr, 0xBB5AU);
-  EXPECT_EQ(run_.last_step.timeout_ms, 250U);
+  EXPECT_EQ(run_.last().step.addr, 0xBB5AU);
+  EXPECT_EQ(run_.last().step.timeout_ms, 250U);
 
   // Step over has no instruction limit: its deadline bounds it.
   exchange(*controller, Opcode::kStep, 4,
            step_payload(over, kcpc::kMaxStepInCount + 1), frame);
   ASSERT_EQ(frame.status(), Status::kOk);
-  EXPECT_EQ(run_.last_step.count, kcpc::kMaxStepInCount + 1);
+  EXPECT_EQ(run_.last().step.count, kcpc::kMaxStepInCount + 1);
 
   // A frame step has no deadline, and is not given one.
   exchange(*controller, Opcode::kStep, 5,
            step_payload(static_cast<std::uint8_t>(kcpc::StepMode::kFrames), 2),
            frame);
   ASSERT_EQ(frame.status(), Status::kOk);
-  EXPECT_EQ(run_.last_step.timeout_ms, 0U);
+  EXPECT_EQ(run_.last().step.timeout_ms, 0U);
 
   run_.refuse = Status::kLimitReached;  // no comparator for the one-shot bp
   exchange(*controller, Opcode::kStep, 6, step_payload(over, 1), frame);
