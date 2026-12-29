@@ -32,7 +32,8 @@
 // Frames. The pump copies the ring's latest frame into ONE buffer of its
 // own, whose address never changes, and hands that buffer to the FrameSink
 // (the presenter caches its view of the frame by address, beads-3sp.2). The
-// sink runs on the pump, or on the session thread for refresh_and_copy(),
+// sink runs on the pump, or on the session thread for refresh_and_copy()
+// and to blank the picture when connecting to a different process,
 // never on both at once: it runs with frame_mutex_ held. So a slow sink (the
 // window rebuilt for fullscreen) holds up what needs that lock on the
 // session thread too: opening or closing the ring (a reconnect, a ring
@@ -296,7 +297,7 @@ class Session {
   kcpc::Status refresh_and_copy(std::vector<std::uint8_t>& rgb24,
                                 std::uint64_t& seq, bool& paused,
                                 int timeout_ms);
-  // The frame shown last, copied; false before the first.
+  // The frame shown last, copied. False until this core has shown one.
   bool copy_shown(std::vector<std::uint8_t>& rgb24, std::uint64_t& seq,
                   bool& paused) const;
   // Wakes the session thread for its service (a window asked for data the
@@ -325,6 +326,7 @@ class Session {
   // Asks the pump to show the ring's latest frame, even the one shown.
   void request_show();
   void close_ring();
+  void clear_previous_frame();
   // `why` says why the link went down, when it does.
   bool connect_once(std::string& why);
   void serve(std::string& why);
