@@ -135,11 +135,8 @@ void Session::stop() {
 }
 
 Status Session::status() const {
-  Status s;
-  {
-    std::scoped_lock const lock(mutex_);
-    s = status_;
-  }
+  std::scoped_lock const lock(mutex_);
+  Status s = status_;
   // The client folds every change of control in as it arrives (HELLO,
   // RUN_STATE, EVT_CONTROL_CHANGED), atomically.
   s.controller = s.link == Link::kConnected ? client_.controller() : 0;
@@ -608,9 +605,11 @@ void Session::serve(std::string& why) {
   // How long the service said it can wait; -1: until woken. 0 at first: a
   // new connection is served at once.
   int service_wait_ms = options_.service != nullptr ? 0 : -1;
+  std::int64_t retry_state_ns = 0;
   while (true) {
-    std::deque<std::shared_ptr<Job>> jobs;
+    std::size_t job_count = 0;
     std::uint32_t wanted = 1;
+    bool resync = false;
     {
       int wait_ms = options_.idle_check_ms;
       if (service_wait_ms >= 0) wait_ms = std::min(wait_ms, service_wait_ms);
@@ -618,19 +617,53 @@ void Session::serve(std::string& why) {
       // Frames are the pump's: it wakes this thread (wake_pending_) when
       // its pacing wants another EVT_FRAME interval.
       cv_.wait_for(lock, std::chrono::milliseconds(wait_ms), [this] {
-        return stopping_ || !jobs_.empty() || !input_.empty() || wake_pending_;
+        // Deferred commands must not spin the loop during a busy retry.
+        return stopping_ || wake_pending_ ||
+               (!resync_pending_ && (!jobs_.empty() || !input_.empty()));
       });
       wake_pending_ = false;
       if (stopping_) {
         why = "the frontend is closing";
         return;
       }
-      jobs.swap(jobs_);
+      job_count = jobs_.size();
       wanted = wanted_interval_;
+      if (resync_pending_ && now_ns() >= retry_state_ns)
+        resync = std::exchange(resync_pending_, false);
     }
-    // Input first: a key waits for nothing but the requests before it.
+    // Refresh before sending input or toggling pause. The client folds in
+    // the controller on its reader thread, in wire order. A second overrun
+    // during the request stays pending for the next turn.
+    if (resync) {
+      kcpc::RunState state;
+      const auto asked_at = run_events();
+      if (client_.run_state(state).ok()) {
+        apply_run_state_reply(state.stamp.paused, asked_at);
+        std::scoped_lock const lock(mutex_);
+        if (!client_.is_controller()) {
+          sent_shadow_.fill(0);
+          rebuild_shadow_locked();
+        }
+      } else {
+        retry_state_ns =
+            now_ns() + (std::int64_t{options_.idle_check_ms} * 1'000'000);
+        std::scoped_lock const lock(mutex_);
+        resync_pending_ = true;
+      }
+    }
     send_input();
-    for (const auto& job : jobs) {
+    for (std::size_t i = 0; i < job_count; ++i) {
+      std::shared_ptr<Job> job;
+      {
+        // An overrun can arrive during the refresh or any earlier command.
+        // Leave the remaining jobs queued until the state is current.
+        std::scoped_lock const lock(mutex_);
+        if (resync_pending_) break;
+        job = std::move(jobs_.front());
+        jobs_.pop_front();
+        // Decide a toggle at the same instant as the overrun check.
+        job->paused = status_.paused;
+      }
       run_job(*job);
       {
         std::scoped_lock const lock(mutex_);
@@ -677,7 +710,7 @@ Session::Subscribed Session::subscribe_interval(std::uint32_t interval) {
 
 void Session::run_job(Job& job) {
   if (!job.refresh) {
-    job.result = run_command(job.command);
+    job.result = run_command(job.command, job.paused);
     return;
   }
   bool ring = false;
@@ -716,26 +749,21 @@ void Session::run_job(Job& job) {
   job.copy_status = kcpc::Status::kOk;
 }
 
-kcpc::Result Session::run_command(Command command) {
+kcpc::Result Session::run_command(Command command, bool paused) {
   kcpc::Result r;
   kcpc::Stamp stamp;
-  bool paused = false;
-  {
-    std::scoped_lock const lock(mutex_);
-    paused = status_.paused;
-  }
   std::uint64_t const asked_at = run_events();
   switch (command) {
     case Command::kTogglePause:
-      return run_command(paused ? Command::kRun : Command::kPause);
     case Command::kPause:
-      r = client_.pause(stamp);
+    case Command::kRun: {
+      bool const pause = command == Command::kTogglePause
+                             ? !paused
+                             : command == Command::kPause;
+      r = pause ? client_.pause(stamp) : client_.run(stamp);
       if (r.ok()) apply_run_state_reply(stamp.paused, asked_at);
       break;
-    case Command::kRun:
-      r = client_.run(stamp);
-      if (r.ok()) apply_run_state_reply(stamp.paused, asked_at);
-      break;
+    }
     case Command::kTakeControl: {
       kcpc::ControlReply reply;
       r = client_.acquire_control(/*force=*/true, reply);
@@ -872,12 +900,12 @@ bool Session::show_latest_locked(bool force) {
 }
 
 void Session::send_input() {
-  std::deque<InputOp> ops;
+  std::size_t count = 0;
   {
     std::scoped_lock const lock(mutex_);
-    ops.swap(input_);
+    count = input_.size();
   }
-  if (ops.empty()) return;
+  if (count == 0) return;
   std::uint64_t sent = 0;
   std::uint64_t dropped = 0;
   bool lost_release = false;  // a release that may not have reached the core
@@ -894,7 +922,20 @@ void Session::send_input() {
     if (!notice.empty()) notice += "; ";
     notice += how;
   };
-  for (const InputOp& op : ops) {
+  for (std::size_t i = 0; i < count; ++i) {
+    InputOp op;
+    std::uint64_t epoch = 0;
+    {
+      std::scoped_lock const lock(mutex_);
+      // A KEY reply can arrive behind an overrun. Leave unsent lines at
+      // the front, except for a batch or paste we already have to discard.
+      if (resync_pending_ && !abandoned &&
+          (cut_paste == 0 || input_.front().paste != cut_paste))
+        break;
+      op = std::move(input_.front());
+      input_.pop_front();
+      epoch = control_epoch_;
+    }
     bool const connected = client_.connected();
     if (abandoned || !connected || !client_.is_controller() ||
         (op.paste != 0 && op.paste == cut_paste)) {
@@ -917,11 +958,6 @@ void Session::send_input() {
         }
       }
       continue;
-    }
-    std::uint64_t epoch = 0;
-    {
-      std::scoped_lock const lock(mutex_);
-      epoch = control_epoch_;
     }
     kcpc::Result r;
     switch (op.kind) {
@@ -1020,6 +1056,7 @@ void Session::set_down(const std::string& why) {
     status_.ring = false;
     status_.failures = backoff_.failures();
     status_.why = why;
+    resync_pending_ = false;
     frame_pending_ = false;
     stop_pending_ = false;
     show_pending_ = false;
@@ -1068,7 +1105,9 @@ void Session::on_event(const kcpc::ClientEvent& event) {
         status_.run_events = ++run_events_;
         break;
       case kcpc::Opcode::kEvtOverrun:
-        // Events were lost: show the latest frame whatever came of them.
+        // Both a stop and a transfer of control may have been lost.
+        resync_pending_ = true;
+        wake_pending_ = true;
         stop_pending_ = true;
         break;
       case kcpc::Opcode::kEvtControlChanged:
