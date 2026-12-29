@@ -43,6 +43,14 @@ def release(tag, *, signed=True, draft=False, prerelease=False,
     assets = [{"name": "konCePCja.dmg", "size": size}]
     if signed:
         assets.append({"name": "konCePCja.dmg.edsig", "size": 120})
+    v = tag[1:]
+    for name in ("koncepcja-windows-Win32.zip", "koncepcja-windows-x64.zip",
+                 "koncepcja-windows-ARM64.zip", f"konCePCja-{v}-x86_64.AppImage",
+                 f"konCePCja-{v}-aarch64.AppImage", f"koncepcja_{v}-1_amd64.deb",
+                 f"koncepcja_{v}-1_arm64.deb"):
+        assets.append({"name": name, "size": 2000})
+    for asset in assets:
+        asset["state"] = "uploaded"
     return {"tag_name": tag, "draft": draft, "prerelease": prerelease,
             "published_at": None if draft else date, "assets": assets}
 
@@ -140,6 +148,73 @@ class MakeAppcastTest(unittest.TestCase):
                          if a["name"] != "konCePCja.dmg"]
         self.assertEqual([], versions(build([rel],
                                             {"v6.2.0": sig_line(1, 1000)})))
+
+    def test_both_zsync_files_required_after_last_legacy_release(self):
+        old = release("v6.14.0")
+        new = release("v6.14.1")
+        sigs = {r["tag_name"]: sig_line(1, 1000) for r in (old, new)}
+        for arch in ("x86_64", "aarch64"):
+            asset = {"name": f"konCePCja-6.14.1-{arch}.AppImage.zsync",
+                     "size": 0, "state": "uploaded"}
+            new["assets"].append(asset)
+            self.assertEqual(["6.14.0"], versions(build([new, old], sigs)))
+            asset["size"] = 100
+            asset["state"] = "starter"
+            self.assertEqual(["6.14.0"], versions(build([new, old], sigs)))
+            asset["state"] = "uploaded"
+        self.assertEqual(["6.14.1", "6.14.0"], versions(build([new, old], sigs)))
+
+    def test_pages_controls_follow_the_feed_through_a_partial_release(self):
+        old, new = release("v6.15.0"), release("v6.16.0")
+        for rel in (old, new):
+            version = rel["tag_name"][1:]
+            for arch in ("x86_64", "aarch64"):
+                name = f"konCePCja-{version}-{arch}.AppImage.zsync"
+                rel["assets"].append({"name": name, "size": 100, "state": "uploaded"})
+
+        with tempfile.TemporaryDirectory() as d:
+            releases = os.path.join(d, "releases.json")
+            feed = os.path.join(d, "appcast.xml")
+            controls = os.path.join(d, "controls")
+            for tag in ("v6.14.0", "v6.15.0", "v6.16.0"):
+                with open(os.path.join(d, tag + ".edsig"), "w") as f:
+                    f.write(sig_line(1, 1000))
+
+            def check(rels, version, arches=("x86_64", "aarch64")):
+                with open(releases, "w") as f:
+                    json.dump(rels, f)
+                self.assertEqual(0, make_appcast.main([
+                    "--releases", releases, "--sigs", d, "--out", feed,
+                    "--zsync-list", controls]))
+                with open(feed) as f:
+                    self.assertEqual(version, versions(f.read())[0])
+                with open(controls) as f:
+                    self.assertEqual([
+                        f"v{version} konCePCja-{version}-{arch}.AppImage.zsync "
+                        f"konCePCja-{arch}.AppImage.zsync" for arch in arches
+                    ], f.read().splitlines())
+
+            # Both AppImages are ready, but a different package is still uploading.
+            deb = next(a for a in new["assets"] if a["name"].endswith(".deb"))
+            deb["state"] = "starter"
+            check([old, new], "6.15.0")
+            deb["state"] = "uploaded"
+            check([old, new], "6.16.0")
+            check([release("v6.14.0")], "6.14.0", arches=())
+
+    def test_last_upload_on_any_platform_unlocks_the_release(self):
+        old = release("v6.1.0")
+        new = release("v6.2.0")
+        sigs = {r["tag_name"]: sig_line(1, 1000) for r in (old, new)}
+        for asset in new["assets"]:
+            for change in ({"state": "starter"}, {"size": 0},
+                           {"name": "another-version-" + asset["name"]}):
+                with self.subTest(asset=asset["name"], change=change):
+                    saved = asset.copy()
+                    asset.update(change)
+                    self.assertEqual(["6.1.0"], versions(build([new, old], sigs)))
+                    asset.update(saved)
+        self.assertEqual(["6.2.0", "6.1.0"], versions(build([new, old], sigs)))
 
     def test_bad_signature_files_are_skipped(self):
         bad = {

@@ -22,7 +22,7 @@ Small build, packaging and data helper scripts that a developer or a packaging j
 | `unit-test-shards.sh` | Runs the unit suite (`./test_runner`, or the binary `TEST_RUNNER` names) in parallel processes (default: one per core, plus one for the suites that need a port to themselves and one for those that start the IPC server), each with its own temporary directory. Prints the log of a part that failed. Every CI job that runs the unit suite uses it, Windows (Git Bash) included. |
 | `fetch-z80-sst.sh` | Downloads SingleStepTests Z80 JSON into `test/hw/sst/` (trimmed slice, default 100 cases per opcode). Needs `curl` and `jq`. |
 | `dsk_add_file.py` | `dsk_add_file.py <disk.dsk> <host_file> <CPM_NAME.EXT>`: adds a file to an Extended DSK in CPC Data format (sectors `$C1`-`$C9`, 1K blocks). |
-| `appimage/build-appimage.sh` | Builds `release/linux-packages/konCePCja-<version>-<arch>.AppImage`. Run through `make appimage`, which sets `VERSION`. |
+| `appimage/build-appimage.sh` | Builds `release/linux-packages/konCePCja-<version>-<arch>.AppImage` and its matching `.zsync` control file. The embedded URL is stable on Pages and the control file points to the versioned GitHub download. Run through `make appimage`, which sets `VERSION`. |
 | `appimage/AppRun` | Entry point inside the AppImage; passes `-O system.resources_path=...` and `-O rom.rom_path=...` so nothing is written back into the user's config. |
 
 ## Subdirectories

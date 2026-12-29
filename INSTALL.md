@@ -190,7 +190,18 @@ Build on the oldest system you want the package to install on.
 `release/koncepcja-linux/koncepcja-<version>/` (vendored SDL3 sources
 included), from which `dpkg-buildpackage` also works.
 
+### Updating an AppImage
+
+Keep the AppImage somewhere you can write to. Open it with AppImageUpdate
+to fetch the newest complete release for the same CPU architecture. The matching
+`.zsync` file is for the updater. You only need the AppImage itself.
+Older images without update information need one manual download first.
+Use your package manager for a Debian installation.
+
 ### Building the AppImage
+
+Install `zsync` for the `zsyncmake` tool. The build checks the embedded
+update information and the size and URL in the generated control file.
 
 From a checkout with submodules, with the same build dependencies installed
 (plus `curl`):
