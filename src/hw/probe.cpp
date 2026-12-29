@@ -356,13 +356,6 @@ int probe_exec_at(const Device* dev, uint16_t addr) {
   return 0;
 }
 
-int probe_exec_within(const Device* dev, uint16_t addr, uint16_t n) {
-  probe_state const* p = self_of(dev->self);
-  for (int i = 0; i < p->exec_count; ++i)
-    if (static_cast<uint16_t>(p->exec[i] - addr) < n) return 1;
-  return 0;
-}
-
 void probe_batch_resume(const Device* dev, uint64_t masters) {
   probe_state* p = self_of(dev->self);
   // The per-cycle tick counts only while the probe has work (probe_tick's

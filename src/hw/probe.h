@@ -95,8 +95,6 @@ int probe_armed(const Device* dev);
 int probe_watch_armed(const Device* dev);
 /* Nonzero when `addr` is an exec breakpoint. */
 int probe_exec_at(const Device* dev, uint16_t addr);
-/* Nonzero when an exec breakpoint lies in [addr, addr + n) (wrapping). */
-int probe_exec_within(const Device* dev, uint16_t addr, uint16_t n);
 /* A batch driver ran `masters` master cycles without ticking the probe and
  * stopped at an instruction boundary (the CPU's strobes released): count
  * the cycles as the per-cycle ticks would have, and take the edge latches as

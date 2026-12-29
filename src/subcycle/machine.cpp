@@ -1686,7 +1686,6 @@ uint8_t Machine::fsb_int_ack(void* ctx, uint64_t now) {
 // DD/FD prefixes, and the second opcode byte after CB or ED (after DD/FD CB the
 // displacement and the opcode are plain reads).
 bool Machine::fs_fetches_exec_bp(uint16_t pc) const {
-  if (probe_exec_within(&prdev_, pc, 6) == 0) return false;  // the usual case
   uint16_t a = pc;
   bool indexed = false;
   for (int k = 0; k < 5; ++k, ++a) {
@@ -1705,7 +1704,9 @@ bool Machine::fs_fetches_exec_bp(uint16_t pc) const {
       return probe_exec_at(&prdev_, static_cast<uint16_t>(a + 1)) != 0;
     return false;
   }
-  return probe_exec_at(&prdev_, a) != 0;
+  // DD/FD prefixes can repeat without a length limit. Let the per-cycle
+  // probe handle the entire instruction once the lookahead is exhausted.
+  return true;
 }
 
 bool Machine::run_frame_fast(VideoRegs& vr, uint32_t target, long budget) {

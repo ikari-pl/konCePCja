@@ -512,7 +512,9 @@ TEST(SubcycleMachine, FastStopsAtBreakpointsWhereWakeDoes) {
       0xED, 0x44,              // 800A NEG           (M1 at 800A, 800B)
       0x06, 0x40,              // 800C LD B,#40
       0x10, 0xFE,              // 800E DJNZ $
-      0x18, 0xEE,              // 8010 JR #8000
+      0xDD, 0xFD, 0xDD, 0xFD,  // 8010 redundant prefixes
+      0xDD, 0xFD, 0xED, 0x44,  // 8014 NEG (M1 at 8017)
+      0x18, 0xE6,              // 8018 JR #8000
   };
   // As PlusCartBoot.FastTierMatchesWakeOnMidFrameModeSplits: the side that
   // would begin first gets NOPs before the program.
@@ -531,7 +533,7 @@ TEST(SubcycleMachine, FastStopsAtBreakpointsWhereWakeDoes) {
     Z80Regs r = s->m.regs();
     r.pc = entry;
     s->m.set_regs(r);
-    for (uint16_t a : {0x8005, 0x8007, 0x8009, 0x800B, 0x0038})
+    for (uint16_t a : {0x8005, 0x8007, 0x8009, 0x800B, 0x8017, 0x0038})
       ASSERT_EQ(probe_add_exec(s->m.probe(), a), 0);
   }
 
@@ -556,7 +558,7 @@ TEST(SubcycleMachine, FastStopsAtBreakpointsWhereWakeDoes) {
   const std::vector<Stop> b = stops(&wake, 40);
   ASSERT_EQ(a.size(), 40u);
   ASSERT_EQ(b.size(), 40u);
-  bool seen[4] = {};
+  bool seen[5] = {};
   for (size_t i = 0; i < a.size(); ++i) {
     EXPECT_EQ(a[i].addr, b[i].addr) << "stop " << i;
     EXPECT_EQ(a[i].master, b[i].master) << "stop " << i;
@@ -576,6 +578,7 @@ TEST(SubcycleMachine, FastStopsAtBreakpointsWhereWakeDoes) {
     if (a[i].addr == 0x8007) seen[1] = true;
     if (a[i].addr == 0x800B) seen[2] = true;
     if (a[i].addr == 0x0038) seen[3] = true;
+    if (a[i].addr == 0x8017) seen[4] = true;
   }
-  EXPECT_TRUE(seen[0] && seen[1] && seen[2] && seen[3]);
+  EXPECT_TRUE(seen[0] && seen[1] && seen[2] && seen[3] && seen[4]);
 }
