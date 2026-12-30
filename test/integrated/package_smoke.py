@@ -12,8 +12,9 @@ be picked up:
      the printer port, captured in a file, and quits. In the GUI build, on
      SDL's dummy video and audio drivers;
   3. the same in the -H loop.
+  4. for the .app and Windows, a second GUI boot using the saved profile.
 
-Each boot must also say it loaded a configuration file from inside
+Each fresh boot must also say it loaded a configuration file from inside
 <package root> (the .app, or the unpacked zip): the package's own, found by
 the lookup relative to the binary. The run gets an empty home directory, so a
 config in the caller's profile cannot stand in for one the package lost, and
@@ -73,19 +74,22 @@ def run(exe, args, cwd, env, timeout):
     return done.returncode, done.stdout.decode("utf-8", "replace")
 
 
-def check_config(label, out, root):
-    """The run must have loaded a configuration file from inside the package."""
+def check_config(label, out, root, profile=None):
+    """The run must have loaded a configuration file from the package or the exact saved profile."""
     found = re.findall(r"^Using configuration file: (.+)$", out, re.MULTILINE)
     if not found:
         fail(f"{label}: no configuration file was loaded", out)
     wanted = os.path.normcase(os.path.realpath(root))
     for path in found:
         got = os.path.normcase(os.path.realpath(path.strip()))
-        if os.path.commonpath([wanted, got]) != wanted:
+        if profile is not None:
+            if got != os.path.normcase(os.path.realpath(profile)):
+                fail(f"{label}: loaded {path}, expected {profile}", out)
+        elif os.path.commonpath([wanted, got]) != wanted:
             fail(f"{label}: loaded {path}, which is not inside {root}", out)
 
 
-def run_basic(label, exe, extra, work, env, root):
+def run_basic(label, exe, extra, work, env, root, profile=None):
     printer = os.path.join(work, "printer.dat")
     if os.path.exists(printer):
         os.remove(printer)
@@ -114,7 +118,7 @@ def run_basic(label, exe, extra, work, env, root):
         got = f.read()
     if got != EXPECTED:
         fail(f"{label}: printer output differs: {got!r}", out)
-    check_config(label, out, root)
+    check_config(label, out, root, profile)
     print(f"{label}: the CPC booted and printed 'Hello, world!'")
 
 
@@ -147,7 +151,7 @@ def main():
         work = os.path.join(top, "cwd")
         os.makedirs(work)
 
-        # Each run gets a home of its own: a GUI exit saves the settings, and
+        # Each first boot gets a home of its own: a GUI exit saves the settings, and
         # on macOS a config read from the app bundle is saved to the profile
         # (config_location.h), which the next run would then load instead.
         def fresh_home(name):
@@ -172,6 +176,16 @@ def main():
 
         run_basic("GUI build, dummy drivers", exe, [], work, env, root)
         run_basic("headless (-H)", exe, ["-H"], work, fresh_home("home-h"), root)
+
+        # A plain macOS zip keeps its config beside the executable.
+        if os.name == "nt" or root.endswith(".app"):
+            if os.name == "nt":
+                profile = os.path.join(env["APPDATA"], "konCePCja", "koncepcja.cfg")
+            else:
+                profile = os.path.join(env["XDG_CONFIG_HOME"], "koncepcja", "koncepcja.cfg")
+            if not os.path.isfile(profile):
+                fail(f"GUI exit did not create {profile}")
+            run_basic("second GUI boot", exe, [], work, env, root, profile)
 
     print(f"PASS: {exe}")
 

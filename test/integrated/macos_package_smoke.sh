@@ -182,6 +182,10 @@ echo "every Mach-O in the package runs on macOS $min_os"
 # A bundle with Sparkle (a release build) must be able to update itself:
 # the framework signed as part of the app, and the feed and its key set.
 if [ -d "$app/Contents/Frameworks/Sparkle.framework" ]; then
+  if otool -l "$exe" | grep -F 'path @executable_path/vendor/Sparkle ' >/dev/null; then
+    echo "!! the bundle still searches the checkout for Sparkle" >&2
+    exit 1
+  fi
   codesign --verify --strict "$app/Contents/Frameworks/Sparkle.framework"
   for key in SUFeedURL SUPublicEDKey; do
     [ -n "$(plist_get "$key" || true)" ] || {

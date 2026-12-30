@@ -564,13 +564,15 @@ TEST(UpdateChecker, StopDoesNotWaitForHungFetch) {
   UpdateChecker checker(hung, clock_at(kNow), Version{6, 9, 1}, utc_midnight);
   checker.start(Consent::NotAsked, 0, std::nullopt, 0);
 
-  const auto t0 = std::chrono::steady_clock::now();
   checker.check_now();
   // check_now() says Checking at once; wait for the fetch itself.
   wait_for(checker, [&entered](const UpdateStatus&) { return entered.load(); });
+  ASSERT_TRUE(entered.load());
+
+  // The worker can take time to start on a busy runner. Only time shutdown.
+  const auto t0 = std::chrono::steady_clock::now();
   checker.stop();
   const auto took = std::chrono::steady_clock::now() - t0;
-  EXPECT_TRUE(entered.load());
   EXPECT_LT(took, milliseconds(500));
 }
 

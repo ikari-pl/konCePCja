@@ -26,6 +26,7 @@ std::string source_dir() {
 }
 
 const std::string kResources = "/Applications/konCePCja.app/Contents/Resources";
+const std::string kMacOS = "/Applications/konCePCja.app/Contents/MacOS";
 const std::string kProfile = "/Users/a/.config/koncepcja/koncepcja.cfg";
 
 TEST(ConfigLocation, BundleConfigIsSavedToTheProfile) {
@@ -80,7 +81,8 @@ const std::string kUser =
 
 std::string relocate(const std::string& section, const std::string& key,
                      const std::string& value) {
-  return config_relocate_out_of_bundle(section, key, value, kResources, kUser);
+  return config_relocate_out_of_bundle(section, key, value, kResources, kUser,
+                                       kMacOS);
 }
 
 }  // namespace
@@ -129,6 +131,18 @@ TEST(ConfigLocation, RelativePathsAreReadInContentsMacOS) {
   EXPECT_EQ("../../../snaps", relocate("file", "snap_path", "../../../snaps"));
 }
 
+TEST(ConfigLocation, ExternalConfigUsesTheLaunchDirectory) {
+  EXPECT_EQ("./printer.dat", config_relocate_out_of_bundle(
+                                 "file", "printer_file", "./printer.dat",
+                                 kResources, kUser, "/tmp"));
+  EXPECT_EQ("../Resources/disk", config_relocate_out_of_bundle(
+                                     "file", "dsk_path", "../Resources/disk",
+                                     kResources, kUser, "/tmp/run"));
+  EXPECT_EQ(kUser + "/custom", config_relocate_out_of_bundle(
+                                   "file", "snap_path", kResources + "/custom",
+                                   kResources, kUser, "/tmp"));
+}
+
 TEST(ConfigLocation, OutsideTheBundleIsLeftAlone) {
   EXPECT_EQ("/Users/a/cpc/snaps",
             relocate("file", "snap_path", "/Users/a/cpc/snaps"));
@@ -150,11 +164,11 @@ TEST(ConfigLocation, ShippedAndOtherKeysStayInTheBundle) {
 
 TEST(ConfigLocation, NoBundleOrNoUserFolderLeavesTheValue) {
   EXPECT_EQ("../Resources/snap",
-            config_relocate_out_of_bundle("file", "snap_path",
-                                          "../Resources/snap", "", kUser));
-  EXPECT_EQ("../Resources/snap",
-            config_relocate_out_of_bundle("file", "snap_path",
-                                          "../Resources/snap", kResources, ""));
+            config_relocate_out_of_bundle(
+                "file", "snap_path", "../Resources/snap", "", kUser, kMacOS));
+  EXPECT_EQ("../Resources/snap", config_relocate_out_of_bundle(
+                                     "file", "snap_path", "../Resources/snap",
+                                     kResources, "", kMacOS));
 }
 
 TEST(ConfigLocation, TildeIsTheHomeDirectory) {
@@ -292,6 +306,221 @@ struct TempTree {
 
 }  // namespace
 
+TEST(ConfigLocation, CustomDirectoriesMigrateWithoutTouchingTheBundlePayload) {
+  TempTree tree;
+  const auto resources = tree.root / "Test.app/Contents/Resources";
+  const auto macos = resources.parent_path() / "MacOS";
+  const auto user = tree.root / "user";
+  tree.write(resources / "mysnaps/nested/game.sna", "snapshot");
+  tree.write(macos / "custom.dat", "printer");
+  tree.write(resources / "rom/cpc.rom", "shipped");
+  tree.write(macos / "koncepcja", "executable");
+  for (const auto& source :
+       {resources, macos, resources / "rom", resources / "rom/cpc.rom",
+        macos / "koncepcja", tree.root}) {
+    EXPECT_EQ(BundleSource::Skip, bundle_user_source(source, resources))
+        << source;
+  }
+  UserFileMoves report;
+  for (const auto& source : {resources / "mysnaps", macos / "custom.dat"}) {
+    ASSERT_EQ(BundleSource::Move, bundle_user_source(source, resources));
+    const auto target = config_relocate_out_of_bundle(
+        "file", source == macos / "custom.dat" ? "printer_file" : "snap_path",
+        source.string(), resources.string(), user.string(), macos);
+    move_user_files(source, target, report);
+  }
+  EXPECT_TRUE(report.failed.empty());
+  EXPECT_EQ("snapshot", tree.read(user / "mysnaps/nested/game.sna"));
+  EXPECT_EQ("printer", tree.read(user / "custom.dat"));
+#ifndef _WIN32
+  fs::create_directory_symlink(resources / "rom", resources / "alias");
+  EXPECT_EQ(BundleSource::Pending,
+            bundle_user_source(resources / "alias/cpc.rom", resources));
+#endif
+}
+
+TEST(ConfigLocation, NestedMacOSSettingsAgreeInEitherOrder) {
+  TempTree t;
+  const auto contents = t.root / "Test.app/Contents";
+  const auto resources = contents / "Resources";
+  const auto cwd = contents / "MacOS";
+  for (bool parent_first : {true, false}) {
+    const auto user = t.root / (parent_first ? "first" : "last");
+    t.write(cwd / "foo/bar/game.cpr", "cart");
+    t.write(cwd / "foo/a.sna", "snap");
+    BundleMigration migration;
+    std::vector<BundleSettingMove> settings;
+    for (bool parent : {parent_first, !parent_first}) {
+      const auto* key = parent ? "snap_path" : "cart_path";
+      const auto* value = parent ? "foo" : "foo/bar";
+      const auto target = config_relocate_out_of_bundle(
+          "file", key, value, resources.string(), user.string(), cwd);
+      EXPECT_EQ(user / value, fs::path(target));
+      settings.push_back({cwd / value, target, key});
+    }
+    migrate_bundle_settings(settings, resources, user, migration);
+    EXPECT_FALSE(migration.pending());
+    EXPECT_EQ("cart", t.read(user / "foo/bar/game.cpr"));
+    EXPECT_EQ("snap", t.read(user / "foo/a.sna"));
+  }
+}
+
+#ifndef _WIN32
+TEST(ConfigLocation, PendingParentProtectsNestedTargetsInEitherOrder) {
+  for (bool parent_first : {true, false}) {
+    TempTree t;
+    const auto resources = t.root / "Contents/Resources";
+    const auto user = t.root / "user";
+    const auto foo = resources / "foo";
+    t.write(foo / "bar/game.cpr", "cart");
+    fs::create_directory_symlink("bar", foo / "alias");
+    t.write(resources / "foobar/file", "other");
+    std::vector<BundleSettingMove> settings{
+        {foo, user / "foo", "snap_path"},
+        {foo / "bar", user / "foo/bar", "cart_path"},
+        {resources / "foobar", user / "foobar", "tape_path"}};
+    if (!parent_first) std::swap(settings[0], settings[1]);
+    BundleMigration first;
+    migrate_bundle_settings(settings, resources, user, first);
+    first.check_sources(resources.parent_path(), user);
+    EXPECT_TRUE(first.retry("snap_path"));
+    EXPECT_TRUE(first.retry("cart_path"));
+    EXPECT_TRUE(first.retry("tape_path"));
+    EXPECT_EQ("other", t.read(resources / "foobar/file"));
+    EXPECT_EQ("cart", t.read(foo / "alias/game.cpr"));
+    EXPECT_FALSE(fs::exists(user / "foo"));
+
+    fs::remove(foo / "alias");
+    BundleMigration next;
+    migrate_bundle_settings(settings, resources, user, next);
+    next.check_sources(resources.parent_path(), user);
+    EXPECT_FALSE(next.pending());
+    EXPECT_EQ("other", t.read(user / "foobar/file"));
+    EXPECT_EQ("cart", t.read(user / "foo/bar/game.cpr"));
+  }
+}
+
+TEST(ConfigLocation, PendingLegacyTreeProtectsNestedCustomSetting) {
+  TempTree t;
+  const auto resources = t.root / "Contents/Resources";
+  const auto user = t.root / "user";
+  const auto disk = resources / "disk";
+  t.write(disk / "games/game.dsk", "disk");
+  fs::create_directory_symlink("games", disk / "alias");
+  BundleMigration migration;
+  migrate_bundle_settings({{disk / "games", user / "disk/games", "dsk_path"}},
+                          resources, user, migration);
+  EXPECT_TRUE(migration.retry("dsk_path"));
+  EXPECT_EQ("disk", t.read(disk / "alias/game.dsk"));
+  EXPECT_FALSE(fs::exists(user / "disk"));
+}
+
+TEST(ConfigLocation, LinkedSourceProtectsSeparateTargetsAcrossConfigs) {
+  for (const auto* target : {"data", "disk"}) {
+    TempTree t;
+    const auto resources = t.root / "Contents/Resources";
+    const auto user = t.root / "user";
+    t.write(resources / target / "game.dsk", "game");
+    fs::create_directory_symlink(target, resources / "alias");
+    const BundleSettingMove disk{resources / target, user / target, "dsk_path"};
+    const BundleSettingMove alias{resources / "alias", user / "alias",
+                                  "cart_path"};
+    BundleMigration first;
+    migrate_bundle_settings({disk, alias}, resources, user, first);
+    first.check_sources(resources.parent_path(), user);
+    EXPECT_TRUE(first.retry("dsk_path"));
+    EXPECT_TRUE(first.retry("cart_path"));
+    EXPECT_EQ("game", t.read(resources / "alias/game.dsk"));
+    BundleMigration other;
+    migrate_bundle_settings({disk}, resources, user, other);
+    EXPECT_TRUE(other.retry("dsk_path"));
+    EXPECT_EQ("game", t.read(resources / "alias/game.dsk"));
+    fs::remove(resources / "alias");
+    BundleMigration resolved;
+    migrate_bundle_settings({disk}, resources, user, resolved);
+    resolved.check_sources(resources.parent_path(), user);
+    EXPECT_FALSE(resolved.pending());
+    EXPECT_EQ("game", t.read(user / target / "game.dsk"));
+  }
+}
+
+TEST(ConfigLocation, AbsentLegacySourceDoesNotRequireWritableDestination) {
+  TempTree t;
+  const auto resources = t.root / "Contents/Resources";
+  const auto user = t.root / "user";
+  fs::create_directories(user);
+  fs::create_directory_symlink("elsewhere", user / "disk");
+  BundleMigration migration;
+  migrate_bundle_settings({}, resources, user, migration);
+  EXPECT_FALSE(migration.pending());
+}
+
+TEST(ConfigLocation, LinkedSettingsStayPendingAcrossConfigChanges) {
+  TempTree t;
+  const auto contents = t.root / "Test.app/Contents";
+  const auto resources = contents / "Resources";
+  const auto user = t.root / "user";
+  t.write(resources / "data/games/game.dsk", "disk");
+  fs::create_directory_symlink("data", resources / "alias");
+  for (const auto* name : {"alias", "alias/games"}) {
+    BundleMigration first;
+    const auto src = resources / name;
+    const auto dst = config_relocate_out_of_bundle(
+        "file", "dsk_path", src.string(), resources.string(), user.string(),
+        contents / "MacOS");
+    migrate_bundle_settings({{src, dst, "dsk_path"}}, resources, user, first);
+    first.check_sources(contents, user);
+    EXPECT_TRUE(first.retry("dsk_path"));
+    EXPECT_TRUE(first.pending());
+    EXPECT_EQ("disk", t.read(resources / "alias/games/game.dsk"));
+    EXPECT_FALSE(fs::exists(dst));
+  }
+  BundleMigration next;
+  next.check_sources(contents, user);
+  EXPECT_TRUE(next.pending());
+  fs::remove(resources / "alias");
+  fs::rename(resources / "data", user / "alias");
+  BundleMigration resolved;
+  resolved.check_sources(contents, user);
+  EXPECT_FALSE(resolved.pending());
+  EXPECT_EQ("disk", t.read(user / "alias/games/game.dsk"));
+}
+
+TEST(ConfigLocation, NestedSettingsNeverMoveThroughALinkedDestination) {
+  TempTree t;
+  const auto contents = t.root / "Test.app/Contents";
+  const auto src = contents / "MacOS/foo/bar";
+  const auto user = t.root / "user";
+  t.write(src / "cart.cpr", "mine");
+  fs::create_directories(user);
+  fs::create_directories(t.root / "other");
+  fs::create_directory_symlink(t.root / "other", user / "foo");
+  BundleMigration migration;
+  migrate_bundle_settings({{src, user / "foo/bar/", "cart_path"}},
+                          contents / "Resources", user, migration);
+  EXPECT_TRUE(migration.pending());
+  EXPECT_TRUE(migration.retry("cart_path"));
+  EXPECT_EQ("mine", t.read(src / "cart.cpr"));
+  EXPECT_TRUE(fs::is_empty(t.root / "other"));
+}
+
+TEST(ConfigLocation, InaccessibleCustomSourceKeepsItsKey) {
+  if (geteuid() == 0) GTEST_SKIP() << "root searches anything";
+  TempTree t;
+  const auto resources = t.root / "Contents/Resources";
+  t.write(resources / "private/snap/a.sna", "data");
+  fs::permissions(resources / "private", fs::perms::none);
+  BundleMigration first;
+  migrate_bundle_settings(
+      {{resources / "private/snap", t.root / "user/snap", "snap_path"}},
+      resources, t.root / "user", first);
+  fs::permissions(resources / "private", fs::perms::owner_all);
+  EXPECT_TRUE(first.pending());
+  EXPECT_TRUE(first.retry("snap_path"));
+  EXPECT_EQ("data", t.read(resources / "private/snap/a.sna"));
+}
+#endif
+
 TEST(MoveUserFiles, MovesAFolderTreeAndRemovesTheSource) {
   TempTree t;
   t.write("app/snap/a.sna", "A");
@@ -323,6 +552,77 @@ TEST(MoveUserFiles, NeverReplacesAFileAtTheDestination) {
   EXPECT_EQ("bundle", t.read("app/imgui.ini"));
   EXPECT_EQ(2u, r.kept.size());
   EXPECT_EQ(1u, r.moved.size());
+}
+
+TEST(MoveUserFiles, OnlyCompletedRelocationsCanBeSavedBeforeAnUpdate) {
+  TempTree t;
+  t.write("app/custom/a.sna", "original");
+  t.write("app/custom/b.sna", "second");
+  t.write("user/custom/a.sna", "existing");
+  auto const migrate = [&] {
+    BundleMigration migration;
+    UserFileMoves report;
+    move_user_files(t.root / "app/custom", t.root / "user/custom", report);
+    migration.record(report, "snap_path");
+    return migration;
+  };
+  auto const first = migrate();
+  EXPECT_TRUE(first.pending());
+  EXPECT_TRUE(first.retry("snap_path"));
+  EXPECT_FALSE(first.retry("cart_path"));
+  EXPECT_EQ("original", t.read("app/custom/a.sna"));
+  EXPECT_EQ("existing", t.read("user/custom/a.sna"));
+  EXPECT_EQ("second", t.read("user/custom/b.sna"));
+  fs::rename(t.root / "user/custom/a.sna", t.root / "user/custom/other.sna");
+  auto const second = migrate();
+  EXPECT_FALSE(second.pending());
+  EXPECT_FALSE(second.retry("snap_path"));
+  EXPECT_EQ("original", t.read("user/custom/a.sna"));
+}
+
+TEST(MoveUserFiles, SwitchingConfigsDoesNotHideStrandedFiles) {
+  TempTree t;
+  const auto contents = t.root / "app/Contents";
+  const auto user = t.root / "user";
+  const auto source = contents / "Resources/my snaps";
+  t.write(source / "one.sna", "original");
+  t.write(user / "my snaps/one.sna", "existing");
+  UserFileMoves report;
+  move_user_files(source, user / "my snaps", report);
+  BundleMigration first;
+  first.record(report, "snap_path", source);
+  first.check_sources(contents, user);
+  ASSERT_TRUE(first.pending());
+
+  BundleMigration other;
+  other.check_sources(contents, user);
+  EXPECT_TRUE(other.pending());
+  EXPECT_FALSE(other.retry("snap_path"));
+  EXPECT_EQ("original", t.read(source / "one.sna"));
+  fs::rename(source / "one.sna", user / "recovered.sna");
+  BundleMigration resolved;
+  resolved.check_sources(contents, user);
+  EXPECT_FALSE(resolved.pending());
+}
+
+TEST(MoveUserFiles, AnUnreadableOrTruncatedRecordKeepsUpdatesOff) {
+  TempTree t;
+  const auto contents = t.root / "app/Contents";
+  const auto user = t.root / "user";
+  const auto record = user / ".pending-bundle-moves";
+  BundleMigration clean;
+  clean.check_sources(contents, user);
+  EXPECT_FALSE(clean.pending());
+  EXPECT_FALSE(fs::exists(record));
+  fs::create_directories(record);
+  BundleMigration unreadable;
+  unreadable.check_sources(contents, user);
+  EXPECT_TRUE(unreadable.pending());
+  fs::remove(record);
+  t.write(record, "Resources/part");
+  BundleMigration truncated;
+  truncated.check_sources(contents, user);
+  EXPECT_TRUE(truncated.pending());
 }
 
 TEST(MoveUserFiles, RunningAgainIsANoOp) {
@@ -426,19 +726,68 @@ TEST(WritableDirCache, ResolvesOncePerKey) {
   EXPECT_EQ(3, resolved);
 }
 
-TEST(MoveUserFiles, AStaleTemporaryFromACrashedRunIsReplaced) {
+TEST(MoveUserFiles, DestinationCanItselfHaveATemporaryName) {
+  TempTree t;
+  t.write("app/snap/.koncepcja-move-0", "mine");
+  UserFileMoves r;
+  move_user_files(t.root / "app/snap", t.root / "user/snap", r);
+  ASSERT_EQ(1u, r.moved.size());
+  EXPECT_EQ("mine", t.read("user/snap/.koncepcja-move-0"));
+  EXPECT_FALSE(fs::exists(t.root / "app/snap"));
+}
+
+TEST(MoveUserFiles, TemporaryNamesAlreadyInUseArePreserved) {
   TempTree t;
   t.write("app/imgui.ini", "whole");
-  t.write("profile/imgui.ini.koncepcja-tmp", "trunc");
+  t.write("profile/imgui.ini.koncepcja-tmp", "mine");
+  t.write("profile/.koncepcja-move-0/copy", "other launch");
   UserFileMoves r;
   move_user_files(t.root / "app/imgui.ini", t.root / "profile/imgui.ini", r);
   EXPECT_EQ("whole", t.read("profile/imgui.ini"));
-  EXPECT_FALSE(fs::exists(t.root / "profile/imgui.ini.koncepcja-tmp"));
+  EXPECT_EQ("mine", t.read("profile/imgui.ini.koncepcja-tmp"));
+  EXPECT_EQ("other launch", t.read("profile/.koncepcja-move-0/copy"));
+  EXPECT_FALSE(fs::exists(t.root / "profile/.koncepcja-move-1"));
   EXPECT_FALSE(fs::exists(t.root / "app/imgui.ini"));
   EXPECT_EQ(1u, r.moved.size());
 }
 
 #ifndef _WIN32
+TEST(MoveUserFiles, RelativeLinksKeepTheirTreeAndBlockUpdatesUntilResolved) {
+  TempTree t;
+  const auto contents = t.root / "Test.app/Contents";
+  const auto src = contents / "Resources/custom";
+  const auto user = t.root / "user";
+  const auto dst = user / "custom";
+  t.write(src.parent_path() / "target.dsk", "outside");
+  t.write(src / "sibling.dsk", "inside");
+  fs::create_directories(src / "nested");
+  fs::create_symlink("../../target.dsk", src / "nested/game.dsk");
+  fs::create_symlink("sibling.dsk", src / "other.dsk");
+  UserFileMoves report;
+  move_user_files(src, dst, report);
+  EXPECT_TRUE(report.moved.empty());
+  EXPECT_EQ("outside", t.read(src / "nested/game.dsk"));
+  EXPECT_EQ("inside", t.read(src / "other.dsk"));
+  EXPECT_FALSE(fs::exists(dst));
+  BundleMigration first;
+  first.record(report, "dsk_path", src);
+  first.check_sources(contents, user);
+  EXPECT_TRUE(first.pending());
+  EXPECT_TRUE(first.retry("dsk_path"));
+  BundleMigration later;
+  later.check_sources(contents, user);
+  EXPECT_TRUE(later.pending());
+
+  fs::remove(src / "nested/game.dsk");
+  fs::remove(src / "other.dsk");
+  UserFileMoves retry;
+  move_user_files(src, dst, retry);
+  EXPECT_EQ("inside", t.read(dst / "sibling.dsk"));
+  BundleMigration resolved;
+  resolved.check_sources(contents, user);
+  EXPECT_FALSE(resolved.pending());
+}
+
 TEST(MoveUserFiles, AFailedCopyLeavesNothingAtTheDestination) {
   if (geteuid() == 0) GTEST_SKIP() << "root reads anything";
   TempTree t;
@@ -450,7 +799,11 @@ TEST(MoveUserFiles, AFailedCopyLeavesNothingAtTheDestination) {
                   fs::perms::owner_read | fs::perms::owner_write);
   EXPECT_EQ(1u, r.failed.size());
   EXPECT_FALSE(fs::exists(t.root / "user/snap/a.sna"));
-  EXPECT_FALSE(fs::exists(t.root / "user/snap/a.sna.koncepcja-tmp"));
+  EXPECT_TRUE(fs::is_empty(t.root / "user/snap"));
+  BundleMigration migration;
+  migration.record(r, "snap_path");
+  EXPECT_TRUE(migration.pending());
+  EXPECT_TRUE(migration.retry("snap_path"));
   EXPECT_EQ("A", t.read("app/snap/a.sna"));  // still there, to try again
   // The next launch moves it once it can be read.
   UserFileMoves again;

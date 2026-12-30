@@ -1151,12 +1151,6 @@ std::string koncpc_config_save_target(const std::string& path);
 // one is in the app bundle (its directory is created). Empty without a
 // config.
 std::string koncpc_config_sidecar_file();
-// On macOS, run from an app bundle: moves the user's files that 6.10.0 left
-// inside it (save states, screenshots, the printer file, imgui.ini, layouts/)
-// out to where this build reads them (config_location.h,
-// bundle_user_file_moves()). Copies, then deletes; never replaces a file;
-// logs each move. A no-op anywhere else and on every later launch.
-void koncpc_move_user_files_out_of_bundle();
 // SDL_GetPrefPath("konCePCja", "konCePCja") (created; ends in '/'), the
 // fallback for user exports; empty when SDL has none or is not linked.
 std::string koncpc_pref_dir();

@@ -3456,20 +3456,10 @@ std::string bundle_user_data_dir() {
   if (bundle_resources_dir().empty()) return {};
   return macos_user_data_dir(getenv("HOME"));
 }
-}  // namespace
 
-void koncpc_move_user_files_out_of_bundle() {
-  const std::string bundle = bundle_resources_dir();
-  if (bundle.empty()) return;
-  const std::string profile = profile_config_path();
-  const std::string profile_dir =
-      profile.empty() ? std::string()
-                      : std::filesystem::path(profile).parent_path().string();
-  UserFileMoves report;
-  for (const auto& [from, to] :
-       bundle_user_file_moves(bundle, bundle_user_data_dir(), profile_dir)) {
-    move_user_files(from, to, report);
-  }
+BundleMigration g_bundle_migration;
+
+void log_bundle_moves(const UserFileMoves& report) {
   for (const std::string& m : report.moved) {
     LOG_INFO("Moved out of the app bundle: " << m);
   }
@@ -3483,6 +3473,7 @@ void koncpc_move_user_files_out_of_bundle() {
     LOG_ERROR("Could not move out of the app bundle: " << f);
   }
 }
+}  // namespace
 
 std::string koncpc_pref_dir() {
 #ifdef KONCPC_SDL
@@ -3947,13 +3938,21 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   const std::string home = home_dir();
   const std::string bundle = bundle_resources_dir();
   const std::string user_dir = bundle_user_data_dir();
+  std::error_code cwd_error;
+  const auto cwd = bundle.empty() ? std::filesystem::path{}
+                                  : std::filesystem::current_path(cwd_error);
+  std::vector<BundleSettingMove> bundle_moves;
   const auto read_path = [&](const char* section, const char* key,
                              const std::string& fallback) {
     const std::string value =
         config_expand_home(conf.getStringValue(section, key, fallback), home);
-    std::string moved =
-        config_relocate_out_of_bundle(section, key, value, bundle, user_dir);
+    std::string moved = config_relocate_out_of_bundle(section, key, value,
+                                                      bundle, user_dir, cwd);
     if (moved != value) {
+      // Inspect these paths together with the legacy 6.10 folders.
+      auto source = (cwd / value).lexically_normal();
+      if (!source.has_filename()) source = source.parent_path();
+      bundle_moves.push_back({source, moved, key});
       LOG_INFO(section << "." << key << ": '" << value
                        << "' is inside the app bundle; using '" << moved
                        << "'");
@@ -3997,6 +3996,15 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   for (const TextSetting& t : text_settings(CPC, chAppPath)) {
     *t.value = t.path ? read_path(t.section, t.key, t.fallback)
                       : conf.getStringValue(t.section, t.key, t.fallback);
+  }
+  const auto profile_dir =
+      bundle.empty()
+          ? std::string()
+          : std::filesystem::path(profile_config_path()).parent_path().string();
+  for (const auto& report :
+       migrate_bundle_settings(std::move(bundle_moves), bundle, user_dir,
+                               g_bundle_migration, profile_dir)) {
+    log_bundle_moves(report);
   }
   CPC.current_snap_path = CPC.snap_path;
   CPC.current_cart_path = CPC.cart_path;
@@ -4253,6 +4261,7 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
         n.value);
   }
   for (const TextSetting& t : text_settings(CPC, "")) {
+    if (t.path && g_bundle_migration.retry(t.key)) continue;
     conf.setStringValue(t.section, t.key, *t.value);
   }
 
@@ -6472,7 +6481,6 @@ void find_working_folder() {
 // Reads the configuration and opens what it names. Returns the file used.
 std::string load_settings(const std::vector<std::string>& slot_list) {
   std::string const config_file = getConfigurationFilename();
-  koncpc_move_user_files_out_of_bundle();
   // A cartridge named on the command line needs a Plus: this run is one unless
   // the model was named too. An override is not written to the configuration.
   if (!koncpc_connect_mode() && slot_list_has_cartridge(slot_list)) {
@@ -6621,6 +6629,18 @@ void start_updater() {
   // The updater: after the window is up (and the launch counted), before
   // any machine runs. Every mode calls it; the gate turns it off for -H,
   // --connect, scripted runs and KONCPC_NO_DIALOGS/KONCPC_NO_UPDATE_CHECK.
+  g_bundle_migration.check_sources(
+      std::filesystem::path(bundle_resources_dir()).parent_path(),
+      bundle_user_data_dir());
+  if (g_bundle_migration.pending()) {
+    std::string const message =
+        "Updates disabled. Move the remaining files out of the app bundle "
+        "and restart. First problem: " +
+        g_bundle_migration.problem();
+    LOG_ERROR(message);
+    if (!g_headless) ui_host().toast(UiToastLevel::Error, message);
+    return;
+  }
   UpdaterLaunch launch;
   launch.headless = g_headless;
   launch.connect_frontend = koncpc_connect_mode();
