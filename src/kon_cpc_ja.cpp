@@ -3533,8 +3533,11 @@ std::string getConfigurationFilename(bool forWrite) {
     if (!p.first) continue;
     std::string s = std::string(p.first) + p.second;
     if (access(s.c_str(), mode) == 0) {
-      std::cout << "Using configuration file" << (forWrite ? " to save" : "")
-                << ": " << s << '\n';
+      // One write under the log lock: another thread's line must not land in
+      // it.
+      log_write_line(std::cout, std::string("Using configuration file") +
+                                    (forWrite ? " to save" : "") + ": " + s +
+                                    "\n");
       // When config is found relative to the binary (not CWD), change
       // to the binary dir so relative paths in the config resolve correctly.
       // This handles Finder double-click (CWD=~) and macOS bundles.
