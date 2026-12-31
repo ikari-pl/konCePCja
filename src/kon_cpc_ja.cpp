@@ -3950,9 +3950,8 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
                                                       bundle, user_dir, cwd);
     if (moved != value) {
       // Inspect these paths together with the legacy 6.10 folders.
-      auto source = (cwd / value).lexically_normal();
-      if (!source.has_filename()) source = source.parent_path();
-      bundle_moves.push_back({source, moved, key});
+      bundle_moves.push_back(
+          {bundle_disk_path(value, bundle, cwd), moved, key});
       LOG_INFO(section << "." << key << ": '" << value
                        << "' is inside the app bundle; using '" << moved
                        << "'");

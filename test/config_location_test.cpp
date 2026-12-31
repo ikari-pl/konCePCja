@@ -298,6 +298,17 @@ struct TempTree {
     fs::create_directories((root / p).parent_path());
     std::ofstream(root / p, std::ios::binary) << text;
   }
+  // Writes the files a bundle ships and its list of them, as `make
+  // macos_bundle` does.
+  void ship(const fs::path& contents,
+            const std::vector<std::string>& files) const {
+    std::string list = std::string(kShippedFilesList) + "\n";
+    for (const std::string& file : files) {
+      write(contents / file, "shipped");
+      list += file + "\n";
+    }
+    write(contents / kShippedFilesList, list);
+  }
   std::string read(const fs::path& p) const {
     std::ifstream f(root / p, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(f), {});
@@ -313,17 +324,20 @@ TEST(ConfigLocation, CustomDirectoriesMigrateWithoutTouchingTheBundlePayload) {
   const auto user = tree.root / "user";
   tree.write(resources / "mysnaps/nested/game.sna", "snapshot");
   tree.write(macos / "custom.dat", "printer");
-  tree.write(resources / "rom/cpc.rom", "shipped");
-  tree.write(macos / "koncepcja", "executable");
+  tree.ship(resources.parent_path(),
+            {"Resources/rom/cpc.rom", "MacOS/koncepcja"});
+  const ShippedFiles shipped(resources.parent_path());
   for (const auto& source :
-       {resources, macos, resources / "rom", resources / "rom/cpc.rom",
-        macos / "koncepcja", tree.root}) {
-    EXPECT_EQ(BundleSource::Skip, bundle_user_source(source, resources))
+       {resources / "rom", resources / "rom/cpc.rom", macos / "koncepcja",
+        resources / "missing", tree.root}) {
+    EXPECT_EQ(BundleSource::Skip,
+              bundle_user_source(source, resources, shipped))
         << source;
   }
   UserFileMoves report;
   for (const auto& source : {resources / "mysnaps", macos / "custom.dat"}) {
-    ASSERT_EQ(BundleSource::Move, bundle_user_source(source, resources));
+    ASSERT_EQ(BundleSource::Move,
+              bundle_user_source(source, resources, shipped));
     const auto target = config_relocate_out_of_bundle(
         "file", source == macos / "custom.dat" ? "printer_file" : "snap_path",
         source.string(), resources.string(), user.string(), macos);
@@ -334,8 +348,9 @@ TEST(ConfigLocation, CustomDirectoriesMigrateWithoutTouchingTheBundlePayload) {
   EXPECT_EQ("printer", tree.read(user / "custom.dat"));
 #ifndef _WIN32
   fs::create_directory_symlink(resources / "rom", resources / "alias");
-  EXPECT_EQ(BundleSource::Pending,
-            bundle_user_source(resources / "alias/cpc.rom", resources));
+  EXPECT_EQ(
+      BundleSource::Pending,
+      bundle_user_source(resources / "alias/cpc.rom", resources, shipped));
 #endif
 }
 
@@ -344,6 +359,7 @@ TEST(ConfigLocation, NestedMacOSSettingsAgreeInEitherOrder) {
   const auto contents = t.root / "Test.app/Contents";
   const auto resources = contents / "Resources";
   const auto cwd = contents / "MacOS";
+  t.ship(contents, {"MacOS/koncepcja"});
   for (bool parent_first : {true, false}) {
     const auto user = t.root / (parent_first ? "first" : "last");
     t.write(cwd / "foo/bar/game.cpr", "cart");
@@ -372,6 +388,7 @@ TEST(ConfigLocation, PendingParentProtectsNestedTargetsInEitherOrder) {
     const auto resources = t.root / "Contents/Resources";
     const auto user = t.root / "user";
     const auto foo = resources / "foo";
+    t.ship(resources.parent_path(), {"MacOS/koncepcja"});
     t.write(foo / "bar/game.cpr", "cart");
     fs::create_directory_symlink("bar", foo / "alias");
     t.write(resources / "foobar/file", "other");
@@ -420,6 +437,7 @@ TEST(ConfigLocation, LinkedSourceProtectsSeparateTargetsAcrossConfigs) {
     TempTree t;
     const auto resources = t.root / "Contents/Resources";
     const auto user = t.root / "user";
+    t.ship(resources.parent_path(), {"MacOS/koncepcja"});
     t.write(resources / target / "game.dsk", "game");
     fs::create_directory_symlink(target, resources / "alias");
     const BundleSettingMove disk{resources / target, user / target, "dsk_path"};
@@ -518,6 +536,207 @@ TEST(ConfigLocation, InaccessibleCustomSourceKeepsItsKey) {
   EXPECT_TRUE(first.pending());
   EXPECT_TRUE(first.retry("snap_path"));
   EXPECT_EQ("data", t.read(resources / "private/snap/a.sna"));
+}
+#endif
+
+// ── The user's files in a folder the bundle ships (beads-hp2r.15) ─────────
+
+namespace {
+
+// One launch with the given [file] settings, as loadConfiguration() and
+// start_updater() run it.
+struct ShippedTree : TempTree {
+  fs::path contents = root / "Test.app/Contents";
+  fs::path resources = contents / "Resources";
+  fs::path user = root / "user";
+
+  ShippedTree() {
+    ship(contents, {"MacOS/koncepcja", "Resources/koncepcja.cfg",
+                    "Resources/docs/ipc-protocol.md", "Resources/rom/cpc.rom",
+                    "Resources/resources/keymaps/us.map"});
+  }
+
+  BundleMigration launch(
+      const std::vector<std::pair<std::string, std::string>>& values) const {
+    std::vector<BundleSettingMove> settings;
+    for (const auto& [key, value] : values) {
+      const std::string moved =
+          config_relocate_out_of_bundle("file", key, value, resources.string(),
+                                        user.string(), contents / "MacOS");
+      if (moved == value) continue;
+      settings.push_back(
+          {bundle_disk_path(value, resources.string(), contents / "MacOS"),
+           moved, key});
+    }
+    BundleMigration migration;
+    migrate_bundle_settings(settings, resources, user, migration,
+                            (root / "profile").string());
+    migration.check_sources(contents, user);
+    return migration;
+  }
+
+  void expect_shipped_files_intact() const {
+    for (const char* file :
+         {"MacOS/koncepcja", "Resources/koncepcja.cfg", "Resources/rom/cpc.rom",
+          "Resources/resources/keymaps/us.map"}) {
+      EXPECT_EQ("shipped", read(contents / file)) << file;
+    }
+  }
+};
+
+}  // namespace
+
+TEST(ConfigLocation, UserFolderInsideAShippedOneIsMoved) {
+  ShippedTree t;
+  t.write(t.resources / "rom/mine/deep/a.sna", "mine");
+  t.write(t.resources / "rom/mine/.DS_Store", "finder");
+  for (int launch = 0; launch < 2; ++launch) {
+    const auto migration = t.launch({{"snap_path", "../Resources/rom/mine"}});
+    EXPECT_FALSE(migration.pending()) << migration.problem();
+    EXPECT_FALSE(migration.retry("snap_path"));
+    EXPECT_EQ("mine", t.read(t.user / "rom/mine/deep/a.sna"));
+    EXPECT_FALSE(fs::exists(t.resources / "rom/mine/deep"));
+  }
+  t.expect_shipped_files_intact();
+}
+
+TEST(ConfigLocation, LocationsWithoutUserFilesNeedNothing) {
+  ShippedTree t;
+  t.write(t.resources / "rom/.DS_Store", "finder");
+  t.write(t.contents / "_CodeSignature/CodeResources", "signature");
+  t.write(t.contents / "CodeResources", "notarisation ticket");
+  fs::create_directories(t.resources / "rom/empty");
+  for (const char* value :
+       {"../Resources/rom", "../Resources/rom/", "../Resources/rom/cpc.rom",
+        "../Resources/rom/missing", "../Resources/rom/empty",
+        "../Resources/resources", "../Resources/docs", "../Resources", ".",
+        "..", "../.."}) {
+    const auto migration = t.launch({{"snap_path", value}});
+    EXPECT_FALSE(migration.pending()) << value << ": " << migration.problem();
+    EXPECT_FALSE(migration.retry("snap_path")) << value;
+  }
+  EXPECT_FALSE(fs::exists(t.user / ".pending-bundle-moves"));
+  t.expect_shipped_files_intact();
+}
+
+TEST(ConfigLocation, UserFilesAmongShippedOnesStayAndKeepUpdatesOff) {
+  for (const char* value :
+       {"../Resources/rom", "../Resources", ".", "..", "../../../Test.app"}) {
+    ShippedTree t;
+    const auto folder =
+        bundle_disk_path(value, t.resources.string(), t.contents / "MacOS");
+    t.write(folder / "a.sna", "mine");
+    const auto first = t.launch({{"snap_path", value}});
+    EXPECT_TRUE(first.pending()) << value;
+    EXPECT_TRUE(first.retry("snap_path")) << value;
+    EXPECT_FALSE(first.retry("dsk_path")) << value;
+    EXPECT_NE(std::string::npos, first.problem().find("a.sna"))
+        << first.problem();
+    EXPECT_EQ("mine", t.read(folder / "a.sna"));
+    // Another config does not name the folder, but the record does.
+    const auto other = t.launch({});
+    EXPECT_TRUE(other.pending()) << value;
+    EXPECT_NE(std::string::npos, other.problem().find("a.sna"))
+        << other.problem();
+    t.expect_shipped_files_intact();
+
+    fs::rename(folder / "a.sna", t.root / "a.sna");
+    const auto resolved = t.launch({{"snap_path", value}});
+    EXPECT_FALSE(resolved.pending()) << value << ": " << resolved.problem();
+    EXPECT_FALSE(resolved.retry("snap_path")) << value;
+  }
+}
+
+// The folders inside a mixed location move on their own; what is left then
+// decides.
+TEST(ConfigLocation, AMixedLocationIsJudgedAfterTheFoldersInsideItMoved) {
+  ShippedTree t;
+  t.write(t.resources / "snap/old.sna", "old");
+  t.write(t.resources / "rom/mine/game.dsk", "game");
+  const auto migration = t.launch(
+      {{"snap_path", "../Resources"}, {"dsk_path", "../Resources/rom/mine"}});
+  EXPECT_FALSE(migration.pending()) << migration.problem();
+  EXPECT_EQ("old", t.read(t.user / "snap/old.sna"));
+  EXPECT_EQ("game", t.read(t.user / "rom/mine/game.dsk"));
+  t.expect_shipped_files_intact();
+}
+
+TEST(ConfigLocation, WithoutTheShippedListNothingConfiguredIsMoved) {
+  ShippedTree t;
+  fs::remove(t.contents / kShippedFilesList);
+  const auto migration = t.launch({{"snap_path", "../Resources/rom"}});
+  EXPECT_TRUE(migration.pending());
+  EXPECT_TRUE(migration.retry("snap_path"));
+  t.expect_shipped_files_intact();
+  EXPECT_FALSE(
+      t.launch({{"cart_path", "../Resources/none"}}).retry("cart_path"));
+}
+
+TEST(ConfigLocation, AnotherLetterCaseIsTheSameFolder) {
+  ShippedTree t;
+  if (!fs::exists(t.root / "TEST.APP")) {
+    GTEST_SKIP() << "this volume tells letter cases apart";
+  }
+  const std::string shouted =
+      (t.root / "TEST.APP/contents/RESOURCES/ROM").string();
+  for (const std::string& value : {std::string("../resources/ROM"), shouted}) {
+    const auto shipped_only = t.launch({{"snap_path", value}});
+    EXPECT_FALSE(shipped_only.pending()) << shipped_only.problem();
+    t.write(t.resources / "rom/Mine/a.sna", "mine");
+    EXPECT_TRUE(t.launch({{"snap_path", value}}).retry("snap_path")) << value;
+    const auto moved = t.launch({{"snap_path", value + "/MINE"}});
+    EXPECT_FALSE(moved.pending()) << moved.problem();
+    EXPECT_EQ("mine", t.read(t.user / "rom/Mine/a.sna"));
+    fs::remove_all(t.user);
+    t.expect_shipped_files_intact();
+  }
+}
+
+#ifndef _WIN32
+// On a volume that tells letter cases apart, ROM/ beside rom/ is the user's.
+TEST(ConfigLocation, AFolderThatOnlyLooksShippedIsMoved) {
+  ShippedTree t;
+  if (fs::exists(t.root / "TEST.APP")) {
+    GTEST_SKIP() << "this volume ignores letter case";
+  }
+  t.write(t.resources / "ROM/cpc.rom", "mine");
+  EXPECT_FALSE(t.launch({{"snap_path", "../Resources/ROM"}}).pending());
+  EXPECT_EQ("mine", t.read(t.user / "ROM/cpc.rom"));
+  t.expect_shipped_files_intact();
+}
+
+TEST(ConfigLocation, LinksInAShippedFolderAreNeverFollowed) {
+  ShippedTree t;
+  t.write(t.resources / "data/game.dsk", "game");
+  fs::create_directory_symlink("../data", t.resources / "rom/alias");
+  for (const char* value : {"../Resources/rom", "../Resources/rom/alias",
+                            "../Resources/rom/alias/"
+                            "game.dsk"}) {
+    const auto migration =
+        t.launch({{"snap_path", value}, {"dsk_path", "../Resources/data"}});
+    EXPECT_TRUE(migration.pending()) << value;
+    EXPECT_TRUE(migration.retry("snap_path")) << value;
+    // The link points into it, so it waits as well.
+    EXPECT_TRUE(migration.retry("dsk_path")) << value;
+    EXPECT_EQ("game", t.read(t.resources / "rom/alias/game.dsk"));
+  }
+  t.expect_shipped_files_intact();
+}
+
+// Sparkle.framework is full of links; they are the bundle's own.
+TEST(ConfigLocation, ShippedLinksAreNotTheUsers) {
+  ShippedTree t;
+  t.write(t.contents / "Frameworks/S.framework/Versions/B/S", "shipped");
+  fs::create_directory_symlink(
+      "B", t.contents / "Frameworks/S.framework/Versions/Current");
+  std::ofstream(t.contents / kShippedFilesList, std::ios::app)
+      << "Frameworks/S.framework/Versions/B/S\n"
+         "Frameworks/S.framework/Versions/Current\n";
+  EXPECT_FALSE(t.launch({{"snap_path", ".."}}).pending());
+  t.write(t.contents / "a.sna", "mine");
+  const auto migration = t.launch({{"snap_path", ".."}});
+  EXPECT_NE(std::string::npos, migration.problem().find("a.sna"))
+      << migration.problem();
 }
 #endif
 

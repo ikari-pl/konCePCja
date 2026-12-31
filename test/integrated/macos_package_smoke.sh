@@ -120,6 +120,18 @@ else
 fi
 "$here/../../tools/macos_bundle_libs.sh" --check "$app" koncepcja
 
+# The bundle's list of its own files must name them all: the program takes
+# any other file for the user's and keeps updates off (config_location.h).
+if [ -d "$app/Contents" ]; then
+  (cd "$app/Contents" && find . ! -type d | sed 's,^\./,,' |
+    grep -v -e '_CodeSignature/' -e '^CodeResources$' | LC_ALL=C sort) >"$work/have"
+  grep -v '_CodeSignature/' "$app/Contents/Resources/shipped-files.txt" >"$work/listed" || true
+  diff "$work/listed" "$work/have" || {
+    echo "!! Resources/shipped-files.txt does not name the bundle's files" >&2
+    exit 1
+  }
+fi
+
 # The oldest macOS a Mach-O file runs on (LC_BUILD_VERSION, or
 # LC_VERSION_MIN_MACOSX in an older file).
 minos_of() {
