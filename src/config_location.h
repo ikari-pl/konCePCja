@@ -46,6 +46,24 @@ inline std::string config_windows_profile_path(const char* appdata) {
   return std::string(appdata) + "/konCePCja/koncepcja.cfg";
 }
 
+// Whether `path` is one of the places under XDG_CONFIG_HOME and HOME, which
+// getConfigurationFilename() looks at before the Windows profile.
+inline bool config_is_read_before_appdata(const std::string& path,
+                                          const char* xdg_config_home,
+                                          const char* home) {
+  namespace fs = std::filesystem;
+  const fs::path file = fs::path(path).lexically_normal();
+  const auto is_in = [&file](const char* dir, const char* name) {
+    return dir != nullptr && *dir != '\0' &&
+           file == fs::path(std::string(dir) + name).lexically_normal();
+  };
+  return is_in(xdg_config_home, "/koncepcja/koncepcja.cfg") ||
+         is_in(home, "/.config/koncepcja/koncepcja.cfg") ||
+         is_in(xdg_config_home, "/koncepcja.cfg") ||
+         is_in(home, "/.config/koncepcja.cfg") ||
+         is_in(home, "/.koncepcja.cfg");
+}
+
 // Copies what lives beside a configuration (the window layout imgui.ini, the
 // DevTools layouts) along when its place moves. A file that is there already
 // stays; the originals are left where they are. The copies are the user's own:

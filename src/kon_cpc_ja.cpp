@@ -3555,7 +3555,7 @@ std::string getConfigurationFilename(bool forWrite) {
         std::filesystem::current_path(binPath);
       }
 #ifdef _WIN32
-      if (s == profile_config_path()) {
+      if (s == profile_config_path() && !binPath.empty()) {
         // Copied from beside the program by the first save, so its relative
         // paths ("rom") are relative to the program's folder.
         std::filesystem::current_path(binPath);
@@ -3595,6 +3595,14 @@ std::string koncpc_config_save_target(const std::string& path) {
   if (!named.empty())
     return config_save_path(named, shipped_config_dir(), profile);
   if (is_shipped_template(path)) return profile;
+#ifdef _WIN32
+  // A copy under %APPDATA% would never be read: the next start finds this
+  // one first.
+  if (!config_windows_profile_path(getenv("APPDATA")).empty() &&
+      config_is_read_before_appdata(path, getenv("XDG_CONFIG_HOME"),
+                                    getenv("HOME")))
+    return path;
+#endif
   // The order is right: `path` is what was loaded.
   // NOLINTNEXTLINE(readability-suspicious-call-argument)
   return config_writable_save_path(path, profile, [](const std::string& p) {

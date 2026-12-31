@@ -34,6 +34,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -1359,10 +1360,26 @@ void unset_env(const char* name) {
   unsetenv(name);
 #endif
 }
-std::string env_or_empty(const char* name) {
-  const char* v = getenv(name);
-  return v ? v : "";
-}
+// Puts a variable back as it was, or away when it was not set.
+class SavedEnv {
+ public:
+  explicit SavedEnv(const char* name) : name_(name) {
+    if (const char* v = getenv(name)) value_ = v;
+  }
+  ~SavedEnv() {
+    if (value_) {
+      set_env(name_, *value_);
+    } else {
+      unset_env(name_);
+    }
+  }
+  SavedEnv(const SavedEnv&) = delete;
+  SavedEnv& operator=(const SavedEnv&) = delete;
+
+ private:
+  const char* name_;
+  std::optional<std::string> value_;
+};
 void write_file(const std::filesystem::path& p, const char* text) {
   std::filesystem::create_directories(p.parent_path());
   std::ofstream f(p);
@@ -1373,6 +1390,8 @@ void write_file(const std::filesystem::path& p, const char* text) {
 class ConfigLookupTest : public testing::Test {
  protected:
   void SetUp() override {
+    // First: TearDown() also runs after a SetUp() that threw.
+    snprintf(saved_app_path_, sizeof(saved_app_path_), "%s", chAppPath);
     // A per-test, per-process sandbox: two test binaries may run at once.
 #ifdef _WIN32
     int const pid = _getpid();
@@ -1385,32 +1404,23 @@ class ConfigLookupTest : public testing::Test {
     std::filesystem::create_directories(root_ / "cwd");
     std::filesystem::create_directories(root_ / "home");
     std::filesystem::create_directories(root_ / "xdg");
-    saved_home_ = env_or_empty("HOME");
-    saved_xdg_ = env_or_empty("XDG_CONFIG_HOME");
-    had_xdg_ = getenv("XDG_CONFIG_HOME") != nullptr;
-    snprintf(saved_app_path_, sizeof(saved_app_path_), "%s", chAppPath);
     // Point every candidate at the sandbox so nothing on the machine leaks in.
     set_env("HOME", (root_ / "home").string());
     set_env("XDG_CONFIG_HOME", (root_ / "xdg").string());
+    set_env("APPDATA", (root_ / "appdata").string());
     snprintf(chAppPath, sizeof(chAppPath), "%s",
              (root_ / "cwd").string().c_str());
   }
   void TearDown() override {
     snprintf(chAppPath, sizeof(chAppPath), "%s", saved_app_path_);
-    set_env("HOME", saved_home_);
-    if (had_xdg_) {
-      set_env("XDG_CONFIG_HOME", saved_xdg_);
-    } else {
-      unset_env("XDG_CONFIG_HOME");
-    }
     std::error_code ec;
-    std::filesystem::remove_all(root_, ec);
+    if (!root_.empty()) std::filesystem::remove_all(root_, ec);
   }
 
   std::filesystem::path root_;
-  std::string saved_home_;
-  std::string saved_xdg_;
-  bool had_xdg_ = false;
+  SavedEnv home_{"HOME"};
+  SavedEnv xdg_{"XDG_CONFIG_HOME"};
+  SavedEnv appdata_{"APPDATA"};
   char saved_app_path_[_MAX_PATH + 1] = {};
 
   // Compare as paths, element-wise: the lookup joins its candidates with
@@ -1743,9 +1753,14 @@ class ConfigNotWritableTest : public ConfigNamedNewFileTest {
             std::istreambuf_iterator<char>()};
   }
   std::filesystem::path profile() const {
+#ifdef _WIN32
+    return root_ / "appdata" / "konCePCja" / "koncepcja.cfg";
+#else
     return root_ / "xdg" / "koncepcja" / "koncepcja.cfg";
+#endif
   }
 
+  SavedEnv appdir_{"APPDIR"};
   std::vector<std::filesystem::path> read_only_;
   config::ConfigMap saved_overrides_;
 };
@@ -1804,18 +1819,11 @@ TEST_F(ConfigNotWritableTest, AnAppImagesMountPointIsNotSaved) {
   args.cfgOverrides["rom"]["rom_path"] = (mount / "rom").string();
   args.cfgOverrides["system"]["resources_path"] =
       (mount / "resources").string();
-  std::string const saved_appdir = env_or_empty("APPDIR");
-  bool const had_appdir = getenv("APPDIR") != nullptr;
   set_env("APPDIR", mount.string());
   start("", "");
   CPC.rom_file[5] = (mount / "rom" / "picked.rom").string();
   CPC.rom_file[6] = (root_ / "mine.rom").string();
-  EXPECT_TRUE(koncpc_save_configuration_preserving_intent());
-  if (had_appdir) {
-    set_env("APPDIR", saved_appdir);
-  } else {
-    unset_env("APPDIR");
-  }
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
 
   EXPECT_EQ(std::string::npos, text_of(profile()).find("mount_abc"));
   config::Config saved;
@@ -1860,6 +1868,18 @@ TEST_F(ConfigNotWritableTest, AReadOnlyProfileReportsTheFailure) {
   EXPECT_FALSE(koncpc_save_configuration_preserving_intent());
   EXPECT_EQ(1, saved_model(profile()));
 }
+
+#ifdef _WIN32
+// It is read before the profile in %APPDATA%: a copy there would be ignored.
+TEST_F(ConfigNotWritableTest, AReadOnlyFileUnderHomeReportsTheFailure) {
+  auto const loaded = root_ / "home" / ".koncepcja.cfg";
+  write_file(loaded, "[system]\nmodel=1\n");
+  ASSERT_TRUE(make_read_only(loaded));
+  start("", loaded.string());
+  EXPECT_FALSE(koncpc_save_configuration_preserving_intent());
+  EXPECT_FALSE(std::filesystem::exists(profile()));
+}
+#endif
 
 // The window layouts follow, as the user's own files.
 TEST_F(ConfigNotWritableTest, TheSidecarsFollowAndAreWritable) {

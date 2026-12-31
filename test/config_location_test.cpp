@@ -66,6 +66,23 @@ TEST(ConfigLocation, AFileThatCannotBeWrittenIsSavedToTheProfile) {
   EXPECT_EQ("", config_writable_save_path("", "", writable));
 }
 
+TEST(ConfigLocation, TheFilesReadBeforeTheWindowsProfile) {
+  const auto before = [](const char* path) {
+    return config_is_read_before_appdata(path, "C:/xdg", "C:/home");
+  };
+  EXPECT_TRUE(before("C:/xdg/koncepcja/koncepcja.cfg"));
+  EXPECT_TRUE(before("C:/xdg/koncepcja.cfg"));
+  EXPECT_TRUE(before("C:/home/.config/koncepcja/koncepcja.cfg"));
+  EXPECT_TRUE(before("C:/home/.config/koncepcja.cfg"));
+  EXPECT_TRUE(before("C:/home/.koncepcja.cfg"));
+  EXPECT_FALSE(before("C:/home/games/koncepcja.cfg"));
+  EXPECT_FALSE(before("C:/appdata/konCePCja/koncepcja.cfg"));
+  EXPECT_FALSE(before(""));
+  EXPECT_FALSE(
+      config_is_read_before_appdata("/koncepcja.cfg", nullptr, nullptr));
+  EXPECT_FALSE(config_is_read_before_appdata("/koncepcja.cfg", "", ""));
+}
+
 TEST(ConfigLocation, NoBundleNoProfileOrNoConfigKeepsThePath) {
   const std::string bundle_cfg = kResources + "/koncepcja.cfg";
   EXPECT_EQ(bundle_cfg, config_save_path(bundle_cfg, "", kProfile));
