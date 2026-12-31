@@ -22,7 +22,7 @@ enum class ConfigSavePreflight : uint8_t {
 // (a -c name used for the first time) is created by the save, so what must be
 // writable is its directory, and a bare relative name lives in ".".
 // With `parents_created` (the first save to a file other than the one read, a
-// new -c file or the profile path for a macOS bundle config:
+// new -c file or the profile path for a config that cannot be written:
 // koncpc_config_write_path() creates the directories), the nearest directory
 // that exists is what must be writable.
 template <class Exists, class Writable>

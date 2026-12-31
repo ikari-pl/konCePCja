@@ -414,9 +414,9 @@ std::string cmd_config(const Words& parts, const std::string& line) {
       path = g_ipc_config_file.path;
     }
     // The save may write another file than the one read: the one named
-    // with -c (also when no configuration was read), or on macOS the
-    // profile config for one inside the app bundle. It creates that
-    // file's directories: check that file.
+    // with -c (also when no configuration was read), or the profile
+    // config for one that is a template, not writable or not there. It
+    // creates that file's directories: check that file.
     const std::string target = koncpc_config_save_target(path);
     switch (config_save_preflight(
         target,

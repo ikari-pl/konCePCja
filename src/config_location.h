@@ -7,9 +7,10 @@
 // whole .app) throws the settings away. So a config read from the bundle is
 // only a template: the first save copies it to the profile path and writes
 // the copy, which outranks the bundle file on every later launch (see
-// getConfigurationFilename()). Pure, so a unit test covers it
-// (test/config_location_test.cpp); only macOS calls it, since only macOS has
-// a bundle.
+// getConfigurationFilename()). The same goes for a file this user cannot
+// write (/etc/koncepcja.cfg of the .deb), and a session that read no file at
+// all (the AppImage) starts a new one there. Pure, so a unit test covers it
+// (test/config_location_test.cpp).
 
 #pragma once
 
@@ -47,18 +48,33 @@ inline std::string config_windows_profile_path(const char* appdata) {
 
 // Copies what lives beside a configuration (the window layout imgui.ini, the
 // DevTools layouts) along when its place moves. A file that is there already
-// stays; the originals are left where they are.
+// stays; the originals are left where they are. The copies are the user's own:
+// they do not stay read-only when the originals are.
 inline void copy_config_sidecars(const std::filesystem::path& from,
                                  const std::filesystem::path& to) {
   namespace fs = std::filesystem;
   std::error_code ec;
+  const auto copy_one = [](const fs::path& src, const fs::path& dst) {
+    std::error_code e;
+    if (fs::copy_file(src, dst, fs::copy_options::skip_existing, e)) {
+      fs::permissions(dst, fs::perms::owner_read | fs::perms::owner_write,
+                      fs::perm_options::add, e);
+    }
+  };
   if (fs::exists(from / "imgui.ini", ec)) {
-    fs::copy_file(from / "imgui.ini", to / "imgui.ini",
-                  fs::copy_options::skip_existing, ec);
+    copy_one(from / "imgui.ini", to / "imgui.ini");
   }
-  if (fs::is_directory(from / "layouts", ec)) {
-    fs::copy(from / "layouts", to / "layouts",
-             fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
+  if (!fs::is_directory(from / "layouts", ec)) return;
+  fs::create_directories(to / "layouts", ec);
+  for (fs::recursive_directory_iterator it(from / "layouts", ec), end;
+       !ec && it != end; it.increment(ec)) {
+    const fs::path dst = to / it->path().lexically_relative(from);
+    std::error_code e;
+    if (it->is_directory(e)) {
+      fs::create_directories(dst, e);
+    } else {
+      copy_one(it->path(), dst);
+    }
   }
 }
 
@@ -85,6 +101,33 @@ inline std::string config_save_path(const std::string& loaded,
   std::error_code ec;
   return dir == bundle || fs::equivalent(dir, bundle, ec) ? profile_path
                                                           : loaded;
+}
+
+// The file a save of `loaded` (not named with -c) should write when that is
+// not a template: `profile_path` when no configuration was read or when
+// `cannot_write(loaded)`, `loaded` otherwise. A read-only profile stays the
+// target, so the save reports the failure.
+template <typename CannotWrite>
+std::string config_writable_save_path(const std::string& loaded,
+                                      const std::string& profile_path,
+                                      CannotWrite&& cannot_write) {
+  if (profile_path.empty()) return loaded;
+  return loaded.empty() || cannot_write(loaded) ? profile_path : loaded;
+}
+
+// What to save for a ROM slot. An AppImage (`appdir`, its $APPDIR, is set) is
+// mounted in another folder on every run, so a ROM picked from the folder it
+// ships, `rom_dir`, is saved by its name, which is read against that folder.
+inline std::string config_rom_slot_value(const std::string& rom,
+                                         const std::string& rom_dir,
+                                         const char* appdir) {
+  namespace fs = std::filesystem;
+  if (appdir == nullptr || *appdir == '\0') return rom;
+  const fs::path path(rom);
+  std::error_code ec;
+  return path.is_absolute() && fs::equivalent(path.parent_path(), rom_dir, ec)
+             ? path.filename().string()
+             : rom;
 }
 
 // ── Which config keys name a path, and of which kind ──────────────────────

@@ -721,6 +721,11 @@ file in use, as does `config get file` over IPC. The sidecars — `imgui.ini` an
 the DevTools `layouts/` directory — live next to whichever config file wins, so
 they move with it.
 
+Without `-c`, a save goes to the profile config when no file was loaded or the
+loaded one is not writable by this user (`/etc/koncepcja.cfg` from the `.deb`);
+the first such save copies the loaded file there. A read-only `-c` file or
+profile is never swapped: the save fails (`ERR 403 config-not-writable`).
+
 ### Scripted runs and dialogs
 
 Only a user gesture (window close, F10, native Quit, menu Quit) may raise the

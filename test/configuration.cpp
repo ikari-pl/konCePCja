@@ -1708,6 +1708,181 @@ TEST_F(ConfigNamedNewFileTest, OptionsSaveMakesItToo) {
   EXPECT_EQ(1, saved_model(named));
 }
 
+// A session without -c whose configuration cannot take a save:
+// /etc/koncepcja.cfg of an installed .deb, or none at all in the AppImage
+// (beads-1z7a).
+class ConfigNotWritableTest : public ConfigNamedNewFileTest {
+ protected:
+  void SetUp() override {
+    ConfigNamedNewFileTest::SetUp();
+    saved_overrides_ = args.cfgOverrides;
+  }
+  void TearDown() override {
+    args.cfgOverrides = saved_overrides_;
+    // Windows does not delete a read-only file.
+    for (const auto& file : read_only_) {
+      std::error_code ec;
+      std::filesystem::permissions(file, std::filesystem::perms::owner_write,
+                                   std::filesystem::perm_options::add, ec);
+    }
+    ConfigNamedNewFileTest::TearDown();
+  }
+  // False when this user writes to a read-only file all the same (root).
+  bool make_read_only(const std::filesystem::path& file) {
+    namespace fs = std::filesystem;
+    fs::permissions(file,
+                    fs::perms::owner_write | fs::perms::group_write |
+                        fs::perms::others_write,
+                    fs::perm_options::remove);
+    read_only_.push_back(file);
+    return access(file.string().c_str(), W_OK) != 0;
+  }
+  static std::string text_of(const std::filesystem::path& file) {
+    std::ifstream in(file);
+    return {std::istreambuf_iterator<char>(in),
+            std::istreambuf_iterator<char>()};
+  }
+  std::filesystem::path profile() const {
+    return root_ / "xdg" / "koncepcja" / "koncepcja.cfg";
+  }
+
+  std::vector<std::filesystem::path> read_only_;
+  config::ConfigMap saved_overrides_;
+};
+
+TEST_F(ConfigNotWritableTest, AReadOnlyConfigIsSavedToTheProfile) {
+  auto const loaded = root_ / "cwd" / "koncepcja.cfg";
+  const char* const text =
+      "# system\n[system]\nmodel=1\n[rom]\nrom_path=./rom\n";
+  write_file(loaded, text);
+  if (!make_read_only(loaded)) GTEST_SKIP() << "this user writes to any file";
+  start("", loaded.string());
+
+  CPC.model = 0;
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  EXPECT_EQ(text, text_of(loaded));
+  EXPECT_EQ(0, saved_model(profile()));
+  EXPECT_EQ(0u, text_of(profile()).find("# system\n")) << "not a copy";
+  EXPECT_EQ(profile(), std::filesystem::path(koncpc_config_file()));
+
+  // The next session reads the profile, from any folder.
+  expect_found(profile());
+  config::Config saved;
+  saved.parseFile(profile().string());
+  EXPECT_EQ(std::filesystem::current_path() / "rom",
+            std::filesystem::path(saved.getStringValue("rom", "rom_path", ""))
+                .lexically_normal());
+
+  // The rest of the session saves there too: the copy is not read-only.
+  CPC.model = 2;
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  EXPECT_EQ(2, saved_model(profile()));
+}
+
+TEST_F(ConfigNotWritableTest, WithNoConfigTheProfileIsMade) {
+  start("", "");
+  CPC.model = 1;
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  EXPECT_EQ(1, saved_model(profile()));
+  EXPECT_EQ(profile(), std::filesystem::path(koncpc_config_file()));
+  expect_found(profile());
+}
+
+// Options saves to the file the lookup finds, which here is none.
+TEST_F(ConfigNotWritableTest, OptionsSaveMakesTheProfileToo) {
+  start("", "");
+  CPC.model = 1;
+  ASSERT_TRUE(koncpc_save_live_configuration(""));
+  EXPECT_EQ(1, saved_model(profile()));
+}
+
+// AppRun names the mounted folders with -O: they are another folder on the
+// next launch, and so is that of a ROM picked from them.
+TEST_F(ConfigNotWritableTest, AnAppImagesMountPointIsNotSaved) {
+  auto const mount = root_ / "mount_abc";
+  std::filesystem::create_directories(mount / "rom");
+  args.cfgOverrides["rom"]["rom_path"] = (mount / "rom").string();
+  args.cfgOverrides["system"]["resources_path"] =
+      (mount / "resources").string();
+  std::string const saved_appdir = env_or_empty("APPDIR");
+  bool const had_appdir = getenv("APPDIR") != nullptr;
+  set_env("APPDIR", mount.string());
+  start("", "");
+  CPC.rom_file[5] = (mount / "rom" / "picked.rom").string();
+  CPC.rom_file[6] = (root_ / "mine.rom").string();
+  EXPECT_TRUE(koncpc_save_configuration_preserving_intent());
+  if (had_appdir) {
+    set_env("APPDIR", saved_appdir);
+  } else {
+    unset_env("APPDIR");
+  }
+
+  EXPECT_EQ(std::string::npos, text_of(profile()).find("mount_abc"));
+  config::Config saved;
+  saved.parseFile(profile().string());
+  EXPECT_EQ("picked.rom", saved.getStringValue("rom", "slot05", ""));
+  EXPECT_EQ((root_ / "mine.rom").string(),
+            saved.getStringValue("rom", "slot06", ""));
+}
+
+TEST_F(ConfigNotWritableTest, AWritableConfigStaysTheTarget) {
+  auto const loaded = root_ / "cwd" / "koncepcja.cfg";
+  write_file(loaded, "[system]\nmodel=1\n");
+  start("", loaded.string());
+  CPC.model = 0;
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  EXPECT_EQ(0, saved_model(loaded));
+  EXPECT_FALSE(std::filesystem::exists(profile()));
+
+  // Also when it was deleted since: the save makes it again.
+  std::filesystem::remove(loaded);
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  EXPECT_TRUE(std::filesystem::exists(loaded));
+  EXPECT_FALSE(std::filesystem::exists(profile()));
+}
+
+TEST_F(ConfigNotWritableTest, AReadOnlyFileNamedWithCIsNotRedirected) {
+  auto const named = root_ / "cwd" / "mine.cfg";
+  write_file(named, "[system]\nmodel=1\n");
+  if (!make_read_only(named)) GTEST_SKIP() << "this user writes to any file";
+  start(named, named.string());
+  EXPECT_EQ(named.string(), koncpc_config_save_target(named.string()));
+  EXPECT_FALSE(koncpc_save_configuration_preserving_intent());
+  EXPECT_FALSE(std::filesystem::exists(profile()));
+}
+
+TEST_F(ConfigNotWritableTest, AReadOnlyProfileReportsTheFailure) {
+  write_file(profile(), "[system]\nmodel=1\n");
+  if (!make_read_only(profile()))
+    GTEST_SKIP() << "this user writes to any file";
+  start("", profile().string());
+  CPC.model = 0;
+  EXPECT_FALSE(koncpc_save_configuration_preserving_intent());
+  EXPECT_EQ(1, saved_model(profile()));
+}
+
+// The window layouts follow, as the user's own files.
+TEST_F(ConfigNotWritableTest, TheSidecarsFollowAndAreWritable) {
+  auto const dir = root_ / "cwd";
+  write_file(dir / "koncepcja.cfg", "[system]\nmodel=1\n");
+  write_file(dir / "imgui.ini", "layout");
+  std::filesystem::create_directories(dir / "layouts");
+  write_file(dir / "layouts" / "a.ini", "mine");
+  if (!make_read_only(dir / "koncepcja.cfg"))
+    GTEST_SKIP() << "this user writes to any file";
+  make_read_only(dir / "imgui.ini");
+  make_read_only(dir / "layouts" / "a.ini");
+
+  auto const beside = profile().parent_path();
+  EXPECT_EQ(profile(), std::filesystem::path(koncpc_config_sidecar_file()));
+  EXPECT_EQ("layout", text_of(beside / "imgui.ini"));
+  EXPECT_EQ("mine", text_of(beside / "layouts" / "a.ini"));
+  std::ofstream ini(beside / "imgui.ini", std::ios::app);
+  std::ofstream layout(beside / "layouts" / "a.ini", std::ios::app);
+  EXPECT_TRUE(ini.is_open());
+  EXPECT_TRUE(layout.is_open());
+}
+
 // A hand-edited value outside its range is the default, not a wrapped or
 // endless one.
 TEST_F(ConfigurationTest, ValuesOutOfRangeReadAsTheirDefaults) {

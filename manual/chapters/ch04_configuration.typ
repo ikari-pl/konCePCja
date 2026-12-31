@@ -32,7 +32,14 @@ in the following locations, in order of precedence (the first one found wins):
 
 Your profile configuration therefore wins over a #cfg-key[koncepcja.cfg]
 that happens to sit in the directory you launch from. The Settings ▸ System
-tab shows which file is in use; over IPC, `config get file` reports it. The
+tab shows which file is in use; over IPC, `config get file` reports it.
+
+Settings are saved to the file in use. When you may not write that file (the
+#cfg-key[/etc/koncepcja.cfg] of an installed Linux package, for example), the
+first save copies it to your profile configuration and later starts read the
+copy. When no file was found, the first save makes the profile configuration.
+A file named with `-c` is never swapped for another: if it is read-only, the
+save fails and konCePCja says so. The
 window-layout file (`imgui.ini`) and the DevTools `layouts/` folder are kept
 next to whichever configuration file is in use.
 

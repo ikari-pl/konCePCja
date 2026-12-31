@@ -1139,17 +1139,18 @@ std::string getConfigurationFilename(bool forWrite = false);
 // (made from `path` when it does not exist yet). On macOS, a config read from
 // the running app bundle (Contents/Resources) is written to the profile config
 // instead (config_location.h): the first such call copies the bundle file
-// there, and from then on koncpc_config_file() names the profile file.
-// Elsewhere, and when the copy fails, `path` itself. Main thread.
+// there, and from then on koncpc_config_file() names the profile file. The
+// same goes, without -c, for a file this user cannot write and for no file
+// (an empty `path`). Otherwise, and when the copy fails, `path` itself. Main
+// thread.
 std::string koncpc_config_write_path(const std::string& path);
 // The file a save of `path` will write, as koncpc_config_write_path() decides
 // it, without copying anything or changing koncpc_config_file(). Any thread
 // (it reads only binPath, the command line and the environment).
 std::string koncpc_config_save_target(const std::string& path);
 // The config file the sidecars (imgui.ini, layouts/) sit next to: the one
-// getConfigurationFilename() finds, or on macOS the profile config when that
-// one is in the app bundle (its directory is created). Empty without a
-// config.
+// getConfigurationFilename() finds, or the one a save of it goes to when that
+// is another (its directory is created). Empty without either.
 std::string koncpc_config_sidecar_file();
 // SDL_GetPrefPath("konCePCja", "konCePCja") (created; ends in '/'), the
 // fallback for user exports; empty when SDL has none or is not linked.

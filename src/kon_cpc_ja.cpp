@@ -3487,7 +3487,8 @@ std::string koncpc_pref_dir() {
 }
 
 std::string getConfigurationFilename(bool forWrite) {
-  int const mode = R_OK | (F_OK * forWrite);
+  // Also for a save: koncpc_config_save_target() says where that one goes.
+  int const mode = R_OK;
 
   const char* PATH_OK = "";
 
@@ -3570,6 +3571,17 @@ std::string getConfigurationFilename(bool forWrite) {
 }
 
 const std::string& koncpc_config_file() { return g_config_file; }
+
+namespace {
+// The configuration the package ships, saved to the profile path. Its
+// relative paths hold there too: getConfigurationFilename() goes to the
+// program's folder for both.
+bool is_shipped_template(const std::string& path) {
+  return config_save_path(path, shipped_config_dir(), profile_config_path()) !=
+         path;
+}
+}  // namespace
+
 std::string koncpc_config_save_target(const std::string& path) {
   // A session started with -c saves to that file, also when it was not there
   // and the settings were read from another one.
@@ -3579,12 +3591,20 @@ std::string koncpc_config_save_target(const std::string& path) {
   // keeps its settings with it.
   if (!named.empty()) return named;
 #endif
-  return config_save_path(named.empty() ? path : named, shipped_config_dir(),
-                          profile_config_path());
+  std::string profile = profile_config_path();
+  if (!named.empty())
+    return config_save_path(named, shipped_config_dir(), profile);
+  if (is_shipped_template(path)) return profile;
+  // The order is right: `path` is what was loaded.
+  // NOLINTNEXTLINE(readability-suspicious-call-argument)
+  return config_writable_save_path(path, profile, [](const std::string& p) {
+    // A file deleted since it was read is not read-only: the save makes it.
+    return access(p.c_str(), F_OK) == 0 && access(p.c_str(), W_OK) != 0;
+  });
 }
 
 namespace {
-// A -c file's relative paths are read against the folder the program is
+// The copy's relative paths are read against the folder the program is
 // started from, those of the file it was copied from against the working
 // folder of this session.
 void make_config_paths_absolute(const std::string& file) {
@@ -3645,7 +3665,8 @@ std::string koncpc_config_write_path(const std::string& path) {
       LOG_ERROR("Could not make '" << target << "' writable (" << ec.message()
                                    << ")");
     }
-    if (!args.cfgFilePath.empty()) make_config_paths_absolute(target);
+    if (!args.cfgFilePath.empty() || !is_shipped_template(path))
+      make_config_paths_absolute(target);
     LOG_INFO("Configuration copied to '" << target << "'");
   }
   if (g_config_file == path) {
@@ -3663,9 +3684,16 @@ std::string koncpc_config_sidecar_file() {
     std::filesystem::create_directories(
         std::filesystem::path(target).parent_path(), ec);
 #ifdef _WIN32
-    copy_config_sidecars(std::filesystem::path(cfg).parent_path(),
-                         std::filesystem::path(target).parent_path());
+    const bool copy = !cfg.empty();
+#else
+    // Those in the app bundle are moved by migrate_bundle_settings().
+    const bool copy =
+        !cfg.empty() && args.cfgFilePath.empty() && !is_shipped_template(cfg);
 #endif
+    if (copy) {
+      copy_config_sidecars(std::filesystem::path(cfg).parent_path(),
+                           std::filesystem::path(target).parent_path());
+    }
   }
   return target;
 }
@@ -3730,9 +3758,22 @@ void keep_silicon_disc_beside_config() {
   std::filesystem::path beside = std::filesystem::path(config).parent_path();
   if (beside.empty()) beside = ".";
   const std::string dir = writable_dir_or(beside.string(), koncpc_pref_dir);
-  if (!dir.empty())
-    silicon_disc_keep_in(
-        (std::filesystem::absolute(dir) / "silicon-disc.ksdx").string());
+  if (dir.empty()) return;
+  namespace fs = std::filesystem;
+  const char* const name = "silicon-disc.ksdx";
+  const fs::path kept = fs::absolute(dir) / name;
+  std::error_code ec;
+  if (config == profile_config_path() && !fs::exists(kept, ec)) {
+    // The disc of a configuration that is saved here now was beside that
+    // one, or in the preferences folder when that took no file (/etc).
+    std::vector<fs::path> places = {fs::path(koncpc_pref_dir())};
+    if (!g_config_file.empty())
+      places.insert(places.begin(), fs::path(g_config_file).parent_path());
+    for (const fs::path& place : places) {
+      if (!place.empty() && fs::copy_file(place / name, kept, ec)) break;
+    }
+  }
+  silicon_disc_keep_in(kept.string());
 }
 }  // namespace
 
@@ -4350,7 +4391,9 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
        iRomNum++) {  // loop for ROMs 0-31
     char chRomId[14];
     snprintf(chRomId, sizeof(chRomId), "slot%02d", iRomNum);  // build ROM ID
-    conf.setStringValue("rom", chRomId, CPC.rom_file[iRomNum]);
+    conf.setStringValue("rom", chRomId,
+                        config_rom_slot_value(CPC.rom_file[iRomNum],
+                                              CPC.rom_path, getenv("APPDIR")));
   }
 
   // Save MRU (recent files) lists
