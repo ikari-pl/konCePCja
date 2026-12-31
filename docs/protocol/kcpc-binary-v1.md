@@ -1565,7 +1565,8 @@ is never `BUSY`.
     describes: `x` 0–767, `y` 0–271. A frontend aims at the pixel it shows,
     whatever the core's own window looks like. (The text IPC's
     `input gun move` takes pixels of the core's window and maps them through
-    its video plugin; a remote frontend does not know that window.)
+    its video plugin, or without a window pixels of the 768x544
+    `screenshot`; a remote frontend does not know that window.)
   - Without bit 0 the aim stays where it is and `x`, `y` are not looked at;
     without bit 1 the trigger stays as it is and `trigger` is not looked at.
     The other bits of `flags` are ignored.

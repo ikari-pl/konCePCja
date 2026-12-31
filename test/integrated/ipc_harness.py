@@ -3842,9 +3842,10 @@ def test_gun_input():
     Verifies the 'input gun' command layer (IPC Phase 2, beads-vrsr):
       - rejected when no phazer type is enabled,
       - move/trigger accepted once a phazer is enabled (input.lightgun),
-      - malformed sub-commands are rejected.
-    The aim mapping and LPEN latch live in the light_gun Device (covered by the
-    LightGun gtest suite); this asserts the IPC command contract end-to-end.
+      - malformed sub-commands are rejected,
+      - under -H the aim is a pixel of the 768x544 screenshot (beads-oobm).
+    The LPEN latch lives in the light_gun Device (covered by the LightGun gtest
+    suite); this asserts the IPC command contract end-to-end.
     """
     print("Running gun input test...")
 
@@ -3881,8 +3882,37 @@ def test_gun_input():
                 return False
             print(f"  {cmd!r} -> {resp.strip()}")
 
-        print("PASS: gun input test")
-        return True
+    # 3. No window -> two aims latch two addresses in the CRTC's R16/R17.
+    with EmulatorRunner() as emu:
+        if not emu.start('--headless', '-O', 'input.lightgun=1',
+                         '-O', 'system.model=2'):
+            print("FAIL: Could not start a headless emulator with light gun")
+            return False
+        # The BASIC screen: 40 characters of 16 pixels a row, 8 lines (16
+        # screenshot rows) each.
+        latched = []
+        for cmd in ('wait vbl 100', 'input gun trigger down'):
+            ok, resp = emu.ipc.send_command(cmd)
+            if not ok:
+                print(f"FAIL: {cmd!r}: {resp.strip()}")
+                return False
+        for x, y in ((200, 168), (456, 328)):
+            for cmd in (f'input gun move {x} {y}', 'wait vbl 3', 'regs crtc'):
+                ok, resp = emu.ipc.send_command(cmd)
+                if not ok:
+                    print(f"FAIL: {cmd!r}: {resp.strip()}")
+                    return False
+            regs = dict(re.findall(r'(R1[67])=([0-9A-Fa-f]{2})', resp))
+            latched.append(int(regs['R16'] + regs['R17'], 16))
+            print(f"  aim {x},{y} -> R16/R17={latched[-1]:04X}")
+        # 16 characters right and 10 rows down.
+        moved = latched[1] - latched[0]
+        if moved != 10 * 40 + 16:
+            print(f"FAIL: the second aim is {moved} characters on, not 416")
+            return False
+
+    print("PASS: gun input test")
+    return True
 
 
 def test_chord_hold_input():
