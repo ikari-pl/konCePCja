@@ -123,6 +123,7 @@ KoncepcjaIpcServer* g_ipc = new KoncepcjaIpcServer();
 
 #include "argparse.h"
 #include "cartridge.h"
+#include "disc_save.h"  // disc_read_file, disc_replace_file
 #include "errors.h"
 #include "fileutils.h"
 #include "imgui_ui_testable.h"
@@ -495,9 +496,10 @@ byte bit_values[8] = {0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80};
 
 extern char chAppPath[_MAX_PATH + 1];
 char chAppPath[_MAX_PATH + 1];
-namespace {
+extern std::filesystem::path binPath;
 std::filesystem::path binPath;  // Where the binary is
-}  // namespace
+extern CapriceArgs args;        // test/configuration.cpp names a -c file here
+CapriceArgs args;
 std::string chROMFile[4] = {"cpc464.rom", "cpc664.rom", "cpc6128.rom",
                             "system.cpr"};
 
@@ -560,6 +562,9 @@ namespace {
 // is not written back, so the file keeps any edit made by hand while the
 // emulator ran (see config::Config::setBaseline).
 config::ConfigMap g_config_baseline;
+// The folders a session that read no configuration works out from the one it
+// was started in. They are no settings: only a changed one is saved.
+config::ConfigMap g_launch_folder_defaults;
 // The file loadConfiguration() last read (main thread; the IPC thread gets
 // its own published copy).
 std::string g_config_file;
@@ -579,6 +584,13 @@ void koncpc_capture_config_intent() {
   g_cfg_intent_serial = CPC.devices.serial;
 }
 
+namespace {
+// The configuration the package ships, saved to the profile path. Its
+// relative paths hold there too: getConfigurationFilename() goes to the
+// program's folder for both.
+bool is_shipped_template(const std::string& path);
+}  // namespace
+
 bool koncpc_save_configuration_preserving_intent() {
   if (!g_config_loaded) return false;
   // Serialize against every other save path — see g_config_save_mutex.
@@ -589,20 +601,36 @@ bool koncpc_save_configuration_preserving_intent() {
   // key whose live value EQUALS the loaded one, and a toggled scr_window
   // differs. CPC itself is not touched: other threads read it meanwhile.
   ConfigIntent const intent{g_cfg_intent_printer, g_cfg_intent_scr_window};
-  // Target the file this session loaded, not a re-resolved candidate:
-  // getConfigurationFilename() walks the lookup list again (and can print /
-  // chdir), and its first readable hit need not be g_config_file.
-  std::string const cfg =
-      g_config_file.empty() ? getConfigurationFilename(true) : g_config_file;
+  std::string const cfg = koncpc_config_file_in_use();
   // The serial settings get the same treatment through the override: a
   // "save without restart" edit would otherwise be overwritten by the live
   // (still old) config the next time anything writes the file.
   bool const ok =
       koncpc_save_live_configuration(cfg, &g_cfg_intent_serial, &intent);
   if (!ok) {
-    LOG_ERROR("Failed to save configuration to '" << cfg << "'");
+    LOG_ERROR("Failed to save configuration to '"
+              << koncpc_config_save_target(cfg) << "'");
   }
   return ok;
+}
+
+bool koncpc_autosave_configuration() {
+  if (!g_config_loaded) return false;
+  std::string const cfg = koncpc_config_file_in_use();
+  if (args.cfgFilePath.empty() && koncpc_config_save_target(cfg) != cfg &&
+      !is_shipped_template(cfg) &&
+      !config_autosave_may_move(cfg, DESTDIR "/etc/koncepcja.cfg")) {
+    static std::string told;  // main thread; every opened file comes here
+    if (told != cfg) {
+      told = cfg;
+      LOG_WARNING("'" << cfg
+                      << "' cannot be written, so changes are not saved on "
+                         "their own; save in Settings to keep them in '"
+                      << koncpc_config_save_target(cfg) << "'");
+    }
+    return false;
+  }
+  return koncpc_save_configuration_preserving_intent();
 }
 extern t_CRTC CRTC;
 t_CRTC CRTC;
@@ -626,9 +654,6 @@ enum ApplicationWindowState : std::uint8_t {
   LostFocus     // application window lost input focus
 };
 }  // namespace
-
-extern CapriceArgs args;  // test/configuration.cpp names a -c file here
-CapriceArgs args;
 
 void ga_init_banking(t_MemBankConfig& membank_config, unsigned char RAM_bank) {
   // Eight 16K banks feed the decode: 0-3 are base RAM, 4-7 the selected
@@ -3486,8 +3511,7 @@ std::string koncpc_pref_dir() {
   return {};
 }
 
-std::string getConfigurationFilename(bool forWrite) {
-  // Also for a save: koncpc_config_save_target() says where that one goes.
+std::string getConfigurationFilename() {
   int const mode = R_OK;
 
   const char* PATH_OK = "";
@@ -3534,8 +3558,7 @@ std::string getConfigurationFilename(bool forWrite) {
     if (!p.first) continue;
     std::string s = std::string(p.first) + p.second;
     if (access(s.c_str(), mode) == 0) {
-      std::cout << "Using configuration file" << (forWrite ? " to save" : "")
-                << ": " << s << '\n';
+      std::cout << "Using configuration file: " << s << '\n';
       // When config is found relative to the binary (not CWD), change
       // to the binary dir so relative paths in the config resolve correctly.
       // This handles Finder double-click (CWD=~) and macOS bundles.
@@ -3572,10 +3595,13 @@ std::string getConfigurationFilename(bool forWrite) {
 
 const std::string& koncpc_config_file() { return g_config_file; }
 
+std::string koncpc_config_file_in_use() {
+  // Not a new lookup when there is one: that can move the working folder,
+  // and its first hit need not be the file this session loaded.
+  return g_config_file.empty() ? getConfigurationFilename() : g_config_file;
+}
+
 namespace {
-// The configuration the package ships, saved to the profile path. Its
-// relative paths hold there too: getConfigurationFilename() goes to the
-// program's folder for both.
 bool is_shipped_template(const std::string& path) {
   return config_save_path(path, shipped_config_dir(), profile_config_path()) !=
          path;
@@ -3612,19 +3638,25 @@ std::string koncpc_config_save_target(const std::string& path) {
 }
 
 namespace {
-// The copy's relative paths are read against the folder the program is
-// started from, those of the file it was copied from against the working
-// folder of this session.
-void make_config_paths_absolute(const std::string& file) {
+// Copies the configuration `from` to the new file `to`, whole or not at all: a
+// piece of one would outrank the original on the next start. With
+// `absolute_paths`, its relative paths, which this session reads against its
+// working folder, hold wherever the program is started from.
+bool copy_config(const std::string& from, const std::string& to,
+                 bool absolute_paths) {
+  std::vector<uint8_t> bytes;
+  if (!disc_read_file(from, bytes)) return false;
+  if (!absolute_paths) return disc_replace_file(to, bytes);
   std::error_code ec;
   const std::filesystem::path base = std::filesystem::current_path(ec);
   if (ec) {
     LOG_ERROR("Could not read the working folder: " << ec.message());
-    return;
+    return false;
   }
   config::Config conf;
-  conf.parseFile(file);
-  for (const auto& [section, items] : conf.parsedValues()) {
+  conf.parseString(std::string(bytes.begin(), bytes.end()));
+  const config::ConfigMap values = conf.parsedValues();
+  for (const auto& [section, items] : values) {
     for (const auto& [key, value] : items) {
       if (config_key_is_path(section, key) && !value.empty() &&
           value[0] != '~') {
@@ -3632,9 +3664,7 @@ void make_config_paths_absolute(const std::string& file) {
       }
     }
   }
-  if (!conf.saveToFile(file)) {
-    LOG_ERROR("Could not write the paths of '" << file << "'");
-  }
+  return conf.saveToFile(to);
 }
 }  // namespace
 
@@ -3654,27 +3684,18 @@ std::string koncpc_config_write_path(const std::string& path) {
     // The file read is the template: comments, keys this build does not
     // set and the bundle's relative paths all carry over, and the save then
     // edits the copy (saveConfiguration() reads before it writes).
-    if (ec || !fs::copy_file(path, target, ec) || ec) {
+    // It is a new file, so not read-only when the original is.
+    if (ec ||
+        !copy_config(path, target,
+                     !args.cfgFilePath.empty() || !is_shipped_template(path))) {
       if (!args.cfgFilePath.empty()) {
-        LOG_ERROR("Could not copy the configuration to '"
-                  << target << "' (" << ec.message() << ")");
+        LOG_ERROR("Could not copy the configuration to '" << target << "'");
         return target;  // never into a file the user did not name
       }
       LOG_ERROR("Could not copy the configuration to '"
-                << target << "' (" << ec.message() << "); saving to '" << path
-                << "'");
+                << target << "'; saving to '" << path << "'");
       return path;
     }
-    // copy_file() keeps the bundle file's mode, and an app installed by
-    // another user can ship it read-only: the copy is the user's own file.
-    fs::permissions(target, fs::perms::owner_read | fs::perms::owner_write,
-                    fs::perm_options::add, ec);
-    if (ec) {
-      LOG_ERROR("Could not make '" << target << "' writable (" << ec.message()
-                                   << ")");
-    }
-    if (!args.cfgFilePath.empty() || !is_shipped_template(path))
-      make_config_paths_absolute(target);
     LOG_INFO("Configuration copied to '" << target << "'");
   }
   if (g_config_file == path) {
@@ -3770,16 +3791,14 @@ void keep_silicon_disc_beside_config() {
   namespace fs = std::filesystem;
   const char* const name = "silicon-disc.ksdx";
   const fs::path kept = fs::absolute(dir) / name;
-  std::error_code ec;
-  if (config == profile_config_path() && !fs::exists(kept, ec)) {
+  if (config == profile_config_path()) {
     // The disc of a configuration that is saved here now was beside that
     // one, or in the preferences folder when that took no file (/etc).
-    std::vector<fs::path> places = {fs::path(koncpc_pref_dir())};
+    std::vector<fs::path> places;
     if (!g_config_file.empty())
-      places.insert(places.begin(), fs::path(g_config_file).parent_path());
-    for (const fs::path& place : places) {
-      if (!place.empty() && fs::copy_file(place / name, kept, ec)) break;
-    }
+      places.push_back(fs::path(g_config_file).parent_path());
+    places.emplace_back(koncpc_pref_dir());
+    silicon_disc_adopt(places, name, kept);
   }
   silicon_disc_keep_in(kept.string());
 }
@@ -3975,6 +3994,7 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   config::Config conf;
   conf.parseFile(configFilename);
   g_config_baseline = conf.parsedValues();
+  g_launch_folder_defaults.clear();
   // Which file this session runs on is otherwise invisible from inside the
   // app; the Settings dialog and `config get file` show it.
   g_config_file = configFilename;
@@ -4045,6 +4065,9 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   for (const TextSetting& t : text_settings(CPC, chAppPath)) {
     *t.value = t.path ? read_path(t.section, t.key, t.fallback)
                       : conf.getStringValue(t.section, t.key, t.fallback);
+    if (t.path && configFilename.empty() &&
+        !config::hasValue(args.cfgOverrides, t.section, t.key))
+      g_launch_folder_defaults[t.section][t.key] = *t.value;
   }
   const auto profile_dir =
       bundle.empty()
@@ -4309,8 +4332,13 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
         },
         n.value);
   }
+  const config::ConfigMap in_file = conf.parsedValues();
   for (const TextSetting& t : text_settings(CPC, "")) {
     if (t.path && g_bundle_migration.retry(t.key)) continue;
+    if (config::hasValue(g_launch_folder_defaults, t.section, t.key) &&
+        g_launch_folder_defaults[t.section][t.key] == *t.value &&
+        !config::hasValue(in_file, t.section, t.key))
+      continue;
     conf.setStringValue(t.section, t.key, *t.value);
   }
 
@@ -5305,7 +5333,7 @@ void doCleanUp(bool write_back_discs, bool save_config) {
   // the archive, staged for the Recent list as on an eject (beads-8c1o).
   if (save_config) {
     ipc_mru_apply_staged(false);
-    koncpc_save_configuration_preserving_intent();
+    koncpc_autosave_configuration();
   }
   printer_stop();
   // Stop the text servers BEFORE the machine memory is freed: their stop()

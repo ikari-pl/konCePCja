@@ -66,6 +66,13 @@ TEST(ConfigLocation, AFileThatCannotBeWrittenIsSavedToTheProfile) {
   EXPECT_EQ("", config_writable_save_path("", "", writable));
 }
 
+TEST(ConfigLocation, AnAutomaticSaveMovesOnlyTheSystemFileOrNone) {
+  const std::string etc = "/etc/koncepcja.cfg";
+  EXPECT_TRUE(config_autosave_may_move("", etc));
+  EXPECT_TRUE(config_autosave_may_move(etc, etc));
+  EXPECT_FALSE(config_autosave_may_move("/games/koncepcja.cfg", etc));
+}
+
 TEST(ConfigLocation, TheFilesReadBeforeTheWindowsProfile) {
   const auto before = [](const char* path) {
     return config_is_read_before_appdata(path, "C:/xdg", "C:/home");

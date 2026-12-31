@@ -561,6 +561,10 @@ void koncpc_capture_config_intent();
 // intent.  Live CPC values are preserved across the call.  No-op (false)
 // when the config was never loaded.
 bool koncpc_save_configuration_preserving_intent();
+// The same for a save nobody asked for (at exit, for the Recent lists). It
+// leaves a read-only file of some working folder alone, where a save the user
+// asks for goes to the profile (config_autosave_may_move()).
+bool koncpc_autosave_configuration();
 
 class CpcStopCoordinationGuard {
  public:
@@ -1134,7 +1138,10 @@ bool autotype_waitbreak_in_flight();
 //  - $HOME/.config/koncepcja.cfg
 //  - $HOME/.koncepcja.cfg
 //  - /etc/koncepcja.cfg
-std::string getConfigurationFilename(bool forWrite = false);
+std::string getConfigurationFilename();
+// The file this session loaded, or what the lookup above finds when it loaded
+// none. The file every save passes on. Main thread.
+std::string koncpc_config_file_in_use();
 // The file a save of `path` writes: the one named with -c, when there is one
 // (made from `path` when it does not exist yet). On macOS, a config read from
 // the running app bundle (Contents/Resources) is written to the profile config

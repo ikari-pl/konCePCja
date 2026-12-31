@@ -133,9 +133,21 @@ std::string config_writable_save_path(const std::string& loaded,
   return loaded.empty() || cannot_write(loaded) ? profile_path : loaded;
 }
 
+// Whether a save nobody asked for (at exit, for the Recent lists) may move the
+// settings of `loaded`, which cannot be written, to the profile: only when no
+// configuration was read or it is the installed `system_file`. A read-only
+// file in some working folder would otherwise become the profile, and with it
+// the ROM folder it names, for every later start.
+inline bool config_autosave_may_move(const std::string& loaded,
+                                     const std::string& system_file) {
+  return loaded.empty() ||
+         std::filesystem::path(loaded) == std::filesystem::path(system_file);
+}
+
 // What to save for a ROM slot. An AppImage (`appdir`, its $APPDIR, is set) is
 // mounted in another folder on every run, so a ROM picked from the folder it
-// ships, `rom_dir`, is saved by its name, which is read against that folder.
+// ships is saved by its name, which is read against that folder. That holds
+// only while `rom_dir`, the ROM folder in use, is the shipped one.
 inline std::string config_rom_slot_value(const std::string& rom,
                                          const std::string& rom_dir,
                                          const char* appdir) {
@@ -143,7 +155,13 @@ inline std::string config_rom_slot_value(const std::string& rom,
   if (appdir == nullptr || *appdir == '\0') return rom;
   const fs::path path(rom);
   std::error_code ec;
-  return path.is_absolute() && fs::equivalent(path.parent_path(), rom_dir, ec)
+  const fs::path mount = fs::weakly_canonical(appdir, ec);
+  if (ec) return rom;
+  const fs::path dir = fs::weakly_canonical(rom_dir, ec);
+  if (ec) return rom;
+  const fs::path below = dir.lexically_relative(mount);
+  if (below.empty() || *below.begin() == "..") return rom;
+  return path.is_absolute() && fs::equivalent(path.parent_path(), dir, ec)
              ? path.filename().string()
              : rom;
 }

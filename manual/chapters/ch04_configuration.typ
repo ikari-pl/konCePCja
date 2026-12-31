@@ -37,7 +37,11 @@ tab shows which file is in use; over IPC, `config get file` reports it.
 Settings are saved to the file in use. When you may not write that file (the
 #cfg-key[/etc/koncepcja.cfg] of an installed Linux package, for example), the
 first save copies it to your profile configuration and later starts read the
-copy. When no file was found, the first save makes the profile configuration.
+copy. A read-only file in some other folder is copied only when you press
+*Save* in Settings; the automatic saves (when you quit or open a file) leave
+it alone. On Windows a read-only file in one of the places listed before
+#cfg-key[%APPDATA%] is not copied either, and the save fails. When no file was
+found, the first save makes the profile configuration.
 A file named with `-c` is never swapped for another: if it is read-only, the
 save fails and konCePCja says so. The
 window-layout file (`imgui.ini`) and the DevTools `layouts/` folder are kept

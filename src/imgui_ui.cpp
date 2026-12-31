@@ -5379,7 +5379,7 @@ void imgui_render_options() {
       capture_pointer(CPC.joystick_emulation == JoystickEmulation::Mouse);
     }
     if (save_to_file) {
-      std::string const file = getConfigurationFilename(true);
+      std::string const file = koncpc_config_file_in_use();
       if (koncpc_save_live_configuration(file)) {
         // Options▸Save is a deliberate persist of printer/scr_window — refresh
         // the intent snapshot so cleanExit / MRU write-backs do not undo it.

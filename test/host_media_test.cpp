@@ -503,6 +503,55 @@ TEST_F(HostMediaTest, TheSiliconDiscOutlivesTheProcess) {
   EXPECT_EQ(0x5A, subcycle_bridge_machine()->ram_read(kAt));
 }
 
+TEST_F(HostMediaTest, ASiliconDiscKeptElsewhereIsBroughtAlong) {
+  namespace fs = std::filesystem;
+  const char* const name = "silicon-disc.ksdx";
+  const fs::path beside = dir_ / "beside";
+  const fs::path prefs = dir_ / "prefs";
+  const auto put = [&](const fs::path& folder, const char* text) {
+    fs::create_directories(folder);
+    std::ofstream(folder / name) << text;
+  };
+  const auto text_in = [&](const fs::path& folder) {
+    std::ifstream in(folder / name);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  const auto adopt = [&](const fs::path& to) {
+    fs::create_directories(to);
+    return silicon_disc_adopt({{}, beside, prefs}, name, to / name);
+  };
+  EXPECT_FALSE(adopt(dir_ / "none"));
+  EXPECT_TRUE(fs::is_empty(dir_ / "none"));
+
+  put(prefs, "prefs");
+  EXPECT_TRUE(adopt(dir_ / "a"));
+  EXPECT_EQ("prefs", text_in(dir_ / "a"));
+
+  put(beside, "beside");
+  constexpr fs::perms kWrite =
+      fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write;
+  fs::permissions(beside / name, kWrite, fs::perm_options::remove);
+  EXPECT_TRUE(adopt(dir_ / "b"));
+  EXPECT_EQ("beside", text_in(dir_ / "b")) << "the first place wins";
+  EXPECT_NE(fs::perms::none, fs::status(dir_ / "b" / name).permissions() &
+                                 fs::perms::owner_write);
+  fs::permissions(beside / name, fs::perms::owner_write, fs::perm_options::add);
+
+  EXPECT_FALSE(adopt(dir_ / "a"));
+  EXPECT_EQ("prefs", text_in(dir_ / "a")) << "the one there was replaced";
+
+  if (!ScopedFileSizeLimit::supported()) return;
+  put(beside, std::string(40000, 'x').c_str());
+  bool copied = true;
+  {
+    const ScopedFileSizeLimit full(4096);
+    ASSERT_TRUE(full.active());
+    copied = adopt(dir_ / "full");
+  }
+  EXPECT_FALSE(copied);
+  EXPECT_TRUE(fs::is_empty(dir_ / "full"));
+}
+
 TEST_F(HostMediaTest, ASnapshotLeavesTheSiliconDiscAlone) {
   g_silicon_disc.enabled = true;
   constexpr size_t kFirst = 0x10000 + subcycle::Machine::kSiliconStart;

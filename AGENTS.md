@@ -723,8 +723,10 @@ they move with it.
 
 Without `-c`, a save goes to the profile config when no file was loaded or the
 loaded one is not writable by this user (`/etc/koncepcja.cfg` from the `.deb`);
-the first such save copies the loaded file there. A read-only `-c` file or
-profile is never swapped: the save fails (`ERR 403 config-not-writable`).
+the first such save copies the loaded file there. The automatic saves (exit,
+Recent lists) do so only for `/etc/koncepcja.cfg` or with no file loaded. A
+read-only `-c` file or profile is never swapped: the save fails
+(`ERR 403 config-not-writable`).
 
 ### Scripted runs and dialogs
 

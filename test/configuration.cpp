@@ -6,6 +6,7 @@
 #include "amdrum.h"
 #include "amx_mouse.h"
 #include "argparse.h"
+#include "config_location.h"
 #include "drive_sounds.h"
 #include "file_size_limit.h"
 #include "imgui_state.h"
@@ -43,6 +44,7 @@
 
 // TODO(cpitrat): Cleaner way to handle this
 extern char chAppPath[_MAX_PATH + 1];
+extern std::filesystem::path binPath;
 // TODO(cpitrat): Make this a list or vector in t_CPC
 extern t_disk_format disk_format[8];
 
@@ -1413,11 +1415,15 @@ class ConfigLookupTest : public testing::Test {
   }
   void TearDown() override {
     snprintf(chAppPath, sizeof(chAppPath), "%s", saved_app_path_);
+    binPath = saved_bin_path_;
     std::error_code ec;
+    std::filesystem::current_path(saved_folder_, ec);
     if (!root_.empty()) std::filesystem::remove_all(root_, ec);
   }
 
   std::filesystem::path root_;
+  std::filesystem::path saved_bin_path_ = binPath;
+  std::filesystem::path saved_folder_ = std::filesystem::current_path();
   SavedEnv home_{"HOME"};
   SavedEnv xdg_{"XDG_CONFIG_HOME"};
   SavedEnv appdata_{"APPDATA"};
@@ -1478,7 +1484,7 @@ TEST_F(ConfigLookupTest, LoadRecordsTheFileForTheAppToShow) {
 TEST_F(ConfigLookupTest, AStagedSerialSaveSurvivesTheNextWriteBack) {
   auto const cfg = root_ / "xdg" / "koncepcja" / "koncepcja.cfg";
   write_file(cfg, "[peripheral]\nserial_enabled=0\nserial_baud=2400\n");
-  ASSERT_EQ(cfg, std::filesystem::path(getConfigurationFilename(true)));
+  ASSERT_EQ(cfg, std::filesystem::path(getConfigurationFilename()));
 
   t_CPC const saved_cpc = CPC;
   bool const saved_loaded = g_config_loaded;
@@ -1568,7 +1574,7 @@ TEST_F(ConfigLookupTest, TheIntentSaveNeverChangesTheLiveConfiguration) {
 TEST_F(ConfigLookupTest, ADiscLoadedBesideOpenSettingsDoesNotSaveTheEdits) {
   auto const cfg = root_ / "xdg" / "koncepcja" / "koncepcja.cfg";
   write_file(cfg, "[system]\nmodel=2\n");
-  ASSERT_EQ(cfg, std::filesystem::path(getConfigurationFilename(true)));
+  ASSERT_EQ(cfg, std::filesystem::path(getConfigurationFilename()));
 
   t_CPC const saved_cpc = CPC;
   bool const saved_loaded = g_config_loaded;
@@ -1794,6 +1800,101 @@ TEST_F(ConfigNotWritableTest, AReadOnlyConfigIsSavedToTheProfile) {
   EXPECT_EQ(2, saved_model(profile()));
 }
 
+// Another start in that folder reads it again; it is not the user's profile.
+TEST_F(ConfigNotWritableTest, OnlyAnAskedForSaveMovesAFileOfSomeFolder) {
+  auto const loaded = root_ / "cwd" / "koncepcja.cfg";
+  write_file(loaded, "[system]\nmodel=1\n[rom]\nrom_path=./rom\n");
+  if (!make_read_only(loaded)) GTEST_SKIP() << "this user writes to any file";
+  start("", loaded.string());
+  CPC.model = 0;
+  testing::internal::CaptureStderr();
+  EXPECT_FALSE(koncpc_autosave_configuration());
+  EXPECT_FALSE(koncpc_autosave_configuration());
+  std::string const log = testing::internal::GetCapturedStderr();
+  size_t const said = log.find("cannot be written");
+  EXPECT_NE(std::string::npos, said) << log;
+  EXPECT_EQ(std::string::npos, log.find("cannot be written", said + 1)) << log;
+  EXPECT_FALSE(std::filesystem::exists(profile()));
+
+  // Settings Save, and from then on the automatic ones follow.
+  ASSERT_TRUE(koncpc_save_live_configuration(koncpc_config_file_in_use()));
+  EXPECT_EQ(0, saved_model(profile()));
+  CPC.model = 2;
+  EXPECT_TRUE(koncpc_autosave_configuration());
+  EXPECT_EQ(2, saved_model(profile()));
+}
+
+TEST_F(ConfigNotWritableTest, WithNoConfigAnAutomaticSaveMakesTheProfile) {
+  start("", "");
+  CPC.model = 1;
+  EXPECT_TRUE(koncpc_autosave_configuration());
+  EXPECT_EQ(1, saved_model(profile()));
+}
+
+// A piece of the file would outrank the whole one on the next start.
+TEST_F(ConfigNotWritableTest, ACopyThatFailsLeavesNothing) {
+  if (!ScopedFileSizeLimit::supported()) GTEST_SKIP() << "no file size limit";
+  auto const loaded = root_ / "cwd" / "koncepcja.cfg";
+  write_file(loaded,
+             ("[system]\nmodel=1\n#" + std::string(40000, 'x') + "\n").c_str());
+  if (!make_read_only(loaded)) GTEST_SKIP() << "this user writes to any file";
+  start("", loaded.string());
+  bool saved = true;
+  {
+    const ScopedFileSizeLimit full(4096);
+    ASSERT_TRUE(full.active());
+    saved = koncpc_save_configuration_preserving_intent();
+  }
+  EXPECT_FALSE(saved);
+  EXPECT_TRUE(std::filesystem::is_empty(profile().parent_path()));
+  EXPECT_EQ(loaded, std::filesystem::path(koncpc_config_file()));
+
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  EXPECT_GT(text_of(profile()).size(), 40000U);
+}
+
+// The folders worked out from the one the program was started in are not the
+// user's choice: the next start works them out again.
+TEST_F(ConfigNotWritableTest, WithNoConfigTheLaunchFolderIsNotSaved) {
+  start("", "");
+  std::string const discs = (root_ / "discs").string();
+  CPC.dsk_path = discs;
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  config::Config saved;
+  saved.parseFile(profile().string());
+  EXPECT_EQ(discs, saved.getStringValue("file", "dsk_path", ""));
+  for (const char* key :
+       {"snap_path", "sdump_dir", "printer_file", "tape_path", "cart_path"}) {
+    EXPECT_EQ("", saved.getStringValue("file", key, "")) << key;
+  }
+  EXPECT_EQ("", saved.getStringValue("rom", "rom_path", ""));
+  EXPECT_EQ("", saved.getStringValue("system", "resources_path", ""));
+
+  // A file that lacks them gets them, as before.
+  start("", profile().string());
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  config::Config again;
+  again.parseFile(profile().string());
+  EXPECT_NE("", again.getStringValue("file", "snap_path", ""));
+}
+
+// Looking the file up again could find the one beside the program, and go to
+// its folder.
+TEST_F(ConfigLookupTest, ASaveStaysInTheWorkingFolder) {
+  auto const loaded = root_ / "home" / "mine.cfg";
+  write_file(loaded, "[system]\nmodel=1\n");
+  write_file(root_ / "program" / "koncepcja.cfg", "[system]\nmodel=0\n");
+  binPath = root_ / "program";
+  t_CPC other;
+  loadConfiguration(other, loaded.string());
+  std::filesystem::current_path(root_ / "home");
+  auto const before = std::filesystem::current_path();
+  EXPECT_EQ(loaded, std::filesystem::path(koncpc_config_file_in_use()));
+  EXPECT_EQ(before, std::filesystem::current_path());
+  loadConfiguration(other, "");
+}
+
 TEST_F(ConfigNotWritableTest, WithNoConfigTheProfileIsMade) {
   start("", "");
   CPC.model = 1;
@@ -1826,6 +1927,14 @@ TEST_F(ConfigNotWritableTest, AnAppImagesMountPointIsNotSaved) {
   ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
 
   EXPECT_EQ(std::string::npos, text_of(profile()).find("mount_abc"));
+  // With a ROM folder of the user's own, the name alone would name a file in
+  // that one.
+  EXPECT_EQ(CPC.rom_file[5],
+            config_rom_slot_value(CPC.rom_file[5], (root_ / "home").string(),
+                                  mount.string().c_str()));
+  std::string const own = (root_ / "home" / "own.rom").string();
+  EXPECT_EQ(own, config_rom_slot_value(own, (root_ / "home").string(),
+                                       mount.string().c_str()));
   config::Config saved;
   saved.parseFile(profile().string());
   EXPECT_EQ("picked.rom", saved.getStringValue("rom", "slot05", ""));

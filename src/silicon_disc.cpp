@@ -66,6 +66,25 @@ void silicon_disc_keep_in(const std::string& path) {
   g_kept = {path, false, {}};
 }
 
+bool silicon_disc_adopt(const std::vector<std::filesystem::path>& places,
+                        const std::string& name,
+                        const std::filesystem::path& kept) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (fs::exists(kept, ec)) return false;
+  for (const fs::path& place : places) {
+    if (place.empty() || !fs::is_regular_file(place / name, ec)) continue;
+    const std::string from = (place / name).string();
+    // Written as a new file: a read-only original gives a writable copy.
+    std::vector<uint8_t> bytes;
+    if (disc_read_file(from, bytes) && disc_replace_file(kept.string(), bytes))
+      return true;
+    LOG_ERROR("Silicon Disc: cannot copy " << from << " to " << kept.string());
+    return false;
+  }
+  return false;
+}
+
 void silicon_disc_restore(SiliconDisc& sd) {
   if (g_kept.path.empty() || g_kept.restored || !sd.data) return;
   g_kept.restored = true;
