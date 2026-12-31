@@ -1031,8 +1031,9 @@ ifeq ($(HAVE_SPARKLE),1)
 endif
 	# What the bundle ships, so that a user's own file in it can be told apart
 	# (config_location.h). Every other file must be in place by now.
+	# find runs outside the pipeline, whose exit status would hide its failure.
 	cd $(BUNDLE_DIR)/Contents && touch Resources/shipped-files.txt && \
-	  find . ! -type d | sed 's,^\./,,' | LC_ALL=C sort > Resources/shipped-files.txt
+	  files=$$(find . ! -type d) && printf '%s\n' "$$files" | sed 's,^\./,,' | LC_ALL=C sort > Resources/shipped-files.txt
 	# Sign inside out, without --deep (Developer ID if the keychain has one,
 	# otherwise ad-hoc).
 	tools/macos_sign_bundle.sh $(BUNDLE_DIR)

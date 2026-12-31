@@ -47,7 +47,8 @@ when the configuration is read, and the first launch of a version that does
 this moves any files an earlier version left in the bundle (and its
 `imgui.ini` and `layouts/`, which go next to the profile configuration). Files
 of yours that lie among the app's own, for example snapshots directly in its
-`rom/` folder, are not moved: konCePCja names one, and updates stay off until
+`rom/` folder, are not moved, and neither is a folder that another setting
+still uses, such as a ROM slot: konCePCja names one, and updates stay off until
 you have moved them out yourself. If
 a folder cannot be written, screenshots and snapshots go to that same
 `Application Support` folder. A path value may start with `~/`, which is your

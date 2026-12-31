@@ -7,7 +7,10 @@
 
 #include <filesystem>
 #include <fstream>
+#include <ios>
+#include <istream>
 #include <iterator>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -509,6 +512,7 @@ TEST(ConfigLocation, NestedSettingsNeverMoveThroughALinkedDestination) {
   const auto contents = t.root / "Test.app/Contents";
   const auto src = contents / "MacOS/foo/bar";
   const auto user = t.root / "user";
+  t.ship(contents, {"MacOS/koncepcja"});
   t.write(src / "cart.cpr", "mine");
   fs::create_directories(user);
   fs::create_directories(t.root / "other");
@@ -517,6 +521,9 @@ TEST(ConfigLocation, NestedSettingsNeverMoveThroughALinkedDestination) {
   migrate_bundle_settings({{src, user / "foo/bar/", "cart_path"}},
                           contents / "Resources", user, migration);
   EXPECT_TRUE(migration.pending());
+  EXPECT_NE(std::string::npos,
+            migration.problem().find("linked or inaccessible destination"))
+      << migration.problem();
   EXPECT_TRUE(migration.retry("cart_path"));
   EXPECT_EQ("mine", t.read(src / "cart.cpr"));
   EXPECT_TRUE(fs::is_empty(t.root / "other"));
@@ -557,7 +564,8 @@ struct ShippedTree : TempTree {
   }
 
   BundleMigration launch(
-      const std::vector<std::pair<std::string, std::string>>& values) const {
+      const std::vector<std::pair<std::string, std::string>>& values,
+      const std::vector<BundleSettingInPlace>& in_place = {}) const {
     std::vector<BundleSettingMove> settings;
     for (const auto& [key, value] : values) {
       const std::string moved =
@@ -570,7 +578,7 @@ struct ShippedTree : TempTree {
     }
     BundleMigration migration;
     migrate_bundle_settings(settings, resources, user, migration,
-                            (root / "profile").string());
+                            (root / "profile").string(), in_place);
     migration.check_sources(contents, user);
     return migration;
   }
@@ -670,6 +678,65 @@ TEST(ConfigLocation, WithoutTheShippedListNothingConfiguredIsMoved) {
   t.expect_shipped_files_intact();
   EXPECT_FALSE(
       t.launch({{"cart_path", "../Resources/none"}}).retry("cart_path"));
+}
+
+TEST(ConfigLocation, AListThatCouldNotBeReadWholeCountsAsNone) {
+  // Gives one good line, then fails as a disk error does.
+  struct Failing : std::stringbuf {
+    using std::stringbuf::stringbuf;
+    int_type underflow() override {
+      const int_type next = std::stringbuf::underflow();
+      if (traits_type::eq_int_type(next, traits_type::eof())) {
+        throw std::ios_base::failure("read error");
+      }
+      return next;
+    }
+  };
+  const std::string whole = std::string(kShippedFilesList) + "\n";
+  Failing failing(whole);
+  std::istream bad(&failing);
+  EXPECT_FALSE(ShippedFiles("Contents", bad).known());
+  std::istringstream cut("Resources/rom/cpc.rom\n");
+  EXPECT_FALSE(ShippedFiles("Contents", cut).known());
+  std::istringstream good(whole);
+  EXPECT_TRUE(ShippedFiles("Contents", good).known());
+}
+
+// A ROM slot, an IDE image, ... naming a file in a folder would be left
+// pointing at nothing if the folder moved.
+TEST(ConfigLocation, AFolderAnotherSettingUsesStaysAndKeepsUpdatesOff) {
+  ShippedTree t;
+  t.write(t.resources / "rom/mine/x.rom", "rom");
+  t.write(t.resources / "rom/mine/game.dsk", "game");
+  const auto in_rom = [&](const char* file) {
+    return t.contents / "MacOS/../Resources/rom" / file;
+  };
+  const std::vector<std::pair<std::string, std::string>> values{
+      {"dsk_path", "../Resources/rom/mine"}};
+  for (const auto& path :
+       {in_rom("mine/x.rom"), in_rom("mine"), in_rom("mine/")}) {
+    const auto migration = t.launch(values, {{"rom.slot07", path}});
+    EXPECT_TRUE(migration.pending()) << path;
+    EXPECT_TRUE(migration.retry("dsk_path")) << path;
+    EXPECT_NE(std::string::npos, migration.problem().find("rom.slot07"))
+        << migration.problem();
+    EXPECT_EQ("rom", t.read(t.resources / "rom/mine/x.rom"));
+    EXPECT_EQ("game", t.read(t.resources / "rom/mine/game.dsk"));
+  }
+  // Settings that name something else, or nothing that is there, do not
+  // hold the folder back.
+  const auto migration =
+      t.launch(values, {{"rom.rom_path", in_rom("")},
+                        {"rom.slot06", in_rom("cpc.rom")},
+                        {"rom.slot07", in_rom("mine/gone.rom")}});
+  EXPECT_FALSE(migration.pending()) << migration.problem();
+  EXPECT_EQ("rom", t.read(t.user / "rom/mine/x.rom"));
+  // The folders 6.10.0 used are no different.
+  t.write(t.resources / "disk/hd.img", "hd");
+  EXPECT_TRUE(
+      t.launch({}, {{"peripheral.ide_master", t.resources / "disk/hd.img"}})
+          .pending());
+  EXPECT_EQ("hd", t.read(t.resources / "disk/hd.img"));
 }
 
 TEST(ConfigLocation, AnotherLetterCaseIsTheSameFolder) {

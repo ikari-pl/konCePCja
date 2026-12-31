@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <istream>
 #include <set>
 #include <string>
 #include <system_error>
@@ -282,13 +283,15 @@ class ShippedFiles {
   explicit ShippedFiles(const std::filesystem::path& contents)
       : contents_(contents) {
     std::ifstream in(contents / kShippedFilesList, std::ios::binary);
-    for (std::string line; std::getline(in, line);) {
-      if (!line.empty()) files_.insert(std::filesystem::path(line));
-    }
+    read(in);
+  }
+  ShippedFiles(std::filesystem::path contents, std::istream& list)
+      : contents_(std::move(contents)) {
+    read(list);
   }
 
-  // False for a bundle put together without the list: nothing in it can be
-  // told apart then.
+  // False for a bundle put together without the list, or when it could not
+  // be read whole: nothing in the bundle can be told apart then.
   bool known() const { return !files_.empty(); }
 
   // `file` is one of the bundle's own: listed, or added by the signing and
@@ -300,6 +303,15 @@ class ShippedFiles {
   }
 
  private:
+  void read(std::istream& in) {
+    for (std::string line; std::getline(in, line);) {
+      if (!line.empty()) files_.insert(std::filesystem::path(line));
+    }
+    // The list names itself. One that does not was cut short; a standard
+    // library may report a failed read as the end of the file.
+    if (in.bad() || files_.count(kShippedFilesList) == 0) files_.clear();
+  }
+
   std::filesystem::path contents_;
   std::set<std::filesystem::path> files_;
 };
@@ -377,8 +389,8 @@ inline std::vector<std::pair<std::string, std::string>> bundle_user_file_moves(
   std::vector<std::pair<std::string, std::string>> moves;
   if (bundle_resources_dir.empty()) return moves;
   namespace fs = std::filesystem;
-  fs::path resources = fs::path(bundle_resources_dir).lexically_normal();
-  if (!resources.has_filename()) resources = resources.parent_path();
+  const fs::path resources =
+      bundle_strip_slash(fs::path(bundle_resources_dir).lexically_normal());
   if (!user_dir.empty()) {
     for (const char* leaf : {"snap", "screenshots", "disk", "tape", "cart"}) {
       moves.emplace_back((resources / leaf).generic_string(),
@@ -675,14 +687,44 @@ struct BundleSettingMove {
   std::string key;
 };
 
+// A setting that names a file or folder and is not moved out of the bundle:
+// the ROM folder and slots, the IDE images, the M4 SD folder and so on.
+struct BundleSettingInPlace {
+  std::string name;  // "rom.slot07"
+  std::filesystem::path path;
+};
+
+// The first of `in_place` that names `source` or something in it, by whatever
+// spelling or link; null when none does. A setting whose file is missing has
+// nothing to lose.
+inline const BundleSettingInPlace* bundle_setting_inside(
+    const std::filesystem::path& source,
+    const std::vector<BundleSettingInPlace>& in_place) {
+  namespace fs = std::filesystem;
+  for (const auto& setting : in_place) {
+    std::error_code ec;
+    const fs::path file = fs::canonical(setting.path, ec);
+    if (ec) continue;
+    fs::path above;
+    for (const auto& part : file) {
+      above /= part;
+      if (fs::equivalent(above, source, ec)) return &setting;
+    }
+  }
+  return nullptr;
+}
+
 // A link inside one setting can point into *any* other setting, including
 // a legacy folder. Without following it we cannot tell which moves are safe.
 // Check all sources before the first move, even those from a previous -c.
 // Saved names only participate in the check, never in the move list.
+// A folder that one of `in_place` names something in stays: moving it would
+// leave that setting pointing at nothing (a ROM slot is then saved empty).
 inline std::vector<UserFileMoves> migrate_bundle_settings(
     std::vector<BundleSettingMove> settings,
     const std::filesystem::path& resources, const std::filesystem::path& user,
-    BundleMigration& migration, const std::string& profile_dir = {}) {
+    BundleMigration& migration, const std::string& profile_dir = {},
+    const std::vector<BundleSettingInPlace>& in_place = {}) {
   namespace fs = std::filesystem;
   if (resources.empty()) return {};
   const auto contents = resources.parent_path();
@@ -737,7 +779,7 @@ inline std::vector<UserFileMoves> migrate_bundle_settings(
   std::vector<UserFileMoves> reports;
   for (auto& [source, destination, key] : moves) {
     if (migration.defer_if_pending(source, key)) continue;
-    if (!destination.has_filename()) destination = destination.parent_path();
+    destination = bundle_strip_slash(destination);
     const auto root = key.empty() ? destination.parent_path() : user;
     std::error_code ec;
     const auto status =
@@ -747,6 +789,10 @@ inline std::vector<UserFileMoves> migrate_bundle_settings(
         (ec && ec != std::errc::no_such_file_or_directory)) {
       report.failed.push_back(destination.string() +
                               ": linked or inaccessible destination");
+    } else if (const auto* setting = bundle_setting_inside(source, in_place)) {
+      report.failed.push_back(
+          source.string() + ": in use by the setting " + setting->name +
+          ", move it to " + destination.string() + " and change that setting");
     } else {
       bundle_detail::move_entry(source, destination, report);
     }

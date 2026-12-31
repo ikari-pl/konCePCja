@@ -3920,6 +3920,11 @@ std::string recent_key(const RecentList& list, int i) {
   snprintf(key, sizeof(key), "%s_%02d", list.key, i);
   return key;
 }
+
+// The [rom] key of a ROM slot: "slot07".
+std::string rom_slot_key(int slot) {
+  return (slot < 10 ? "slot0" : "slot") + std::to_string(slot);
+}
 }  // namespace
 
 void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
@@ -4000,9 +4005,30 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
       bundle.empty()
           ? std::string()
           : std::filesystem::path(profile_config_path()).parent_path().string();
+  // What stays where it is: nothing these name may be moved away.
+  std::vector<BundleSettingInPlace> in_place;
+  if (!bundle.empty()) {
+    const auto stays = [&](const std::string& name,
+                           const std::filesystem::path& dir,
+                           const std::string& value) {
+      if (!value.empty()) in_place.push_back({name, cwd / dir / value});
+    };
+    stays("system.resources_path", {}, CPC.resources_path);
+    stays("rom.rom_path", {}, CPC.rom_path);
+    stays("rom.rom_mf2", CPC.rom_path, CPC.rom_mf2);
+    for (int slot = 0; slot < MAX_ROM_SLOTS; slot++) {
+      const std::string key = rom_slot_key(slot);
+      stays("rom." + key, CPC.rom_path, conf.getStringValue("rom", key, ""));
+    }
+    for (const char* key : {"ide_master", "ide_slave", "m4_sd_path",
+                            "serial_input_file", "serial_output_file"}) {
+      stays(std::string("peripheral.") + key, {},
+            conf.getStringValue("peripheral", key, ""));
+    }
+  }
   for (const auto& report :
        migrate_bundle_settings(std::move(bundle_moves), bundle, user_dir,
-                               g_bundle_migration, profile_dir)) {
+                               g_bundle_migration, profile_dir, in_place)) {
     log_bundle_moves(report);
   }
   CPC.current_snap_path = CPC.snap_path;
@@ -4203,9 +4229,8 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
 
   for (int iRomNum = 0; iRomNum < MAX_ROM_SLOTS;
        iRomNum++) {  // loop for ROMs 0-31
-    char chRomId[14];
-    snprintf(chRomId, sizeof(chRomId), "slot%02d", iRomNum);  // build ROM ID
-    CPC.rom_file[iRomNum] = conf.getStringValue("rom", chRomId, "");
+    CPC.rom_file[iRomNum] =
+        conf.getStringValue("rom", rom_slot_key(iRomNum), "");
   }
 
   // Load MRU (recent files) lists
@@ -4347,9 +4372,7 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
 
   for (int iRomNum = 0; iRomNum < MAX_ROM_SLOTS;
        iRomNum++) {  // loop for ROMs 0-31
-    char chRomId[14];
-    snprintf(chRomId, sizeof(chRomId), "slot%02d", iRomNum);  // build ROM ID
-    conf.setStringValue("rom", chRomId, CPC.rom_file[iRomNum]);
+    conf.setStringValue("rom", rom_slot_key(iRomNum), CPC.rom_file[iRomNum]);
   }
 
   // Save MRU (recent files) lists
