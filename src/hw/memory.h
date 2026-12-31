@@ -113,6 +113,10 @@ void mem_attach_asic(const Device* dev, const Device* asic);
 uint8_t mem_peek_cpu(const Device* dev, uint16_t addr);
 void mem_poke_cpu(const Device* dev, uint16_t addr, uint8_t val);
 
+/* For instruction lookahead. Return 0 if a cartridge read may serve save
+ * data or change the mapping seen by the next opcode fetch. */
+int mem_peek_opcode(const Device* dev, uint16_t addr, uint8_t* op);
+
 /* The banked RAM byte at addr, IGNORING the ROM overlays — the read
  * counterpart of mem_poke_cpu, resolved through the same banking truth
  * (banked_ptr). This is the view a memory editor wants: mem_peek_cpu on an
