@@ -3568,7 +3568,8 @@ std::string getConfigurationFilename(bool forWrite) {
     }
   }
 
-  std::cout << "No valid configuration file found, using empty config." << '\n';
+  log_write_line(std::cout,
+                 "No valid configuration file found, using empty config.\n");
   return "";
 }
 
