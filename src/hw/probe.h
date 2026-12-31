@@ -75,6 +75,18 @@ void probe_ack(const Device* dev);
  */
 int probe_armed(const Device* dev);
 
+/* Nonzero when a memory watchpoint or an I/O comparator is armed. Exec
+ * breakpoints alone leave this 0: a batch driver can stop before each of
+ * their fetches itself (probe_exec_at). */
+int probe_watch_armed(const Device* dev);
+/* Nonzero when `addr` is an exec breakpoint. */
+int probe_exec_at(const Device* dev, uint16_t addr);
+/* A batch driver ran `masters` master cycles without ticking the probe and
+ * stopped at an instruction boundary (the CPU's strobes released): count
+ * the cycles as the per-cycle ticks would have, and take the edge latches as
+ * low. */
+void probe_batch_resume(const Device* dev, uint64_t masters);
+
 /* Nonzero when the probe has any work: a comparator or a latched hit.
  * While this is 0, probe_tick() is a no-op, so the scheduler may drop the probe
  * from the per-cycle loop (see subcycle recompose_active). Broader than

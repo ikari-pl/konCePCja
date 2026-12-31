@@ -157,15 +157,17 @@ class Core:
     def client(self) -> KcpcClient:
         return KcpcClient(self.binary_port, timeout=IO_TIMEOUT_S)
 
-    def ipc(self, command: str) -> str:
-        """One text IPC command on its own connection."""
+    def ipc(self, command: str, *, lines: int = 1) -> str:
+        """Read at least the requested lines, even across TCP packets."""
         port = int(self.manifest['ports.ipc'])
         try:
             with socket.create_connection(('127.0.0.1', port),
                                           timeout=IO_TIMEOUT_S) as sock:
                 sock.sendall((command + '\n').encode())
                 buf = b''
-                while b'\n' not in buf:
+                while buf.count(b'\n') < lines:
+                    if buf.startswith(b'ERR ') and b'\n' in buf:
+                        break
                     chunk = sock.recv(65536)
                     if not chunk:
                         break
@@ -4626,6 +4628,11 @@ ASIC_CODE = bytes([
     0x22, 0x20, 0x64,                       # LD (&6420),HL   border = &321
     0x3E, 0x37,                             # LD A,&37
     0x32, 0x00, 0x68,                       # LD (&6800),A    PRI line &37
+    0x32, 0x01, 0x68,                       # LD (&6801),A    split line 55
+    0x3E, 0x34,                             # LD A,&34
+    0x32, 0x03, 0x68,                       # LD (&6803),A    low byte first
+    0x3E, 0xD2,                             # LD A,&D2
+    0x32, 0x02, 0x68,                       # LD (&6802),A    dump masks to &1234
     0x01, 0xA0, 0x7F,                       # LD BC,&7FA0
     0xED, 0x49,                             # OUT (C),C   RMR2: page out
     0x18, 0xFE,                             # JR $
@@ -4663,7 +4670,7 @@ def test_asic_state_and_register_page() -> None:
                                          kc.ASIC_PAGE_SIZE)
         assert len(page) == kc.ASIC_PAGE_SIZE and stamp == asic.stamp, stamp
         # `asic palette`: 32 entries 'penN=0GRB' / 'inkN=0GRB'.
-        resp = core.ipc('asic palette')
+        resp = core.ipc('asic palette', lines=2)
         assert resp.startswith('OK'), resp
         text = [int(entry.split('=')[1], 16) for entry in resp.split()[1:]]
         assert len(text) == 32, resp
@@ -4672,6 +4679,9 @@ def test_asic_state_and_register_page() -> None:
                 for i in range(32)]
         assert ours == text, (ours, text)
         assert ours[1] == 0xC5A and ours[16] == 0x321, ours
+        # Read the split back from the Device even after paging it out.
+        dump = core.ipc('regs asic', lines=4)
+        assert 'split_line=55 split_addr=1234' in dump.splitlines(), dump
         # What the layout carries decoded is what the page holds raw.
         assert page[0x2800] == asic.pri_line, page[0x2800:0x2808].hex()
 

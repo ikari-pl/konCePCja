@@ -66,7 +66,8 @@ std::string cmd_asic(const Words& parts, const std::string& /*line*/) {
     }
     if (idx < 0 || idx > 15)
       return "ERR 400 sprite index out of range (0-15)\n";
-    return asic_reply([idx] { return asic_dump_sprite(idx); });
+    return asic_reply(
+        [idx](const asic_t& view) { return asic_dump_sprite(view, idx); });
   }
   if (parts[1] == "palette") {
     return asic_reply(asic_dump_palette);
@@ -80,7 +81,8 @@ std::string cmd_asic(const Words& parts, const std::string& /*line*/) {
         return "ERR 400 bad-args (asic dma <0-2>)\n";
       }
       if (ch < 0 || ch > 2) return "ERR 400 DMA channel out of range (0-2)\n";
-      return asic_reply([ch] { return asic_dump_dma_channel(ch); });
+      return asic_reply(
+          [ch](const asic_t& view) { return asic_dump_dma_channel(view, ch); });
     }
     return asic_reply(asic_dump_dma);
   }

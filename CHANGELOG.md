@@ -1,5 +1,48 @@
 # Changelog
 
+## [6.15.0](https://github.com/ikari-pl/konCePCja/compare/v6.14.0...v6.15.0) (2026-12-30)
+
+
+### Features
+
+* **connect:** refresh Audio State and the tape scopes on the session thread ([18ebb74](https://github.com/ikari-pl/konCePCja/commit/18ebb742997e47dc117a0179ca0e6fd45428699f))
+* **connect:** show remote PSG and tape scopes in DevTools ([7b64838](https://github.com/ikari-pl/konCePCja/commit/7b6483859d88e1bc12ee571f5de6dfb37fc017a5))
+* **devtools:** show triggered PSG waveforms, level history and envelope phase ([a7c52e1](https://github.com/ikari-pl/konCePCja/commit/a7c52e1db5bf07155a5bd26ab0f0537f6f3e2054))
+* **kcpc:** add bounded scope snapshots for observers and controllers ([259b4c5](https://github.com/ikari-pl/konCePCja/commit/259b4c5759af6da7bb90253d7554de63e6190820))
+* **psg:** capture a bounded 1 MHz trace on demand across run tiers ([888c0e9](https://github.com/ikari-pl/konCePCja/commit/888c0e9e3c1f41c5fa3448e5b25cc82e14c71645))
+* **ui:** Settings and the F1 menu can be dragged out of the main window ([67db38c](https://github.com/ikari-pl/konCePCja/commit/67db38c84d1763c1bbcbc7374fc3ce8a93174c0f))
+* **ultra:** connect CoPyCat ports and physical drives to the emulated CPC ([ee02b9c](https://github.com/ikari-pl/konCePCja/commit/ee02b9c2d14e4b7b0f28e0716c1f7d1081b0bc71))
+* **update:** publish complete releases and support AppImageUpdate ([9175010](https://github.com/ikari-pl/konCePCja/commit/9175010fd6bf6ffc889639994e0312e961ee5814))
+* **windows:** ship per-user installers and offer signed WinSparkle updates ([4097ba2](https://github.com/ikari-pl/konCePCja/commit/4097ba294eed32fc5ec384ce0876c984a0f41583))
+
+
+### Bug Fixes
+
+* **audio:** channel B is mixed at 45 %, as the boards' resistors do ([313f11e](https://github.com/ikari-pl/konCePCja/commit/313f11e247fcf765ec006ba4a24acb08ffc06dc6))
+* **connect:** clear the previous picture when the core changes ([7e85f6e](https://github.com/ikari-pl/konCePCja/commit/7e85f6e7eac10e570f9196fe1ae58ed22bf9bdc3))
+* **connect:** explain when an older core lacks scope support ([3cb6b31](https://github.com/ikari-pl/konCePCja/commit/3cb6b315243203132ff1e1375cf2a28357e99e4d))
+* **connect:** keep command errors separate from missing video ([a3aec60](https://github.com/ikari-pl/konCePCja/commit/a3aec60d6ed81f6bfa79e3164dcfde2382098dd2))
+* **connect:** refresh pause and controller state after dropped events ([5ac0bb1](https://github.com/ikari-pl/konCePCja/commit/5ac0bb178eb1957c2f0e4846cd6fe10dcc7c0c42))
+* **connect:** the picture and the reason there is none change in one step ([49cf94e](https://github.com/ikari-pl/konCePCja/commit/49cf94ea77baaa300881784a2acb596eee1bacf5))
+* **host:** guard register editing and quit checks during IPC activity ([013c526](https://github.com/ikari-pl/konCePCja/commit/013c52663e9fdeabd6b42ee314fb031256cd3b9f))
+* **ipc:** use coherent CPU and banking state in reply trailers ([d09b38a](https://github.com/ikari-pl/konCePCja/commit/d09b38ab31de699922969f705ed9cdca202d751c))
+* **macos:** preserve a pending Sparkle offer during background checks ([1c5680b](https://github.com/ikari-pl/konCePCja/commit/1c5680ba2a6e493ded4b58e81a799205a0f39e10))
+* **memory:** the Plus sound DMA reads RAM, not a ROM paged over its list ([5620479](https://github.com/ikari-pl/konCePCja/commit/5620479332817f39abd1f927d03d2e9f5db4170f))
+* **packaging:** keep writable paths per user and test profile relaunches ([be9d012](https://github.com/ikari-pl/konCePCja/commit/be9d01257d669493015da3743eafd0de467f3a07))
+* **packaging:** protect user data across updates and verify second launch ([06ffaa5](https://github.com/ikari-pl/konCePCja/commit/06ffaa549ae562f1b1844dd0f703ad53e45e3273))
+* **plotter:** warn when the page drops drawing commands ([9054d22](https://github.com/ikari-pl/konCePCja/commit/9054d22b44700882aff8ef96ad23f031697d9875))
+* **tape:** publish matching scope samples and block position to the UI ([9522e86](https://github.com/ikari-pl/konCePCja/commit/9522e863dbd7d248f5ad3ec7b1dabba2eefd12c5))
+* **telnet:** keep negotiation out of the CPC keyboard queue ([07534f7](https://github.com/ikari-pl/konCePCja/commit/07534f7394143a9eb4d88ab26baacbcfff9d36aa))
+* **ui:** remove the border from the main menu bar only ([86f7704](https://github.com/ikari-pl/konCePCja/commit/86f7704b7639ba950fd26230ea9c904156dc51da))
+* **ui:** softer window edges and field outlines ([3f2dc6d](https://github.com/ikari-pl/konCePCja/commit/3f2dc6db2738082eda5bd31b1a44204620c2c490))
+* **ui:** stop local and remote tape counters at the final block ([d532839](https://github.com/ikari-pl/konCePCja/commit/d532839d96507d7d7ae3c9a76c64a9d1b2187e93))
+* **update:** restore skipped releases and explain disabled checks ([4ccb9f3](https://github.com/ikari-pl/konCePCja/commit/4ccb9f393109383864a6ec2ea6e914ba351d41e3))
+* **update:** wait for every platform download before announcing a release ([7652c10](https://github.com/ikari-pl/konCePCja/commit/7652c10c434c876c2eb1e824f2be9a7ce96ba471))
+* **video:** a Plus sprite's Y is the CRTC frame line, not a monitor row ([8712f88](https://github.com/ikari-pl/konCePCja/commit/8712f88be16a18d7e855d6e94dc03ffa3b06e847))
+* **video:** publish IPC repaints while the frame runner is idle ([4fe2a2c](https://github.com/ikari-pl/konCePCja/commit/4fe2a2c8ceed87b6bcf38c198b96bd3029aa79c9))
+* **video:** SDL software styles follow the window's size ([939de10](https://github.com/ikari-pl/konCePCja/commit/939de10b068a8bb0fb03954ea8c78d2d052659ca))
+* **windows:** cancel stalled WinHTTP checks on the request worker ([4c94c01](https://github.com/ikari-pl/konCePCja/commit/4c94c016434462c0ad6cbff5bc587f0c9c0e1dca))
+
 ## [6.14.0](https://github.com/ikari-pl/konCePCja/compare/v6.13.0...v6.14.0) (2026-12-26)
 
 
