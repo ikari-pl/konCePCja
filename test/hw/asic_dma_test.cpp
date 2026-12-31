@@ -18,6 +18,7 @@
 #include "hw/gate_array.h"
 #include "hw/psg.h"
 #include "hw_views.h"
+#include "subcycle_bridge.h"
 
 namespace {
 
@@ -268,13 +269,9 @@ TEST(AsicDma, IntOpcodeRaisesIrqAndVectorsOnAck) {
 
   // DCSR (&6C0F) readback: channel 0 enable = bit 0, channel 0 INT flag =
   // bit 6.
-  // The debugger's dump prints the byte the bridge copies out of the page.
-  std::vector<byte> page(0x4000);
-  page[0x2C0F] = asic_page_peek(&adev, 0x2C0F);
-  byte* const saved_page = pbRegisterPage;
-  pbRegisterPage = page.data();
-  const std::string dump = asic_dump_interrupts();
-  pbRegisterPage = saved_page;
+  asic_t view{};
+  capture_asic_view(&adev, view);
+  const std::string dump = asic_dump_interrupts(view);
   const uint8_t dcsr = pgread(&board, 0x6C0F);
   char want[16];
   std::snprintf(want, sizeof(want), "dcsr: %02X", dcsr);

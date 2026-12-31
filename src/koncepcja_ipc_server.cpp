@@ -324,15 +324,14 @@ std::string z80_not_idle(CpcPauseLease& lease) {
   return err_with_context(409, "z80-not-idle");
 }
 
-// A dump of the ASIC view, which the frame runner rewrites every frame: made
-// while the machine is held, from the Device's state.
-std::string asic_reply(const std::function<std::string()>& dump) {
-  CpcPauseLease lease;
-  if (!lease.idle()) return z80_not_idle(lease);
-  subcycle_bridge_refresh_asic_view();
-  std::string const text = dump();
-  lease.restore_run_state();
-  return "OK\n" + text + "\n";
+std::string asic_reply(const std::function<std::string(const asic_t&)>& dump) {
+  asic_t view{};
+  const auto got = kcpc_host_read_machine(
+      sizeof(view),
+      [&](const subcycle::Machine& m) { capture_asic_view(m.asic(), view); });
+  if (const char* why = frame_copy_refusal(got))
+    return std::string("ERR 503 ") + why + "\n";
+  return "OK\n" + dump(view) + "\n";
 }
 }  // namespace ipc_commands
 
