@@ -4027,6 +4027,24 @@ def test_input_state():
         return True
 
 
+def test_idle_mouse_preserves_joystick_input():
+    """With no mouse motion, housekeeping must leave joystick row 9 alone."""
+    with EmulatorRunner() as emu:
+        if not emu.start('-H', '-O', 'system.joystick_emulation=2'):
+            return False
+        for direction, expected in [('U', '0xFE'), ('-U', '0xFF')]:
+            for cmd in (f'input joy 0 {direction}', 'wait vbl 8', 'input state 9'):
+                ok, reply = emu.ipc.send_command(cmd)
+                if not ok:
+                    print(f"FAIL: {cmd} returned {reply}")
+                    return False
+            if f'row9={expected}' not in reply:
+                print(f"FAIL: expected row9={expected} after {direction}, got {reply}")
+                return False
+        print("PASS: an idle mouse leaves injected joystick input alone")
+        return True
+
+
 def test_joystick_input():
     """IPC joystick input: the 'input joy' command surface.
 
@@ -7157,6 +7175,7 @@ def main():
         test_chord_hold_input,
         test_type_input,
         test_input_state,
+        test_idle_mouse_preserves_joystick_input,
         test_joystick_input,
         test_load_accepts_flux_disk_formats,
     ]

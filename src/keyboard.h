@@ -394,6 +394,11 @@ CPCScancode autotype_held_modifiers(CPCScancode held, CPCScancode key,
 void applyKeypress(CPCScancode cpc_key, std::atomic<byte> keyboard_matrix[],
                    bool pressed, bool release_modifiers = true);
 
+// Mouse-as-joystick motion contributes to the next two frame snapshots.
+// Only the frame runner publishes. Pending reads never consume a frame.
+void kbd_mouse_motion(const SDL_MouseMotionEvent& motion);
+void publish_keyboard_snapshot();
+
 // The matrix by position, for a frontend that maps its own keys (KCPC's KEY,
 // KEYS_RELEASE and INPUT_STATE). Unlike the functions above these know
 // nothing of modifiers: SHIFT and CONTROL are lines like any other, pressed
