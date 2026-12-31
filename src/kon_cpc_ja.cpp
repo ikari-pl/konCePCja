@@ -562,8 +562,9 @@ namespace {
 // is not written back, so the file keeps any edit made by hand while the
 // emulator ran (see config::Config::setBaseline).
 config::ConfigMap g_config_baseline;
-// The folders a session that read no configuration works out from the one it
-// was started in. They are no settings: only a changed one is saved.
+// The folders this session worked out from the one it was started in, for path
+// keys its configuration lacks. They are no settings: only a changed one is
+// saved, so that the next start works them out again.
 config::ConfigMap g_launch_folder_defaults;
 // The file loadConfiguration() last read (main thread; the IPC thread gets
 // its own published copy).
@@ -4065,8 +4066,8 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   for (const TextSetting& t : text_settings(CPC, chAppPath)) {
     *t.value = t.path ? read_path(t.section, t.key, t.fallback)
                       : conf.getStringValue(t.section, t.key, t.fallback);
-    if (t.path && configFilename.empty() &&
-        !config::hasValue(args.cfgOverrides, t.section, t.key))
+    // Not one moved out of a macOS bundle: that is no launch folder.
+    if (t.path && *t.value == t.fallback)
       g_launch_folder_defaults[t.section][t.key] = *t.value;
   }
   const auto profile_dir =
@@ -4332,12 +4333,12 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
         },
         n.value);
   }
-  const config::ConfigMap in_file = conf.parsedValues();
   for (const TextSetting& t : text_settings(CPC, "")) {
     if (t.path && g_bundle_migration.retry(t.key)) continue;
+    // The baseline has the keys that were loaded, or saved by this session.
     if (config::hasValue(g_launch_folder_defaults, t.section, t.key) &&
         g_launch_folder_defaults[t.section][t.key] == *t.value &&
-        !config::hasValue(in_file, t.section, t.key))
+        !config::hasValue(g_config_baseline, t.section, t.key))
       continue;
     conf.setStringValue(t.section, t.key, *t.value);
   }

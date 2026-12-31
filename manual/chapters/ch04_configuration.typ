@@ -41,7 +41,9 @@ copy. A read-only file in some other folder is copied only when you press
 *Save* in Settings; the automatic saves (when you quit or open a file) leave
 it alone. On Windows a read-only file in one of the places listed before
 #cfg-key[%APPDATA%] is not copied either, and the save fails. When no file was
-found, the first save makes the profile configuration.
+found, the first save makes the profile configuration. A folder the file does
+not name follows the folder konCePCja was started from; it is saved only once
+you change it.
 A file named with `-c` is never swapped for another: if it is read-only, the
 save fails and konCePCja says so. The
 window-layout file (`imgui.ini`) and the DevTools `layouts/` folder are kept

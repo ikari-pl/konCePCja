@@ -1870,13 +1870,67 @@ TEST_F(ConfigNotWritableTest, WithNoConfigTheLaunchFolderIsNotSaved) {
   }
   EXPECT_EQ("", saved.getStringValue("rom", "rom_path", ""));
   EXPECT_EQ("", saved.getStringValue("system", "resources_path", ""));
+}
 
-  // A file that lacks them gets them, as before.
+// A saved launch folder would hold every later start to it, also when that
+// start read a file which lacks the key.
+TEST_F(ConfigNotWritableTest, NoSessionSavesTheFolderItWasStartedIn) {
+  const auto session = [&](const char* folder, const std::string& found) {
+    snprintf(chAppPath, sizeof(chAppPath), "%s",
+             (root_ / folder).string().c_str());
+    start("", found);
+    EXPECT_EQ(std::string(chAppPath) + "/snap/", CPC.snap_path);
+    EXPECT_EQ(std::string(chAppPath) + "/rom/", CPC.rom_path);
+  };
+  const auto save = [&] {
+    EXPECT_TRUE(koncpc_save_configuration_preserving_intent());
+    std::string const text = text_of(profile());
+    for (const char* folder : {"launch-1", "launch-2", "launch-3"}) {
+      EXPECT_EQ(std::string::npos, text.find(folder)) << text;
+    }
+  };
+  const auto saved_discs = [&] {
+    config::Config saved;
+    saved.parseFile(profile().string());
+    return saved.getStringValue("file", "dsk_path", "");
+  };
+  session("launch-1", "");
+  save();
+
+  session("launch-2", profile().string());
+  std::string const discs = (root_ / "discs").string();
+  // Changed and set back before any save: still no setting.
+  std::string const by_default = CPC.dsk_path;
+  CPC.dsk_path = discs;
+  CPC.dsk_path = by_default;
+  save();
+  EXPECT_EQ("", saved_discs());
+  CPC.dsk_path = discs;
+  save();
+  EXPECT_EQ(discs, saved_discs());
+
+  session("launch-3", profile().string());
+  EXPECT_EQ(discs, CPC.dsk_path);
+  save();
+  EXPECT_EQ(discs, saved_discs());
+}
+
+// Set back after it was saved, the folder is one the user picked. A key added
+// to the file by hand while the program ran is the user's too.
+TEST_F(ConfigNotWritableTest, ASavedFolderCanBeSetBackAndAHandEditStays) {
+  write_file(profile(), "[system]\nmodel=1\n");
   start("", profile().string());
+  std::string const by_default = CPC.dsk_path;
+  CPC.dsk_path = (root_ / "discs").string();
   ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
-  config::Config again;
-  again.parseFile(profile().string());
-  EXPECT_NE("", again.getStringValue("file", "snap_path", ""));
+  CPC.dsk_path = by_default;
+  write_file(profile(),
+             (text_of(profile()) + "\n[file]\ntape_path=/mine\n").c_str());
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  config::Config saved;
+  saved.parseFile(profile().string());
+  EXPECT_EQ(by_default, saved.getStringValue("file", "dsk_path", ""));
+  EXPECT_EQ("/mine", saved.getStringValue("file", "tape_path", ""));
 }
 
 // Looking the file up again could find the one beside the program, and go to
