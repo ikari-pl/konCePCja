@@ -6450,6 +6450,11 @@ void own_the_termination_signals() {
 
 #ifdef KONCPC_SDL
 void init_sdl() {
+#ifdef __APPLE__
+  // SDL's "About", "Hide" and "Quit" menu items: outside the .app there is no
+  // Info.plist, and SDL would take the executable's name (beads-1w33).
+  SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING, "konCePCja");
+#endif
   if (g_headless) {
     // SDL3: timer is always available, init core only for headless
     if (!SDL_Init(0)) {
