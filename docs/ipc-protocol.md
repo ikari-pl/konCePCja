@@ -993,7 +993,7 @@ button drive. `help tape` on the port shows the same usage.
 | `tape seek <block>` | Jump to a block of the loaded image. `ERR 409 no-tape` with nothing loaded; `ERR 400 block-out-of-range` |
 | `tape volume [0-100]` | Get or set the line-out volume — `OK volume=<n>` |
 | `tape lineout on\|off` | Route the deck's audio to the host's playback device (`OK ramping`; `ERR 503 no-playback-device`). An audio device change turns it off |
-| `tape linein on [left\|right\|mix]` / `tape linein off` | Record from the host's line/mic input as if from tape (`ERR 503 no-recording-device`) |
+| `tape linein on [left\|right\|mix]` / `tape linein off` | Record from the host's line/mic input as if from tape (`ERR 503 no-recording-device`). A cassette plays in real time, so `on` answers `ERR 409 speed-not-real-time` while the machine is held to a `system.speed` other than 4, and a change to such a speed stops the recording |
 
 
 ```bash

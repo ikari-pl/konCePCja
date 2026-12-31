@@ -745,3 +745,21 @@ TEST_F(EmuFrameIdeTest, TheQuitDialogSeesUnsavedIdeWrites) {
   subcycle_bridge_write_back_discs();
   EXPECT_FALSE(subcycle_bridge_ide_altered());
 }
+
+// Above real time 60 frames a second are converted for the window; at real
+// time and below, every one (beads-kxrj).
+TEST(BlitThrottle, SixtyASecondAboveRealTime) {
+  constexpr uint64_t kFreq = 1000000;
+  auto const converted = [](uint64_t period, bool every_frame) {
+    BlitThrottle throttle;
+    int n = 0;
+    for (uint64_t t = 0; t < 10 * kFreq; t += period)
+      n += throttle.due(5 * kFreq + t, kFreq, every_frame) ? 1 : 0;
+    return n / 10;
+  };
+  EXPECT_EQ(50, converted(20000, true));
+  EXPECT_EQ(25, converted(40000, true));
+  EXPECT_NEAR(60, converted(2500, false), 1);   // speed 32
+  EXPECT_NEAR(60, converted(10000, false), 1);  // speed 8
+  EXPECT_NEAR(60, converted(16000, false), 1);  // speed 5: no beat down to 31
+}

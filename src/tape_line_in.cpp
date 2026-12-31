@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "audio_pace_testable.h"
 #include "frame_pacer.h"
 #include "log.h"
 #include "subcycle/machine.h"
@@ -168,11 +169,8 @@ void tape_line_out_pump(subcycle::Machine& machine) {
   // NOLINTNEXTLINE(misc-const-correctness)
   static double decim_acc = 0.0;
   for (unsigned char const wire : wires) {
-    decim_acc += 1.0;
-    if (decim_acc < speed)
-      continue;      // decimate: skip until we've covered `speed`
-    int copies = 0;  // one, or more below real time
-    for (; decim_acc >= speed; decim_acc -= speed) ++copies;
+    int copies = tape_sample_copies(decim_acc, speed);
+    if (copies == 0) continue;
 
     g_out_gain +=
         (1.0f - g_out_gain) * 0.00002f;  // ~2 s soft-start (per emitted)
@@ -238,6 +236,12 @@ bool tape_line_in_active() { return g_stream != nullptr; }
 
 void tape_line_in_pump(subcycle::Machine& machine) {
   if (g_stream == nullptr) return;
+  if (!tape_line_in_speed_ok()) {
+    tape_line_in_stop();
+    machine.tape_line_in(false);
+    LOG_INFO("tape line-in: the speed is no longer 4 (real time) - STOPPED");
+    return;
+  }
   int16_t buf[2048 * 2];
   std::vector<uint8_t> levels;
   int got;
@@ -299,3 +303,8 @@ void tape_line_out_set_volume(float level) {
 float tape_line_out_volume() { return g_out_volume; }
 
 #endif  // KONCPC_SDL
+
+bool tape_line_in_speed_ok() {
+  return !subcycle_bridge_paced() ||
+         subcycle_bridge_speed() == FramePacer::kRealTimeSpeed;
+}

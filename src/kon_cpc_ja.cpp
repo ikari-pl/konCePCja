@@ -47,6 +47,7 @@
 #include "amdrum.h"
 #include "amx_mouse.h"
 #include "asic_debug.h"
+#include "audio_pace_testable.h"
 #include "autotype.h"
 #include "avi_recorder.h"
 #include "chip_view.h"
@@ -1715,11 +1716,8 @@ uint64_t audio_push_interval_max =
 }  // namespace
 
 namespace {
-// The pace the board's sound is played at, as [system] speed.
-int audio_speed() {
-  return static_cast<int>(subcycle_bridge_paced() ? subcycle_bridge_speed()
-                                                  : FramePacer::kRealTimeSpeed);
-}
+// The pace the board's sound plays at (AudioPace). Frame runner only.
+float audio_ratio = 1.0f;
 }  // namespace
 
 #ifdef KONCPC_SDL
@@ -1743,17 +1741,18 @@ void audio_push_buffer(const byte* data, int len) {
   int queued = SDL_GetAudioStreamQueued(audio_stream);
   queued = std::max(queued, 0);  // SDL error — treat as empty
 
-  // The machine makes sound at the pace it runs at, so the stream plays it at
-  // that pace: higher at 200 %, lower at 50 %, and the queue neither runs dry
-  // nor fills up. An unpaced machine keeps the ordinary pitch and loses what
-  // is too much to the cap below.
-  int const speed = audio_speed();
-  SDL_SetAudioStreamFrequencyRatio(
-      audio_stream, static_cast<float>(speed) / FramePacer::kRealTimeSpeed);
-  // Queue bounds in buffers of ~20 ms at real time. A fast machine plays them
-  // sooner, so it needs more for the same headroom.
-  int const floor_buffers =
-      std::max(speed, static_cast<int>(FramePacer::kRealTimeSpeed));
+  // The sound plays at the pace the machine runs at. An unpaced machine keeps
+  // the ordinary pitch and loses what is too much to the cap below.
+  static AudioPace pace;
+  unsigned const speed = subcycle_bridge_paced() ? subcycle_bridge_speed()
+                                                 : FramePacer::kRealTimeSpeed;
+  constexpr unsigned kSampleBytes = 2 * sizeof(int16_t);
+  audio_ratio =
+      pace.ratio(now, perfFreq, static_cast<unsigned>(len) / kSampleBytes,
+                 freq_table[CPC.snd_playback_rate], speed,
+                 subcycle_bridge_frame_was_late());
+  SDL_SetAudioStreamFrequencyRatio(audio_stream, audio_ratio);
+  AudioQueueBounds const bounds = audio_queue_bounds(audio_ratio);
 
   // Cap total latency (beads-49ir). With the speed limiter off the emulation is
   // unpaced and produces audio hundreds of times faster than the 44.1kHz sink
@@ -1762,19 +1761,15 @@ void audio_push_buffer(const byte* data, int len) {
   // than ~160ms. That is well above the 80ms underrun floor topped up below, so
   // paced playback (queue ~80ms) never trips it; unpaced audio then tracks
   // realtime with bounded latency (skipping ahead) instead of backlogging.
-  const int max_queue_bytes =
-      static_cast<int>(CPC.snd_buffersize) * floor_buffers * 2;
-  static int last_speed = FramePacer::kRealTimeSpeed;
-  if (speed != last_speed) {
-    last_speed = speed;
-    // What a fast machine queued would play for most of a second at a lower
-    // speed, with the new sound dropped meanwhile. Start afresh.
-    if (queued >= max_queue_bytes) {
-      SDL_ClearAudioStream(audio_stream);
-      queued = 0;
-      audio_last_push_tick = 0;  // the empty queue is not an underrun
-    }
+  const int buffer_bytes = static_cast<int>(CPC.snd_buffersize);
+  const int max_queue_bytes = buffer_bytes * bounds.cap;
+  static AudioQueueBounds last_bounds = bounds;
+  if (audio_queue_starts_afresh(last_bounds, bounds, queued, buffer_bytes)) {
+    SDL_ClearAudioStream(audio_stream);
+    queued = 0;
+    audio_last_push_tick = 0;  // the empty queue is not an underrun
   }
+  last_bounds = bounds;
   if (queued >= max_queue_bytes) return;
 
   // Detect underruns (skip if we have no previous push timestamp to
@@ -1813,7 +1808,7 @@ void audio_push_buffer(const byte* data, int len) {
     // Use snd_buffersize (one full CPC frame) as the chunk unit, not the
     // current push size which can be a small partial frame at end-of-frame.
     const int frame_bytes = static_cast<int>(CPC.snd_buffersize);
-    const int target_bytes = frame_bytes * floor_buffers;  // ~80ms
+    const int target_bytes = frame_bytes * bounds.floor;  // ~80ms
     int const queued_now = SDL_GetAudioStreamQueued(audio_stream);
     if (queued_now >= 0 && queued_now < target_bytes) {
       static std::vector<byte> silence_frame;
@@ -5590,8 +5585,7 @@ void publish_frame_stats() {
     int frame_size = CPC.snd_stereo ? 4 : 2;  // 16-bit stereo=4, mono=2
     if (CPC.snd_bits == 0) frame_size /= 2;   // 8-bit halves it
     int const sample_rate = freq_table[CPC.snd_playback_rate];
-    double const bytes_per_ms = sample_rate * frame_size / 1000.0 *
-                                audio_speed() / FramePacer::kRealTimeSpeed;
+    double const bytes_per_ms = sample_rate * frame_size / 1000.0 * audio_ratio;
     metrics.audio_queue_avg_ms = static_cast<float>(avg_bytes / bytes_per_ms);
     metrics.audio_queue_min_ms =
         static_cast<float>(audio_queue_min_bytes / bytes_per_ms);
@@ -5634,17 +5628,19 @@ dword run_machine_frame(bool limit_now, void (*hand_over)()) {
   // like the legacy renderer's). An uncapped run emits thousands of
   // frames a second while the render side consumes ~60; converting
   // every one of them was measured at ~2 ms/frame — a 6× cap on the
-  // Fast tier under §8.3. Capped (50 Hz) sessions blit every frame as
-  // before; consumers (display, screenshots, recorders) see a surface
-  // at most one presentation period stale.
-  static uint64_t s_last_blit = 0;
-  const uint64_t blit_now = host_perf_counter();
+  // Fast tier under §8.3. The same goes for a paced machine above real
+  // time, up to 400 frames a second. At real time and below every frame is
+  // converted. The window is at most one presentation period stale, and a
+  // machine that pauses shows its last frame (show_unblitted_frame()).
+  // Screenshots and recordings take the machine's own frame.
+  static BlitThrottle blit_throttle;
+  const bool every_frame =
+      limit_now && subcycle_bridge_speed() <= FramePacer::kRealTimeSpeed;
   // A frame auto frameskip drops is never published, so its blit would be
   // wasted: skipping the conversion is the time frameskip wins back.
-  const bool blit_due =
-      !CPC.skip_rendering &&
-      (limit_now || blit_now - s_last_blit >= host_perf_frequency() / 60);
-  if (blit_due) s_last_blit = blit_now;
+  const bool blit_due = !CPC.skip_rendering &&
+                        blit_throttle.due(host_perf_counter(),
+                                          host_perf_frequency(), every_frame);
   g_frame_unblitted = !blit_due;
   const std::vector<int16_t>& frame_audio =
       subcycle_bridge_frame(rows, blit_due ? back_surface : nullptr, limit_now);
@@ -6043,10 +6039,10 @@ void emu_hand_frame_to_render() {
   // Finalise the write buffer (ASIC sprites must be drawn before publish)
   // then publish it to the ring and advance back_surface to a free buffer.
   // The Z80 keeps writing the new buffer; the render thread reads the
-  // published one.  A frame that was not converted (frameskip, or an unpaced
-  // run between two blits) is not in the buffer, which still holds an earlier
-  // picture: nothing is published, the previous frame stays current and the
-  // same write buffer is reused next frame.
+  // published one.  A frame that was not converted (frameskip, or a run above
+  // real time between two blits) is not in the buffer, which still holds an
+  // earlier picture: nothing is published, the previous frame stays current and
+  // the same write buffer is reused next frame.
   if (!g_frame_unblitted) {
     back_surface = video_ring_publish();
   }
@@ -6063,8 +6059,9 @@ void emu_hand_frame_to_render() {
 
 namespace {
 // A paused window keeps showing the last frame published. If the machine
-// stopped on one that was not converted (unpaced, or frameskip), show it. Runs
-// before the runner reports itself idle: until then the frame is its own.
+// stopped on one that was not converted (above real time, or frameskip), show
+// it. Runs before the runner reports itself idle: until then the frame is its
+// own.
 void show_unblitted_frame() {
   if (!g_frame_unblitted) return;
   g_frame_unblitted = false;

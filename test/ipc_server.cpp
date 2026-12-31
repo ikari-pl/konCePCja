@@ -2275,6 +2275,23 @@ TEST_F(IpcServerTest, DiskPutOfADirectoryIsAnError) {
       << "nothing may have been written";
 }
 
+TEST_F(IpcServerTest, TapeLineInNeedsRealTime) {
+  TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
+  ASSERT_TRUE(rom.started());
+  const std::vector<uint8_t> no_keys(16, 0xFF);
+  subcycle_bridge_frame(no_keys.data(), nullptr, /*limit=*/true);
+  for (unsigned const speed : {2U, 8U}) {
+    subcycle_bridge_set_speed(speed);
+    EXPECT_EQ("ERR 409 speed-not-real-time\n", send_command("tape linein on"));
+    EXPECT_OK(send_command("tape linein off"));
+  }
+  subcycle_bridge_set_speed(4);
+  // Real time gets as far as the device, and the tests have none.
+  if (SDL_WasInit(SDL_INIT_AUDIO) == 0) {
+    EXPECT_EQ("ERR 503 no-recording-device\n", send_command("tape linein on"));
+  }
+}
+
 TEST_F(IpcServerTest, DiskEjectSaysThatNoFileTookTheDisc) {
   namespace fs = std::filesystem;
   TestBridgeRom const rom({0xF3, 0x18, 0xFE});  // DI : JR $
