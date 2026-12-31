@@ -396,7 +396,7 @@ void Session::apply_run_state_reply(bool paused, std::uint64_t asked_at) {
 bool Session::wait_or_stop(int ms) {
   std::unique_lock lock(mutex_);
   return !cv_.wait_for(lock, std::chrono::milliseconds(ms),
-                       [this] { return stopping_; });
+                       [this] { return stopping_.load(); });
 }
 
 void Session::run() {
@@ -433,7 +433,7 @@ bool Session::connect_once(std::string& why) {
   o.keepalive_timeout_ms = options_.keepalive_timeout_ms;
   o.on_event = [this](const kcpc::ClientEvent& e) { on_event(e); };
   kcpc::Result r;
-  if (!client_.connect(options_.port, o, r)) {
+  if (!client_.connect(options_.port, o, r, &stopping_)) {
     why = r.message.empty() ? "cannot connect" : r.message;
     return false;
   }
