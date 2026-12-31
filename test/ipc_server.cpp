@@ -2555,7 +2555,7 @@ class IpcProfileLoadTest : public IpcServerTest {
     ipc_main_thread_work_begins();
     send_command("config set model " + std::to_string(saved_cpc_.model));
     CPC = saved_cpc_;
-    update_cpc_speed();
+    subcycle_bridge_set_speed(DEF_SPEED_SETTING);
     imgui_state = saved_state_;
     cpc_note_machine_build(saved_build_);
     g_profile_manager.set_profile_dir("");

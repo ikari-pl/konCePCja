@@ -3089,9 +3089,8 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
     const unsigned speed = g_speed.load(std::memory_order_relaxed);
     pacing_thread(b, true, (now - frame_start) * 1000000ULL / freq,
                   PacingThreadRule::period_us(speed));
-    b.frame_due =
-        b.pacer.arrive(now, freq, b.machine.master_cycle() - frame_first_master,
-                       speed);
+    b.frame_due = b.pacer.arrive(
+        now, freq, b.machine.master_cycle() - frame_first_master, speed);
   } else {
     b.frame_due = 0;
     if (b.pacing_thread)

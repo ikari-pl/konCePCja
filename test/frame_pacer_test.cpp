@@ -140,8 +140,7 @@ TEST(FramePacer, TheSpeedKeepsTheFractions) {
   EXPECT_EQ(5053u, p.arrive(5027, kFreq, kMasters, 3));
   EXPECT_EQ(5080u, p.arrive(5054, kFreq, kMasters, 3));
   uint64_t release = 0;
-  for (int f = 0; f < 3000; ++f)
-    release = p.arrive(5081, kFreq, kMasters, 3);
+  for (int f = 0; f < 3000; ++f) release = p.arrive(5081, kFreq, kMasters, 3);
   EXPECT_EQ(5080u + 80000u, release);
 }
 

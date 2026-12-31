@@ -148,11 +148,10 @@ void tape_line_out_pump(subcycle::Machine& machine) {
   // rate-matches ~44.1 kHz real, so there is no backlog. N≈1 at realtime leaves
   // it untouched. Held below real time ([system] speed under 4), it makes too
   // few of them: repeat samples, so the tone goes down instead of breaking up.
-  const double pace =
-      subcycle_bridge_paced()
-          ? static_cast<double>(subcycle_bridge_speed()) /
-                FramePacer::kRealTimeSpeed
-          : 1.0;
+  const double pace = subcycle_bridge_paced()
+                          ? static_cast<double>(subcycle_bridge_speed()) /
+                                FramePacer::kRealTimeSpeed
+                          : 1.0;
   const double speed = pace < 1.0 ? pace : std::max(dwFPS / 50.0, 1.0);
 
   // Backstop: before dwFPS is first published (~1 s) speed reads 1, so cap the
@@ -171,7 +170,7 @@ void tape_line_out_pump(subcycle::Machine& machine) {
   for (unsigned char const wire : wires) {
     decim_acc += 1.0;
     if (decim_acc < speed)
-      continue;  // decimate: skip until we've covered `speed`
+      continue;      // decimate: skip until we've covered `speed`
     int copies = 0;  // one, or more below real time
     for (; decim_acc >= speed; decim_acc -= speed) ++copies;
 

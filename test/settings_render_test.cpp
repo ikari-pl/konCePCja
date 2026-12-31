@@ -20,9 +20,9 @@
 #include "imgui_state.h"
 #include "imgui_ui.h"
 #include "imgui_ui_host.h"
+#include "imgui_ui_testable.h"
 #include "ipc_mru.h"
 #include "keyboard.h"
-#include "imgui_ui_testable.h"
 #include "koncepcja.h"
 #include "m4board.h"
 #include "menu_bridge.h"
@@ -88,7 +88,7 @@ class SettingsRenderTest : public ::testing::Test {
     cpc_run();
     imgui_state = saved_state_;
     CPC = saved_cpc_;
-    update_cpc_speed();
+    subcycle_bridge_set_speed(DEF_SPEED_SETTING);
     vid_plugin = saved_plugin_;
     CRTC.crtc_type = saved_crtc_;
     g_m4board.sd_root_path = saved_m4_path_;

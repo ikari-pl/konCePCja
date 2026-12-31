@@ -101,9 +101,9 @@ void subcycle_bridge_pace();
 
 /* The pacer's report on the last subcycle_bridge_frame() call. Late: the frame
  * finished more than a fiftieth of a second after its deadline, so the
- * emulation cannot keep up with its pace (false when unpaced, and after the pacer
- * resyncs from a pause or a stall longer than 250 ms; see FramePacer). Drives
- * auto frameskip. */
+ * emulation cannot keep up with its pace (false when unpaced, and after the
+ * pacer resyncs from a pause or a stall longer than 250 ms; see FramePacer).
+ * Drives auto frameskip. */
 bool subcycle_bridge_frame_was_late();
 
 /* Whether the last subcycle_bridge_frame() call was paced (true
