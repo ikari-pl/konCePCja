@@ -83,7 +83,8 @@ bool subcycle_bridge_attach_ide(std::string& failed);
 
 /* Run one emulated frame: rows[16] is the published keyboard matrix (bit
  * clear = pressed); dst receives the picture (scaled blit, may be null);
- * limit paces it to real time with drift correction: this call only works out
+ * limit paces it to real time (or to the pace subcycle_bridge_set_speed()
+ * chose) with drift correction: this call only works out
  * when the frame is due, and subcycle_bridge_pace() waits for that. Returns
  * the frame's interleaved stereo s16 44 100 Hz samples. */
 const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
@@ -99,16 +100,23 @@ bool subcycle_bridge_frame_whole();
 void subcycle_bridge_pace();
 
 /* The pacer's report on the last subcycle_bridge_frame() call. Late: the frame
- * finished more than one 50 Hz period after its deadline, so the emulation
- * cannot keep up with real time (false when unpaced, and after the pacer
+ * finished more than a fiftieth of a second after its deadline, so the
+ * emulation cannot keep up with its pace (false when unpaced, and after the pacer
  * resyncs from a pause or a stall longer than 250 ms; see FramePacer). Drives
  * auto frameskip. */
 bool subcycle_bridge_frame_was_late();
 
-/* Whether the last subcycle_bridge_frame() call was paced to 50 Hz (true
+/* Whether the last subcycle_bridge_frame() call was paced (true
  * before the first). Any thread: a socket thread reads it to judge what a
  * pause of the machine costs it. */
 bool subcycle_bridge_paced();
+
+/* The pace of the paced frames, as [system] speed gives it: 4 is real time, 8
+ * twice as fast, 2 half. Only the wait between frames changes, never what a
+ * frame computes. In effect from the next frame that ends, and kept across a
+ * rebuild of the machine. Any thread. */
+void subcycle_bridge_set_speed(unsigned speed);
+unsigned subcycle_bridge_speed();
 
 /* The frame runner found the machine in an announced stop: the pacer does not
  * make up the time (FramePacer::stopped()). Frame runner only, like the frame

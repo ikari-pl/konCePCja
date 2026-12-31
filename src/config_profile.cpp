@@ -214,6 +214,7 @@ void ConfigProfileManager::use(const std::string& name,
   // from double-init'ing.
   config_profile_overlay(named, CPC);
   audio_apply_volume();  // gain lives on the SDL stream — push the new value
+  update_cpc_speed();    // and the pace in the pacer
   current_name_ = name;
 }
 

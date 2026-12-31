@@ -1070,6 +1070,7 @@ void koncpc_inject_launch_regs(t_z80regs& regs, word entry,
                                byte opcode_at_bd16);
 // The configuration file this session loaded ("" before loadConfiguration).
 const std::string& koncpc_config_file();
+// Hands CPC.speed to the pacer. Call it after every change of CPC.speed.
 void update_cpc_speed();
 int printer_start();
 void printer_stop();

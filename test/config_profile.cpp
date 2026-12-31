@@ -334,6 +334,7 @@ TEST_F(ConfigProfileTest, LoadKeepsTheBoardAudioFormat) {
   EXPECT_EQ(CPC.snd_stereo, 1u);
   EXPECT_EQ(CPC.snd_volume, 40u);  // the rest of the profile applies
   CPC = saved;
+  update_cpc_speed();
 }
 
 // Picking a machine changes the machine: the volume, the window and the
@@ -356,6 +357,7 @@ TEST_F(ConfigProfileTest, ABuiltinProfileChangesOnlyTheMachine) {
   EXPECT_EQ(22u, CPC.snd_volume);
   EXPECT_EQ(KeyboardSupportMode::BufferedUntilRead, CPC.keyboard_support_mode);
   CPC = saved;
+  update_cpc_speed();
 }
 
 TEST_F(ConfigProfileTest, AProfileFileLeavesWhatItDoesNotNameAlone) {
@@ -366,4 +368,5 @@ TEST_F(ConfigProfileTest, AProfileFileLeavesWhatItDoesNotNameAlone) {
   EXPECT_EQ(5u, CPC.snd_volume);
   EXPECT_EQ(6u, CPC.speed);
   CPC = saved;
+  update_cpc_speed();
 }

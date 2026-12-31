@@ -169,6 +169,12 @@ TEST(IpcWaitVbl, DefaultTimeoutCoversTheRequestedCount) {
   EXPECT_EQ(milliseconds(5000 + (500 * 20)), ipc_wait_vbl_default_timeout(500));
   EXPECT_GT(ipc_wait_vbl_default_timeout(500), milliseconds(500 * 20))
       << "the deadline must lie past the wait's own nominal length";
+  // A machine held below real time needs longer (beads-kxrj).
+  subcycle_bridge_set_speed(1);
+  EXPECT_EQ(milliseconds(5000 + (500 * 80)), ipc_wait_vbl_default_timeout(500));
+  subcycle_bridge_set_speed(8);
+  EXPECT_EQ(milliseconds(5000 + (500 * 20)), ipc_wait_vbl_default_timeout(500));
+  subcycle_bridge_set_speed(4);
   EXPECT_EQ(milliseconds(5000), ipc_wait_vbl_default_timeout(-3))
       << "a nonsense count keeps the plain default";
 }
@@ -2549,6 +2555,7 @@ class IpcProfileLoadTest : public IpcServerTest {
     ipc_main_thread_work_begins();
     send_command("config set model " + std::to_string(saved_cpc_.model));
     CPC = saved_cpc_;
+    update_cpc_speed();
     imgui_state = saved_state_;
     cpc_note_machine_build(saved_build_);
     g_profile_manager.set_profile_dir("");
@@ -2591,6 +2598,7 @@ TEST_F(IpcProfileLoadTest, WhatTheProfileDoesNotNameStaysStaged) {
   EXPECT_OK(send_command("config set model 0"));
   EXPECT_OK(send_command("profile load fast"));
   EXPECT_EQ(8u, CPC.speed);
+  EXPECT_EQ(8u, subcycle_bridge_speed()) << "the pacer was not told";
   EXPECT_EQ(512u, CPC.ram_size);
   EXPECT_EQ("OK 2 pending=0\n", send_command("config get model"));
 
@@ -2610,6 +2618,7 @@ TEST_F(IpcProfileLoadTest, AFailedRebuildLeavesNothingOfTheProfile) {
   EXPECT_EQ(kRebuildAsked, send_command("profile load big"));
   EXPECT_EQ(128u, CPC.ram_size);
   EXPECT_EQ(5u, CPC.speed);
+  EXPECT_EQ(5u, subcycle_bridge_speed());
   EXPECT_EQ("OK same\n", send_command("profile current"));
   EXPECT_EQ("OK 2 pending=0\n", send_command("config get model"));
 }

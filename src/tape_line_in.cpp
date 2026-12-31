@@ -2,12 +2,15 @@
 
 #include "tape_line_in.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <vector>
 
+#include "frame_pacer.h"
 #include "log.h"
 #include "subcycle/machine.h"
+#include "subcycle_bridge.h"
 
 #ifdef KONCPC_SDL
 #include <SDL3/SDL.h>
@@ -143,8 +146,14 @@ void tape_line_out_pump(subcycle::Machine& machine) {
   // (dwFPS/50) — keep ~every Nth sample — so the tone pitches up ×N with the
   // emulation (a deck on fast-forward, as asked) AND the output naturally
   // rate-matches ~44.1 kHz real, so there is no backlog. N≈1 at realtime leaves
-  // it untouched.
-  const double speed = dwFPS > 50u ? dwFPS / 50.0 : 1.0;
+  // it untouched. Held below real time ([system] speed under 4), it makes too
+  // few of them: repeat samples, so the tone goes down instead of breaking up.
+  const double pace =
+      subcycle_bridge_paced()
+          ? static_cast<double>(subcycle_bridge_speed()) /
+                FramePacer::kRealTimeSpeed
+          : 1.0;
+  const double speed = pace < 1.0 ? pace : std::max(dwFPS / 50.0, 1.0);
 
   // Backstop: before dwFPS is first published (~1 s) speed reads 1, so cap the
   // queue at ~200 ms and drop the batch if it's already full — never backlog.
@@ -163,7 +172,8 @@ void tape_line_out_pump(subcycle::Machine& machine) {
     decim_acc += 1.0;
     if (decim_acc < speed)
       continue;  // decimate: skip until we've covered `speed`
-    decim_acc -= speed;
+    int copies = 0;  // one, or more below real time
+    for (; decim_acc >= speed; decim_acc -= speed) ++copies;
 
     g_out_gain +=
         (1.0f - g_out_gain) * 0.00002f;  // ~2 s soft-start (per emitted)
@@ -186,8 +196,10 @@ void tape_line_out_pump(subcycle::Machine& machine) {
       g_carrier_phase += kCarrierStep;
       if (g_carrier_phase > 6.2831853f) g_carrier_phase -= 6.2831853f;
     }
-    frames.push_back(g_out_data_ch == 0 ? d : carrier);  // left channel
-    frames.push_back(g_out_data_ch == 0 ? carrier : d);  // right channel
+    for (; copies > 0; --copies) {
+      frames.push_back(g_out_data_ch == 0 ? d : carrier);  // left channel
+      frames.push_back(g_out_data_ch == 0 ? carrier : d);  // right channel
+    }
   }
   if (!frames.empty())
     SDL_PutAudioStreamData(g_out_stream, frames.data(),

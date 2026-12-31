@@ -59,6 +59,7 @@
 #include "drive_sounds.h"
 #include "emu_frame.h"
 #include "fifo_mutex.h"
+#include "frame_pacer.h"
 #include "gfx_finder.h"
 #include "host_clock.h"
 #include "host_present.h"
@@ -1713,6 +1714,14 @@ uint64_t audio_push_interval_max =
     0;  // longest gap between pushes (perf ticks)
 }  // namespace
 
+namespace {
+// The pace the board's sound is played at, as [system] speed.
+int audio_speed() {
+  return static_cast<int>(subcycle_bridge_paced() ? subcycle_bridge_speed()
+                                                  : FramePacer::kRealTimeSpeed);
+}
+}  // namespace
+
 #ifdef KONCPC_SDL
 namespace {
 void audio_note_queue_depth(int queued) {
@@ -1734,6 +1743,18 @@ void audio_push_buffer(const byte* data, int len) {
   int queued = SDL_GetAudioStreamQueued(audio_stream);
   queued = std::max(queued, 0);  // SDL error — treat as empty
 
+  // The machine makes sound at the pace it runs at, so the stream plays it at
+  // that pace: higher at 200 %, lower at 50 %, and the queue neither runs dry
+  // nor fills up. An unpaced machine keeps the ordinary pitch and loses what
+  // is too much to the cap below.
+  int const speed = audio_speed();
+  SDL_SetAudioStreamFrequencyRatio(
+      audio_stream, static_cast<float>(speed) / FramePacer::kRealTimeSpeed);
+  // Queue bounds in buffers of ~20 ms at real time. A fast machine plays them
+  // sooner, so it needs more for the same headroom.
+  int const floor_buffers =
+      std::max(speed, static_cast<int>(FramePacer::kRealTimeSpeed));
+
   // Cap total latency (beads-49ir). With the speed limiter off the emulation is
   // unpaced and produces audio hundreds of times faster than the 44.1kHz sink
   // drains it; with no ceiling the SDL queue grows without bound and audio lags
@@ -1741,7 +1762,19 @@ void audio_push_buffer(const byte* data, int len) {
   // than ~160ms. That is well above the 80ms underrun floor topped up below, so
   // paced playback (queue ~80ms) never trips it; unpaced audio then tracks
   // realtime with bounded latency (skipping ahead) instead of backlogging.
-  const int max_queue_bytes = static_cast<int>(CPC.snd_buffersize) * 8;
+  const int max_queue_bytes =
+      static_cast<int>(CPC.snd_buffersize) * floor_buffers * 2;
+  static int last_speed = FramePacer::kRealTimeSpeed;
+  if (speed != last_speed) {
+    last_speed = speed;
+    // What a fast machine queued would play for most of a second at a lower
+    // speed, with the new sound dropped meanwhile. Start afresh.
+    if (queued >= max_queue_bytes) {
+      SDL_ClearAudioStream(audio_stream);
+      queued = 0;
+      audio_last_push_tick = 0;  // the empty queue is not an underrun
+    }
+  }
   if (queued >= max_queue_bytes) return;
 
   // Detect underruns (skip if we have no previous push timestamp to
@@ -1774,12 +1807,13 @@ void audio_push_buffer(const byte* data, int len) {
   // Maintain minimum queue depth to absorb macOS compositor stalls
   // (observed up to ~70ms). Target: 4 frames = 80ms headroom.
   // Top-up with silence so the hardware never runs dry mid-stall.
-  // Adds at most 80ms audio latency — acceptable for emulation.
+  // Adds at most 80ms audio latency — acceptable for emulation (below 100 %
+  // speed the same sound lasts longer).
   {
     // Use snd_buffersize (one full CPC frame) as the chunk unit, not the
     // current push size which can be a small partial frame at end-of-frame.
     const int frame_bytes = static_cast<int>(CPC.snd_buffersize);
-    const int target_bytes = frame_bytes * 4;  // ~80ms at 50Hz
+    const int target_bytes = frame_bytes * floor_buffers;  // ~80ms
     int const queued_now = SDL_GetAudioStreamQueued(audio_stream);
     if (queued_now >= 0 && queued_now < target_bytes) {
       static std::vector<byte> silence_frame;
@@ -3405,8 +3439,7 @@ void update_timings() {
 }
 }  // namespace
 
-// Recalculate emulation speed (to verify, seems to work reasonably well)
-void update_cpc_speed() { update_timings(); }
+void update_cpc_speed() { subcycle_bridge_set_speed(CPC.speed); }
 
 namespace {
 // The running bundle's Contents/Resources, when this binary runs from a
@@ -5552,12 +5585,13 @@ void publish_frame_stats() {
     metrics.audio_queue_min_ms = 0;
     metrics.audio_push_interval_max_us = 0;
   } else {
-    // Convert queue depth from bytes to milliseconds
+    // Convert queue depth from bytes to milliseconds of listening
     double const avg_bytes = audio_queue_sum_bytes / audio_push_count;
     int frame_size = CPC.snd_stereo ? 4 : 2;  // 16-bit stereo=4, mono=2
     if (CPC.snd_bits == 0) frame_size /= 2;   // 8-bit halves it
     int const sample_rate = freq_table[CPC.snd_playback_rate];
-    double const bytes_per_ms = sample_rate * frame_size / 1000.0;
+    double const bytes_per_ms = sample_rate * frame_size / 1000.0 *
+                                audio_speed() / FramePacer::kRealTimeSpeed;
     metrics.audio_queue_avg_ms = static_cast<float>(avg_bytes / bytes_per_ms);
     metrics.audio_queue_min_ms =
         static_cast<float>(audio_queue_min_bytes / bytes_per_ms);
@@ -5880,12 +5914,12 @@ EmuFrameResult emu_run_frame(void (*hand_over)()) {
 
   publish_frame_stats();
 
-  // Real-time pacing is forced on while autotype is active so the Z80 stays
-  // at real time: the autotype is paced by the firmware's keyboard scans
-  // (with a frame-based timeout fallback), which is only meaningful at
-  // real-time speed — an uncapped Z80 would drain the queue during a busy CPU
+  // Pacing is forced on while autotype is active so the Z80 stays at the pace
+  // of [system] speed: the autotype is paced by the firmware's keyboard scans
+  // (with a frame-based timeout fallback), which is only meaningful
+  // at a steady speed — an uncapped Z80 would drain the queue during a busy CPU
   // stretch (e.g. while BASIC executes a typed command) and drop the keys it
-  // isn't reading. The pacing itself is the bridge's own 50 Hz deadline.
+  // isn't reading. The pacing itself is the bridge's own frame deadline.
   const bool limit_now = CPC.limit_speed || g_autotype_queue.is_active();
 
   // Auto frameskip keys on the pacer's verdict on the previous frame
@@ -7368,6 +7402,7 @@ int koncpc_main(int argc, char** argv) {
 
   queue_autocmd();
 
+  update_cpc_speed();
   update_timings();
   if (!g_headless) audio_resume();
 

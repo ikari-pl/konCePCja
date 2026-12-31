@@ -756,6 +756,7 @@ def test_headless_honours_the_speed_limiter():
     said, so 500 frames took 0.27 s (~1850 FPS) where the GUI took 10 s. Both
     loops now pace through the bridge's 50 Hz deadline, and limit_speed=0
     keeps -H unpaced for benches. 100 frames are 99 periods: >= 1.98 s paced.
+    system.speed scales that pace (beads-kxrj): 2 is half as fast, 8 twice.
     """
     print("Running headless speed-limiter test...")
     exe = EmulatorRunner().exe_path
@@ -768,9 +769,10 @@ def test_headless_honours_the_speed_limiter():
         cfg.write(example.read_text())
         cfg.close()
 
-        def run(limit):
+        def run(limit, speed=4):
             cmd = [exe, '--headless', '--exit-after=100f', '-c', cfg.name,
-                   '-O', f'system.limit_speed={limit}']
+                   '-O', f'system.limit_speed={limit}',
+                   '-O', f'system.speed={speed}']
             started = time.monotonic()
             proc = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL,
                                   stderr=subprocess.DEVNULL, timeout=60)
@@ -778,10 +780,19 @@ def test_headless_honours_the_speed_limiter():
 
         rc_paced, paced = run(1)
         rc_fast, fast = run(0)
+        rc_half, half = run(1, speed=2)
+        rc_double, double = run(1, speed=8)
     finally:
         os.unlink(cfg.name)
     if rc_paced != 0 or rc_fast != 0:
         print(f"FAIL: -H runs exited {rc_paced}/{rc_fast}, expected 0")
+        return False
+    if rc_half != 0 or rc_double != 0:
+        print(f"FAIL: -H runs at speed 2/8 exited {rc_half}/{rc_double}")
+        return False
+    if half < 3.7 or not 0.9 < double < paced - 0.4:
+        print(f"FAIL: 100 frames took {half:.2f}s at system.speed=2 (4.0s), "
+              f"{paced:.2f}s at 4 (2.0s), {double:.2f}s at 8 (1.0s)")
         return False
     if paced < 1.8:
         print(f"FAIL: -H with limit_speed=1 ran 100 frames in {paced:.2f}s "
