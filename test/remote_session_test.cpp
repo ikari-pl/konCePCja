@@ -98,6 +98,17 @@ struct Sink {
       height = h;
     };
   }
+  // The initial ring refresh and EVT_FRAME can both present the first
+  // frame. Wait for the pixels, since a callback count can skip straight
+  // from zero to two before the test thread runs (beads-8ra0).
+  bool shows(std::uint8_t n) {
+    auto const expected = frame_pixels(n);
+    return soon([&] {
+      std::scoped_lock const lock(mutex);
+      return last == expected;
+    });
+  }
+
   std::size_t count() {
     std::scoped_lock const lock(mutex);
     return buffers.size();
@@ -232,7 +243,7 @@ TEST_F(RemoteSessionTest, ConnectsAsControllerAndShowsTheRing) {
 
   for (std::uint8_t n = 1; n <= 3; ++n) {
     publish(n);
-    ASSERT_TRUE(soon([&] { return sink_.count() == n; })) << "frame " << +n;
+    ASSERT_TRUE(sink_.shows(n)) << "frame " << +n;
     std::this_thread::sleep_for(std::chrono::milliseconds(25));  // > 15 ms
   }
   std::scoped_lock const lock(sink_.mutex);
@@ -1185,15 +1196,14 @@ TEST_F(RemoteSessionTest, AFrameNoEventAnnouncedIsShown) {
   // (it goes ahead of the reply on the wire), and two more looks of the
   // pump that it was taken.
   publish(4);
-  ASSERT_TRUE(soon([&] { return sink_.count() == 1; }));
+  ASSERT_TRUE(sink_.shows(4));
   ASSERT_TRUE(session_.call(remote::Command::kKeysRelease, kWaitMs).ok());
   std::uint64_t const looks = session_.status().pump_looks;
   ASSERT_TRUE(soon([&] { return session_.status().pump_looks >= looks + 2; }));
-  ASSERT_EQ(sink_.count(), 1u);
+  auto const before = sink_.count();
   writer_.publish(frame_pixels(5).data());  // published, not announced
-  ASSERT_TRUE(soon([&] { return sink_.count() == 2; }));
-  std::scoped_lock const lock(sink_.mutex);
-  EXPECT_EQ(sink_.last, frame_pixels(5));
+  ASSERT_TRUE(sink_.shows(5));
+  EXPECT_EQ(sink_.count(), before + 1);
 }
 
 // The pump looks at the ring on its own while no frame comes (a paused
@@ -1315,7 +1325,7 @@ TEST_F(RemoteSessionTest, StopWaitsForAFrameInFlight) {
 TEST_F(RemoteSessionTest, FramesAreShownAgainAfterAReconnect) {
   start_session();
   publish(1);
-  ASSERT_TRUE(soon([&] { return sink_.count() == 1; }));
+  ASSERT_TRUE(sink_.shows(1));
   int const port = server_.port();
   std::uint32_t const first = pid_;
   server_.stop();
@@ -1335,11 +1345,7 @@ TEST_F(RemoteSessionTest, FramesAreShownAgainAfterAReconnect) {
   })) << session_.status().why;
   for (std::uint8_t n = 2; n <= 4; ++n) {
     publish(n);
-    ASSERT_TRUE(soon([&] {
-      std::scoped_lock const lock(sink_.mutex);
-      return sink_.last == frame_pixels(n);
-    })) << "frame "
-        << +n << " after the reconnect";
+    ASSERT_TRUE(sink_.shows(n)) << "frame " << +n << " after the reconnect";
     std::this_thread::sleep_for(std::chrono::milliseconds(25));  // > 15 ms
   }
 }
