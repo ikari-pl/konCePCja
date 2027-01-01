@@ -270,15 +270,35 @@ TEST(Tape, MotorGatesPlaybackAndLineInFollowsHostLevel) {
   tape_peek(&dev, &after);
   EXPECT_EQ(before.level, after.level) << "no pulses while the relay is off";
 
+  // Stop partway through a high pilot pulse (about 9911 cycles per pulse).
+  in.tape.motor = true;
+  for (int i = 0; i < 12000; ++i) dev.tick(dev.self, &in, &out);
+  ASSERT_TRUE(out.tape.rdata);
+
   // Line-in: rdata follows the host level, still motor-gated.
   tape_line_mode(&dev, 1);
   tape_line_level(&dev, 1);
-  in.tape.motor = true;
   dev.tick(dev.self, &in, &out);
   EXPECT_TRUE(out.tape.rdata) << "line level passes through with motor on";
   in.tape.motor = false;
   dev.tick(dev.self, &in, &out);
   EXPECT_FALSE(out.tape.rdata) << "a real deck wired to the DIN goes quiet";
+
+  // Hold low for longer than a pulse. The CDT resumes where it stopped.
+  in.tape.motor = true;
+  tape_line_level(&dev, 0);
+  for (int i = 0; i < 12000; ++i) dev.tick(dev.self, &in, &out);
+  tape_peek(&dev, &after);
+  EXPECT_EQ(0, after.level);
+  tape_line_mode(&dev, 0);
+  tape_peek(&dev, &after);
+  EXPECT_EQ(1, after.level);
+  int remaining = 0;
+  do {
+    dev.tick(dev.self, &in, &out);
+    ++remaining;
+  } while (out.tape.rdata && remaining < 12000);
+  EXPECT_NEAR(remaining, 2 * 9911 - 12000, 2);
 }
 
 TEST(Tape, DirectRecordingBlockDrivesLevelsSampleExact) {

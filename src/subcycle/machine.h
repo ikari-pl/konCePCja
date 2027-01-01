@@ -124,6 +124,8 @@ class Machine {
   // Drain decoded data bits for the host tape scope's BITS view (0/1, oldest
   // first); returns the count copied (<= max).
   int tape_drain_bits(uint8_t* out, int max);
+  // Begin a fresh live input stream or stop the current one. Both discard
+  // queued levels, including when switching directly to another channel.
   void tape_line_in(bool on);
 
   // Rate-clocked line-in: append one POST-SCHMITT level per audio sample; the

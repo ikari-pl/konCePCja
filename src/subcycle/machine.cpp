@@ -71,6 +71,7 @@ bool Machine::build(const uint8_t* rom, size_t rom_len) {
       plotter_hp7470a_init);                                  // HP 7470A
   add(lgmem_, lgdev_, light_gun_state_size, light_gun_init);  // light gun
   board_reset(&board_);
+  tape_line_in(false);  // the bridge reuses this Machine across builds
   // Measurement hook (config-driven-composition preview): KONCPC_ACTIVE=N
   // limits board_tick to the first N devices. The rest stay constructed + in
   // dev[] (so attach/UI/IPC keep working — unlike a compile-time strip), just
@@ -220,7 +221,15 @@ void Machine::tape_seek(uint32_t block_ordinal) {
 int Machine::tape_drain_bits(uint8_t* out, int max) {
   return ::tape_drain_bits(&tdev_, out, max);
 }
-void Machine::tape_line_in(bool on) { tape_line_mode(&tdev_, on ? 1 : 0); }
+void Machine::tape_line_in(bool on) {
+  // Samples belong to one recording. Even with line mode off, a leftover
+  // queue would keep the next frames out of the Fast path (beads-ie19).
+  line_q_.clear();
+  line_q_pos_ = 0;
+  line_acc_ = 0;
+  tape_line_level(&tdev_, 0);
+  tape_line_mode(&tdev_, on ? 1 : 0);
+}
 void Machine::feed_line_levels(const uint8_t* levels, int count,
                                int sample_rate) {
   if (levels == nullptr || count <= 0) return;

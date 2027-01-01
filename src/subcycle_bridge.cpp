@@ -2278,6 +2278,7 @@ void subcycle_bridge_disconnect_ultra() {
 
 void subcycle_bridge_stop() {
   Bridge& b = g_bridge;
+  tape_line_in_stop();  // the next machine starts with live input disabled
 #ifdef KONCPC_ULTRA
   subcycle_bridge_disconnect_ultra();
 #endif

@@ -30,6 +30,7 @@
 #include "ipc_mru.h"
 #include "kcpc/kcpc_host.h"
 #include "koncepcja.h"
+#include "log.h"
 #include "slotshandler.h"
 #include "subcycle/machine.h"
 #include "subcycle_bridge.h"
@@ -274,12 +275,20 @@ std::string cmd_tape(const Words& parts, const std::string& /*line*/) {
       if (parts.size() >= 4)
         // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
         ch = parts[3] == "right" ? 1 : parts[3] == "mix" ? 2 : 0;
+      std::string error;
       CpcPauseLease lease;
       if (!lease.idle()) return z80_not_idle(lease);
-      bool const started = tape_line_in_start(ch);
-      if (started) mach->tape_line_in(true);
+      bool const started = tape_line_in_start(ch, &error);
+      // Opening a new input closes the old stream even if the open fails.
+      mach->tape_line_in(started);
       lease.restore_run_state();
-      return started ? "OK\n" : "ERR 503 no-recording-device\n";
+      if (!started) {
+        LOG_ERROR("tape line-in: cannot start recording: " << error);
+        return "ERR 503 no-recording-device\n";
+      }
+      const char* const channels[] = {"left", "right", "mix"};
+      LOG_INFO("tape line-in: recording (channel " << channels[ch] << ")");
+      return "OK\n";
     }
   }
   return "ERR 400 bad-args\n";

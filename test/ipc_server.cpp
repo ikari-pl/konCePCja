@@ -35,6 +35,7 @@
 #include "gfx_finder.h"
 #include "host_state.h"
 #include "host_surface.h"
+#include "hw/tape.h"
 #include "imgui_state.h"
 #include "imgui_ui_host.h"
 #include "ipc_commands.h"
@@ -2315,7 +2316,12 @@ TEST_F(IpcServerTest, TapeLineInNeedsRealTime) {
   subcycle_bridge_set_speed(4);
   // Real time gets as far as the device, and the tests have none.
   if (SDL_WasInit(SDL_INIT_AUDIO) == 0) {
+    auto* const machine = subcycle_bridge_machine();
+    machine->tape_line_in(true);  // switching away from an existing input
     EXPECT_EQ("ERR 503 no-recording-device\n", send_command("tape linein on"));
+    TapeRegs deck{};
+    tape_peek(machine->tape(), &deck);
+    EXPECT_EQ(0, deck.line_mode);
   }
 }
 

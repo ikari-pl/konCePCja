@@ -547,17 +547,17 @@ void pulse_done(tape_state* t) {
   }
 }
 
+// A live input temporarily replaces the deck on the DIN socket. Keep the
+// CDT's own signal intact so unplugging cannot leave a mic sample latched.
+uint8_t read_level(const tape_state* t) {
+  return t->line_mode ? (t->motor_seen && t->line_level) : t->level;
+}
+
 void tape_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
   tape_state* t = self_of(self);
   t->motor_seen = in->tape.motor ? 1 : 0;
 
-  if (t->line_mode) {  // live deck on the DIN socket: follow the host level
-    t->level = (in->tape.motor && t->line_level) ? 1 : 0;
-    out->tape.rdata = t->level != 0;
-    return;
-  }
-
-  if (t->playing && in->tape.motor && t->phase != PH_IDLE) {
+  if (!t->line_mode && t->playing && in->tape.motor && t->phase != PH_IDLE) {
     if (t->phase == PH_PAUSE) {
       if (t->sub_remaining > 0 && --t->sub_remaining == 0) t->level = 0;
       if (t->pause_cycles > 0) {
@@ -571,7 +571,7 @@ void tape_tick(void* self, const Bus* __restrict in, Bus* __restrict out) {
       if (t->sub_remaining <= 0) pulse_done(t);
     }
   }
-  out->tape.rdata = t->level != 0;
+  out->tape.rdata = read_level(t) != 0;
 }
 
 void tape_reset(void* self) {
@@ -688,7 +688,7 @@ void tape_peek(const Device* dev, TapeRegs* out) {
   out->attached = t->cdt != nullptr;
   out->playing = t->playing;
   out->motor = t->motor_seen;
-  out->level = t->level;
+  out->level = read_level(t);
   out->line_mode = t->line_mode;
   out->error = t->error;
   out->ended = t->ended;

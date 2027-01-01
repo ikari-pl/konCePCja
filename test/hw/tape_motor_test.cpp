@@ -151,6 +151,58 @@ TEST(TapeMotor, LineInLevelsArriveInOrder) {
   }
 }
 
+// beads-ie19: a new recording (including a channel change) must not hear
+// the previous recording's backlog, last level or partial sample.
+TEST(TapeMotor, LineInStartsFreshWhenTheStreamChanges) {
+  const auto rom = rom_with(kMotorOn);
+  subcycle::Machine m;
+  ASSERT_TRUE(m.build(rom.data(), rom.size()));
+  program_crtc(m);
+  m.run_frame();
+  ASSERT_TRUE(m.tape_motor());
+  m.tape_line_in(true);
+  const std::vector<uint8_t> high(2048, 1);
+  m.feed_line_levels(high.data(), 2048, 44100);
+  m.run_frame();
+  ASSERT_TRUE(m.tape_read_level());
+  ASSERT_LT(m.line_in_pos().at, high.size());
+
+  m.tape_line_in(true);
+  m.run_frame();
+  EXPECT_FALSE(m.tape_read_level());
+  EXPECT_EQ(0u, m.line_in_pos().at);
+  EXPECT_EQ(0, m.line_in_pos().clock);
+
+  m.feed_line_levels(high.data(), 2048, 44100);
+  m.run_frame();
+  ASSERT_TRUE(m.tape_read_level());
+  m.tape_line_in(false);
+  m.run_frame();
+  EXPECT_FALSE(m.tape_read_level());
+  TapeRegs deck{};
+  tape_peek(m.tape(), &deck);
+  EXPECT_EQ(0, deck.level);
+  EXPECT_EQ(0u, m.line_in_pos().at);
+  EXPECT_EQ(0, m.line_in_pos().clock);
+}
+
+// The bridge reuses the Machine. Even a silent backlog forces per-cycle
+// dispatch on the next boot until all the old samples have been consumed.
+TEST(TapeMotor, RebuildingDiscardsQueuedLineIn) {
+  const auto rom = rom_with(kPark);
+  subcycle::Machine m;
+  ASSERT_TRUE(m.build(rom.data(), rom.size()));
+  m.tape_line_in(true);
+  const std::vector<uint8_t> low(1764, 0);
+  m.feed_line_levels(low.data(), 1764, 44100);
+  ASSERT_TRUE(m.build(rom.data(), rom.size()));
+  program_crtc(m);
+  m.run_frame();
+  m.run_frame();
+  EXPECT_EQ(0u, m.line_in_pos().at);
+  EXPECT_EQ(0, m.line_in_pos().clock);
+}
+
 // Audio that comes in faster than the machine runs loses its oldest part.
 TEST(TapeMotor, ALineInBacklogKeepsTheNewestLevels) {
   const std::vector<uint8_t> rom = rom_with(kMotorOn);
