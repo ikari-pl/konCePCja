@@ -241,6 +241,28 @@ TEST(Asic, SpriteRamReadsBackFourBits) {
   EXPECT_EQ(asic_page_peek(&rig.asic, 0x2801), 0xA5);
 }
 
+// Before the sprite write mask, KCDV saved the upper nibble in the raw
+// register page even though the renderer used only four bits (beads-cb8y).
+TEST(Asic, SnapshotRestoresFourBitSpriteRam) {
+  AsicRig rig;
+  make_rig(rig);
+  std::vector<uint8_t> blob(rig.asic.state_size(rig.asic.self), 0xAB);
+  for (uint8_t version : {1, 2, 3, 4, 5}) {
+    SCOPED_TRACE(int{version});
+    blob[0] = version;
+    rig.asic.load(rig.asic.self, blob.data());
+    EXPECT_EQ(asic_page_peek(&rig.asic, 0), 0x0B);
+    EXPECT_EQ(asic_page_peek(&rig.asic, 0xFFF), 0x0B);
+    EXPECT_EQ(asic_page_peek(&rig.asic, 0x1000), 0xAB);
+    EXPECT_EQ(asic_vid_sprite_pixel(&rig.asic, 15, 15, 15), 0x0B);
+    // The video device re-latches horizontal scroll from the ASIC on
+    // the next scanline, so this copy needs the mask too (beads-f7ib).
+    uint8_t hs = 0;
+    asic_vid_scroll(&rig.asic, &hs, nullptr);
+    EXPECT_EQ(hs, 0x0B);
+  }
+}
+
 // The Arnold V spec's register map gives the raster line, split line, soft
 // scroll and sprite magnifications a power-on reset; the rest is undefined
 // there, and stays.

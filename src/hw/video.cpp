@@ -817,6 +817,7 @@ void video_load(void* self, const void* buf) {
   // render_cell_plus walks lc_n candidates into a 16-entry stack array and
   // indexes the palette with prev_pen and the sprite fields: keep all of
   // them inside their arrays.
+  v->hscroll &= 0x0F;  // the current line keeps its own latch until HSYNC
   v->lc_n = static_cast<int8_t>(std::clamp<int>(v->lc_n, 0, 16));
   for (int k = 0; k < 16; ++k) {
     v->lc_id[k] = static_cast<int8_t>(v->lc_id[k] & 0x0F);

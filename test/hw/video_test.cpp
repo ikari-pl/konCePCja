@@ -1186,6 +1186,38 @@ TEST(Video, PlusSpriteOriginAcrossSnapshotVersions) {
   }
 }
 
+// A mid-line load keeps the latched scroll until HSYNC. Find its byte
+// by comparing two real saves, independent of struct padding (beads-f7ib).
+TEST(Video, SnapshotRestoresFourBitHorizontalScroll) {
+  auto save = [](uint8_t scroll) {
+    PlusRig rig(scroll);
+    rig.run_to_frame(1);
+    std::vector<uint8_t> blob(rig.vdev.state_size(rig.vdev.self));
+    rig.vdev.save(rig.vdev.self, blob.data());
+    return blob;
+  };
+  auto const plain = save(0);
+  auto blob = save(13);
+  ASSERT_EQ(plain.size(), blob.size());
+  size_t offset = 0;
+  for (size_t i = 1; i < blob.size(); ++i) {
+    if (plain[i] == 0 && blob[i] == 13) {
+      ASSERT_EQ(offset, 0u);
+      offset = i;
+    }
+  }
+  ASSERT_NE(offset, 0u);
+  PlusRig rig(0);
+  for (uint8_t version : {1, 2, 3}) {
+    SCOPED_TRACE(int{version});
+    blob[0] = version;
+    blob[offset] = 0xFD;
+    rig.vdev.load(rig.vdev.self, blob.data());
+    rig.vdev.save(rig.vdev.self, blob.data());
+    EXPECT_EQ(blob[offset], 13);
+  }
+}
+
 // hscroll is latched at HSYNC fall: a &6804 write in the middle of a line
 // moves the scroll from the next line, and that line is drawn whole with the
 // old scroll (no strip of a stale carry mid-line).
