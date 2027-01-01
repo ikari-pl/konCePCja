@@ -3773,7 +3773,7 @@ std::string koncpc_config_write_path(const std::string& path) {
 }
 
 std::string koncpc_config_sidecar_file() {
-  const std::string cfg = getConfigurationFilename();
+  std::string cfg = getConfigurationFilename();
   std::string target = koncpc_config_save_target(cfg);
   if (target != cfg) {
     std::error_code ec;
