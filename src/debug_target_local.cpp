@@ -298,15 +298,23 @@ class ThreadedDebugTarget final : public LocalDebugTarget {
       if (!regs_editable()) return;
       // An IPC edit may have landed since the draw began. Copy only fields
       // actually edited by the UI and never overwrite breakpoint metadata.
-      auto apply = [&](auto field) {
+      for (auto const field : {
+               &t_z80regs::AF,
+               &t_z80regs::BC,
+               &t_z80regs::DE,
+               &t_z80regs::HL,
+               &t_z80regs::AFx,
+               &t_z80regs::BCx,
+               &t_z80regs::DEx,
+               &t_z80regs::HLx,
+               &t_z80regs::IX,
+               &t_z80regs::IY,
+               &t_z80regs::SP,
+               &t_z80regs::PC,
+           }) {
         if ((edits_.*field).w.l != (frame_.regs.*field).w.l)
           (z80.*field).w.l = (edits_.*field).w.l;
-      };
-      for (auto field :
-           {&t_z80regs::AF, &t_z80regs::BC, &t_z80regs::DE, &t_z80regs::HL,
-            &t_z80regs::AFx, &t_z80regs::BCx, &t_z80regs::DEx, &t_z80regs::HLx,
-            &t_z80regs::IX, &t_z80regs::IY, &t_z80regs::SP, &t_z80regs::PC})
-        apply(field);
+      }
       if (edits_.I != frame_.regs.I) z80.I = edits_.I;
       if (edits_.R != frame_.regs.R) z80.R = edits_.R;
       subcycle_bridge_regs_to_machine();

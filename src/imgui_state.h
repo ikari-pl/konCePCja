@@ -61,6 +61,8 @@ struct ImGuiUIState {
       visible.store(value);
       return *this;
     }
+    // Implicit load like std::atomic<bool>, including when passed to a UI host.
+    // NOLINTNEXTLINE(misc-explicit-constructor)
     operator bool() const { return visible.load(); }
   } show_devtools;
   bool show_vkeyboard = false;
