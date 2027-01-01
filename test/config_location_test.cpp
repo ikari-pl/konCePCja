@@ -675,6 +675,12 @@ TEST(ConfigLocation, WithoutTheShippedListNothingConfiguredIsMoved) {
   const auto migration = t.launch({{"snap_path", "../Resources/rom"}});
   EXPECT_TRUE(migration.pending());
   EXPECT_TRUE(migration.retry("snap_path"));
+  const auto rom = t.launch({}, {{"rom.rom_path", t.resources / "rom"}});
+  EXPECT_TRUE(rom.pending());
+  for (const auto* result : {&migration, &rom}) {
+    EXPECT_NE(std::string::npos, result->problem().find(kShippedFilesList));
+    EXPECT_EQ(std::string::npos, result->problem().find("cpc.rom"));
+  }
   t.expect_shipped_files_intact();
   EXPECT_FALSE(
       t.launch({{"cart_path", "../Resources/none"}}).retry("cart_path"));

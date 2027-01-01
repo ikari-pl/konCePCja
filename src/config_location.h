@@ -799,6 +799,13 @@ inline std::vector<UserFileMoves> migrate_bundle_settings(
     migration.record(report, key, source);
     reports.push_back(std::move(report));
   }
+  // With no manifest even a ROM supplied by the app looks unlisted.
+  // Never advise moving an unidentified file out of the installation.
+  const auto unknown_files = [&] {
+    return (contents / kShippedFilesList).string() +
+           ": missing or incomplete. Back up your files before reinstalling "
+           "the app";
+  };
   // Looked at again now: the moves above may have taken the user's files out
   // of it (the old snap/ and disk/ below a location that is Resources).
   for (auto it = mixed; it != settings.end(); ++it) {
@@ -809,11 +816,10 @@ inline std::vector<UserFileMoves> migrate_bundle_settings(
     }
     UserFileMoves report;
     report.failed.push_back(
-        file.string() +
-        (shipped.known() ? ": among the app's own files, move yours to "
-                         : ": this app has no list of its own files, move "
-                           "yours to ") +
-        it->destination.string());
+        shipped.known()
+            ? file.string() + ": among the app's own files, move yours to " +
+                  it->destination.string()
+            : unknown_files());
     migration.record(report, it->key, it->source);
     reports.push_back(std::move(report));
   }
@@ -828,8 +834,10 @@ inline std::vector<UserFileMoves> migrate_bundle_settings(
         BundleSource::Skip)
       continue;
     UserFileMoves report;
-    report.failed.push_back(file.string() +
-                            ": move outside the app and check " + setting.name);
+    report.failed.push_back(
+        shipped.known()
+            ? file.string() + ": move outside the app and check " + setting.name
+            : unknown_files());
     migration.record(report, {}, source);
     reports.push_back(std::move(report));
   }
