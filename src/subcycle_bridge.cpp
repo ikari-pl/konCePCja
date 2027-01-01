@@ -1315,7 +1315,7 @@ void sync_peripheral_flags(Bridge& b) {
   {
     constexpr int kCharW = subcycle::kFbWidth / 48;
     constexpr int kActiveLeftChars = 4;
-    constexpr int kTopBorderLines = (subcycle::kFbHeight - 25 * 8) / 2;
+    constexpr int kTopBorderLines = (subcycle::kFbHeight - (25 * 8)) / 2;
     constexpr int kFrameLines = 312;
     int col = (static_cast<int>(CPC.phazer_x) / kCharW) - kActiveLeftChars;
     col = std::max(col, 0);
