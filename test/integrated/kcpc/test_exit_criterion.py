@@ -51,14 +51,37 @@ IO_TIMEOUT_S = 10.0
 INTERRUPT_VECTOR = 0x0038   # RST &38: the firmware's 300 Hz interrupt entry
 
 
+def guard_core(cmd: List[str]) -> int:
+    """Own the core until it exits or the test's end of the pipe closes.
+
+    A timer in the test cannot clean up after a killed test process, and
+    a paused core never checks -E at frame end (beads-w8gk).
+    Only the test holds the write end. stdout and stderr go straight to it.
+    """
+    with tempfile.TemporaryDirectory(prefix='koncpc-exit-') as tmp:
+        cfg = Path(tmp) / 'koncepcja.cfg'
+        shutil.copyfile(ROOT / 'koncepcja.cfg.example', cfg)
+        with subprocess.Popen([cmd[0], '-c', str(cfg), *cmd[1:]],
+                              stdin=subprocess.DEVNULL) as core:
+            def watch_parent():
+                try:
+                    os.read(0, 1)
+                finally:
+                    core.kill()
+
+            try:
+                threading.Thread(target=watch_parent, daemon=True).start()
+                return core.wait()
+            finally:
+                if core.poll() is None:
+                    core.kill()
+
+
 class Core:
     """One core and the ports its startup manifest printed."""
 
     def __init__(self, exe: Path, mode: str,
                  extra_args: Optional[List[str]] = None):
-        self.tmpdir = tempfile.mkdtemp(prefix='koncpc-exit-')
-        cfg = Path(self.tmpdir) / 'koncepcja.cfg'
-        shutil.copyfile(ROOT / 'koncepcja.cfg.example', cfg)
         env = os.environ.copy()
         env['KONCPC_NO_DIALOGS'] = '1'
         env['KONCPC_TEST_WINDOW'] = '1'
@@ -68,21 +91,28 @@ class Core:
         elif mode == 'gui':
             env['SDL_VIDEODRIVER'] = 'dummy'
             env['SDL_AUDIODRIVER'] = 'dummy'
-        cmd += ['-c', str(cfg)] + (extra_args or [])
-        self.proc = subprocess.Popen(cmd, cwd=ROOT, env=env,
-                                     stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, text=True)
-        self.watchdog = threading.Timer(WATCHDOG_S, self.proc.kill)
+        cmd += extra_args or []
+        # Keep the guard out of the test's process group on POSIX. Even if
+        # the whole group is interrupted, it can still reap its own child.
+        self.proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), '--guard-core', *cmd],
+            cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, start_new_session=os.name == 'posix')
+        self.watchdog = threading.Timer(WATCHDOG_S, self.proc.stdin.close)
         self.watchdog.daemon = True
-        self.watchdog.start()
         self.stderr_lines: List[str] = []
-        threading.Thread(target=self._drain, args=(self.proc.stderr,
-                                                   self.stderr_lines),
-                         daemon=True).start()
-        self.ports = self._read_manifest()
-        # The rest of stdout, so the core never blocks on a full pipe.
-        threading.Thread(target=self._drain, args=(self.proc.stdout, []),
-                         daemon=True).start()
+        try:
+            self.watchdog.start()
+            threading.Thread(target=self._drain, args=(self.proc.stderr,
+                                                       self.stderr_lines),
+                             daemon=True).start()
+            self.ports = self._read_manifest()
+            # Drain the remaining output so the core never blocks on a write.
+            threading.Thread(target=self._drain, args=(self.proc.stdout, []),
+                             daemon=True).start()
+        except BaseException:
+            self.stop()
+            raise
 
     @staticmethod
     def _drain(stream, sink: List[str]) -> None:
@@ -143,11 +173,9 @@ class Core:
         return code
 
     def stop(self) -> None:
-        if self.proc.poll() is None:
-            self.proc.kill()
-            self.proc.wait()
         self.watchdog.cancel()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.proc.stdin.close()
+        self.proc.wait()
 
 
 def run_event(c: KcpcClient, who: str) -> kc.Event:
@@ -168,6 +196,29 @@ def expect(c: KcpcClient, who: str, opcode: int,
     if reason is not None:
         assert event.reason == reason, f'{who}: reason {event.reason}: {event}'
     return event
+
+
+def check_parent_exit(exe: Path, mode: str) -> None:
+    """Closing the pipe has the same effect as losing the test process."""
+    core = Core(exe, mode)
+    try:
+        # Even a paused core must release an established connection.
+        with socket.create_connection(('127.0.0.1', core.ports['ipc']),
+                                      timeout=IO_TIMEOUT_S) as sock:
+            sock.sendall(b'pause\n')
+            with sock.makefile('rb') as reply:
+                paused = reply.readline()
+                assert paused.startswith(b'OK'), paused
+                core.proc.stdin.close()
+                try:
+                    trailing = reply.read(1)
+                    assert not trailing, 'unexpected data after pause'
+                except ConnectionResetError:
+                    pass
+        code = core.proc.wait(timeout=IO_TIMEOUT_S)
+        assert code != 0, 'expected a killed core'
+    finally:
+        core.stop()
 
 
 def exit_criterion(exe: Path, mode: str) -> str:
@@ -248,6 +299,8 @@ def exit_criterion(exe: Path, mode: str) -> str:
 
 def main() -> int:
     argv = sys.argv[1:]
+    if argv[:1] == ['--guard-core']:
+        return guard_core(argv[1:])
     mode = 'headless'
     repeat = 1
     if '--repeat' in argv:
@@ -270,6 +323,7 @@ def main() -> int:
         return 1
 
     print(f'KCPC exit criterion against {exe} ({mode})')
+    check_parent_exit(exe, mode)
     failed = 0
     for run in range(1, repeat + 1):
         begin = time.monotonic()
