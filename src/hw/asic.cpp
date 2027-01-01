@@ -867,6 +867,10 @@ void asic_load(void* self, const void* buf) {
   if (a->dma_cur == 3 && a->dma_phase > DMA_START)
     a->dma_phase = DMA_IDLE;  // phases after DMA_START index dma_cur
   if (a->classic_pen > 16) a->classic_pen = 0;
+  // Older saves kept whole bytes in the CPU-visible sprite RAM mirror.
+  // Match a register write here and when video latches the next line.
+  for (int i = 0; i < 0x1000; ++i) a->page[i] &= 0x0F;
+  a->hscroll &= 0x0F;
   // Sprite pixels are 4-bit palette indices (16 + pixel) and magnifications
   // are 0/1/2/4, exactly as the register-page writes decode them.
   for (auto& sprite : a->sprite_px)
