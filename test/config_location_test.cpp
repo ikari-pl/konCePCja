@@ -15,6 +15,8 @@
 #include <unistd.h>
 #endif
 
+#include "config_test_tree.h"
+
 namespace {
 
 std::string source_dir() {
@@ -310,38 +312,8 @@ TEST(ConfigLocation, MigrationListsTheOldFolders) {
 
 // ── move_user_files() on a real tree ──────────────────────────────────────
 
-namespace {
-
 namespace fs = std::filesystem;
-
-struct TempTree {
-  fs::path root;
-  TempTree() {
-    root =
-        fs::temp_directory_path() /
-        ("koncpc-move-" +
-         std::to_string(::testing::UnitTest::GetInstance()->random_seed()) +
-         "-" + ::testing::UnitTest::GetInstance()->current_test_info()->name());
-    fs::remove_all(root);
-    fs::create_directories(root);
-  }
-  ~TempTree() {
-    std::error_code ec;
-    fs::permissions(root / "ro", fs::perms::owner_all, fs::perm_options::add,
-                    ec);
-    fs::remove_all(root, ec);
-  }
-  void write(const fs::path& p, const std::string& text) const {
-    fs::create_directories((root / p).parent_path());
-    std::ofstream(root / p, std::ios::binary) << text;
-  }
-  std::string read(const fs::path& p) const {
-    std::ifstream f(root / p, std::ios::binary);
-    return std::string(std::istreambuf_iterator<char>(f), {});
-  }
-};
-
-}  // namespace
+using config_test::TempTree;
 
 TEST(ConfigLocation, CustomDirectoriesMigrateWithoutTouchingTheBundlePayload) {
   TempTree tree;
@@ -350,17 +322,20 @@ TEST(ConfigLocation, CustomDirectoriesMigrateWithoutTouchingTheBundlePayload) {
   const auto user = tree.root / "user";
   tree.write(resources / "mysnaps/nested/game.sna", "snapshot");
   tree.write(macos / "custom.dat", "printer");
-  tree.write(resources / "rom/cpc.rom", "shipped");
-  tree.write(macos / "koncepcja", "executable");
+  tree.ship(resources.parent_path(),
+            {"Resources/rom/cpc.rom", "MacOS/koncepcja"});
+  const ShippedFiles shipped(resources.parent_path());
   for (const auto& source :
-       {resources, macos, resources / "rom", resources / "rom/cpc.rom",
-        macos / "koncepcja", tree.root}) {
-    EXPECT_EQ(BundleSource::Skip, bundle_user_source(source, resources))
+       {resources / "rom", resources / "rom/cpc.rom", macos / "koncepcja",
+        resources / "missing", tree.root}) {
+    EXPECT_EQ(BundleSource::Skip,
+              bundle_user_source(source, resources, shipped))
         << source;
   }
   UserFileMoves report;
   for (const auto& source : {resources / "mysnaps", macos / "custom.dat"}) {
-    ASSERT_EQ(BundleSource::Move, bundle_user_source(source, resources));
+    ASSERT_EQ(BundleSource::Move,
+              bundle_user_source(source, resources, shipped));
     const auto target = config_relocate_out_of_bundle(
         "file", source == macos / "custom.dat" ? "printer_file" : "snap_path",
         source.string(), resources.string(), user.string(), macos);
@@ -371,8 +346,9 @@ TEST(ConfigLocation, CustomDirectoriesMigrateWithoutTouchingTheBundlePayload) {
   EXPECT_EQ("printer", tree.read(user / "custom.dat"));
 #ifndef _WIN32
   fs::create_directory_symlink(resources / "rom", resources / "alias");
-  EXPECT_EQ(BundleSource::Pending,
-            bundle_user_source(resources / "alias/cpc.rom", resources));
+  EXPECT_EQ(
+      BundleSource::Pending,
+      bundle_user_source(resources / "alias/cpc.rom", resources, shipped));
 #endif
 }
 
@@ -381,6 +357,7 @@ TEST(ConfigLocation, NestedMacOSSettingsAgreeInEitherOrder) {
   const auto contents = t.root / "Test.app/Contents";
   const auto resources = contents / "Resources";
   const auto cwd = contents / "MacOS";
+  t.ship(contents, {"MacOS/koncepcja"});
   for (bool parent_first : {true, false}) {
     const auto user = t.root / (parent_first ? "first" : "last");
     t.write(cwd / "foo/bar/game.cpr", "cart");
@@ -409,6 +386,7 @@ TEST(ConfigLocation, PendingParentProtectsNestedTargetsInEitherOrder) {
     const auto resources = t.root / "Contents/Resources";
     const auto user = t.root / "user";
     const auto foo = resources / "foo";
+    t.ship(resources.parent_path(), {"MacOS/koncepcja"});
     t.write(foo / "bar/game.cpr", "cart");
     fs::create_directory_symlink("bar", foo / "alias");
     t.write(resources / "foobar/file", "other");
@@ -457,6 +435,7 @@ TEST(ConfigLocation, LinkedSourceProtectsSeparateTargetsAcrossConfigs) {
     TempTree t;
     const auto resources = t.root / "Contents/Resources";
     const auto user = t.root / "user";
+    t.ship(resources.parent_path(), {"MacOS/koncepcja"});
     t.write(resources / target / "game.dsk", "game");
     fs::create_directory_symlink(target, resources / "alias");
     const BundleSettingMove disk{resources / target, user / target, "dsk_path"};
@@ -528,6 +507,7 @@ TEST(ConfigLocation, NestedSettingsNeverMoveThroughALinkedDestination) {
   const auto contents = t.root / "Test.app/Contents";
   const auto src = contents / "MacOS/foo/bar";
   const auto user = t.root / "user";
+  t.ship(contents, {"MacOS/koncepcja"});
   t.write(src / "cart.cpr", "mine");
   fs::create_directories(user);
   fs::create_directories(t.root / "other");
@@ -536,6 +516,9 @@ TEST(ConfigLocation, NestedSettingsNeverMoveThroughALinkedDestination) {
   migrate_bundle_settings({{src, user / "foo/bar/", "cart_path"}},
                           contents / "Resources", user, migration);
   EXPECT_TRUE(migration.pending());
+  EXPECT_NE(std::string::npos,
+            migration.problem().find("linked or inaccessible destination"))
+      << migration.problem();
   EXPECT_TRUE(migration.retry("cart_path"));
   EXPECT_EQ("mine", t.read(src / "cart.cpr"));
   EXPECT_TRUE(fs::is_empty(t.root / "other"));

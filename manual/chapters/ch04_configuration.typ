@@ -55,11 +55,25 @@ everything konCePCja writes for you goes to
 `~/Library/Application Support/konCePCja/konCePCja/`: snapshots and save
 states in `snap/`, screenshots in `screenshots/`, the printer output in
 `printer.dat`, and `disk/`, `tape/` and `cart/` as the folders the file
-dialogs open in. A path setting that points inside the bundle is moved there
-when the configuration is read, and the first launch of a version that does
-this moves any files an earlier version left in the bundle (and its
-`imgui.ini` and `layouts/`, which go next to the profile configuration). If
-a folder cannot be written, screenshots and snapshots go to that same
+dialogs open in. On startup, konCePCja redirects these paths to your user
+folder if they point inside the bundle. It also moves files that earlier
+versions left there. The window settings in `imgui.ini` and `layouts/` go
+next to your profile configuration. Files
+of yours that lie among the app's own, for example snapshots directly in its
+`rom/` folder, are not moved, and neither is a folder that another setting
+still uses, such as a ROM slot. Updates stay off until you move those files
+outside the app, adjust the settings and restart. At startup, konCePCja
+also disables updates if serial output, an IDE image or the M4 SD folder
+points inside the app, even if the destination is empty. Always choose
+locations outside the app, including when changing settings during a session.
+
+To use your own M4 ROM on a Mac, copy the app's
+`Contents/Resources/resources` folder to a location outside the app. Set
+`resources_path` in `[system]` to the full path of that copy. Inside the copy,
+create a `roms` folder and put `M4ROM.BIN` or `m4board.rom` there. Leave
+`rom_path` at its default so updates still supply your system ROMs.
+
+If a folder cannot be written, screenshots and snapshots go to that same
 `Application Support` folder. A path value may start with `~/`, which is your
 home folder.
 

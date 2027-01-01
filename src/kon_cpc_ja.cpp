@@ -4108,6 +4108,11 @@ std::string recent_key(const RecentList& list, int i) {
   snprintf(key, sizeof(key), "%s_%02d", list.key, i);
   return key;
 }
+
+// The [rom] key of a ROM slot: "slot07".
+std::string rom_slot_key(int slot) {
+  return (slot < 10 ? "slot0" : "slot") + std::to_string(slot);
+}
 }  // namespace
 
 void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
@@ -4139,9 +4144,8 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
                                                       bundle, user_dir, cwd);
     if (moved != value) {
       // Inspect these paths together with the legacy 6.10 folders.
-      auto source = (cwd / value).lexically_normal();
-      if (!source.has_filename()) source = source.parent_path();
-      bundle_moves.push_back({source, moved, key});
+      bundle_moves.push_back(
+          {bundle_disk_path(value, bundle, cwd), moved, key});
       LOG_INFO(section << "." << key << ": '" << value
                        << "' is inside the app bundle; using '" << moved
                        << "'");
@@ -4193,9 +4197,30 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
       bundle.empty()
           ? std::string()
           : std::filesystem::path(profile_config_path()).parent_path().string();
+  // What stays where it is: nothing these name may be moved away.
+  std::vector<BundleSettingInPlace> in_place;
+  if (!bundle.empty()) {
+    const auto stays = [&](const std::string& name,
+                           const std::filesystem::path& dir,
+                           const std::string& value) {
+      if (!value.empty()) in_place.push_back({name, cwd / dir / value});
+    };
+    stays("system.resources_path", {}, CPC.resources_path);
+    stays("rom.rom_path", {}, CPC.rom_path);
+    stays("rom.rom_mf2", CPC.rom_path, CPC.rom_mf2);
+    for (int slot = 0; slot < MAX_ROM_SLOTS; slot++) {
+      const std::string key = rom_slot_key(slot);
+      stays("rom." + key, CPC.rom_path, conf.getStringValue("rom", key, ""));
+    }
+    for (const char* key : {"ide_master", "ide_slave", "m4_sd_path",
+                            "serial_input_file", "serial_output_file"}) {
+      stays(std::string("peripheral.") + key, {},
+            conf.getStringValue("peripheral", key, ""));
+    }
+  }
   for (const auto& report :
        migrate_bundle_settings(std::move(bundle_moves), bundle, user_dir,
-                               g_bundle_migration, profile_dir)) {
+                               g_bundle_migration, profile_dir, in_place)) {
     log_bundle_moves(report);
   }
   CPC.current_snap_path = CPC.snap_path;
@@ -4396,9 +4421,8 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
 
   for (int iRomNum = 0; iRomNum < MAX_ROM_SLOTS;
        iRomNum++) {  // loop for ROMs 0-31
-    char chRomId[14];
-    snprintf(chRomId, sizeof(chRomId), "slot%02d", iRomNum);  // build ROM ID
-    CPC.rom_file[iRomNum] = conf.getStringValue("rom", chRomId, "");
+    CPC.rom_file[iRomNum] =
+        conf.getStringValue("rom", rom_slot_key(iRomNum), "");
   }
 
   // Load MRU (recent files) lists
@@ -6838,8 +6862,7 @@ void start_updater() {
       bundle_user_data_dir());
   if (g_bundle_migration.pending()) {
     std::string const message =
-        "Updates disabled. Move the remaining files out of the app bundle "
-        "and restart. First problem: " +
+        "Updates disabled. Resolve this issue and restart. " +
         g_bundle_migration.problem();
     LOG_ERROR(message);
     if (!g_headless) ui_host().toast(UiToastLevel::Error, message);

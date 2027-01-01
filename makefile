@@ -1029,6 +1029,11 @@ ifeq ($(HAVE_SPARKLE),1)
 	plutil -replace SUPublicEDKey -string "$(SPARKLE_PUBLIC_KEY)" $(BUNDLE_DIR)/Contents/Info.plist
 	plutil -replace SUScheduledCheckInterval -integer 604800 $(BUNDLE_DIR)/Contents/Info.plist
 endif
+	# What the bundle ships, so that a user's own file in it can be told apart
+	# (config_location.h). Every other file must be in place by now.
+	# find runs outside the pipeline, whose exit status would hide its failure.
+	cd $(BUNDLE_DIR)/Contents && touch Resources/shipped-files.txt && \
+	  files=$$(find . ! -type d) && printf '%s\n' "$$files" | sed 's,^\./,,' | LC_ALL=C sort > Resources/shipped-files.txt
 	# Sign inside out, without --deep (Developer ID if the keychain has one,
 	# otherwise ad-hoc).
 	tools/macos_sign_bundle.sh $(BUNDLE_DIR)
