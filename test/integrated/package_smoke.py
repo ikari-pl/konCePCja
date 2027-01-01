@@ -37,9 +37,11 @@ Standard library only: the runners' own Python runs it.
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 EXPECTED = b"Hello, world!\r\n"
 BOOT_TIMEOUT_S = 180
@@ -122,6 +124,42 @@ def run_basic(label, exe, extra, work, env, root, profile=None):
     print(f"{label}: the CPC booted and printed 'Hello, world!'")
 
 
+def check_shared_folder(exe, root, profile, work, env):
+    """A disc folder used by an IDE image must survive autosave and restart."""
+    # Only alter a disposable copy, even when run against an installed app.
+    app = Path(work) / "Migration.app"
+    shutil.copytree(root, app, symlinks=True)
+    binary = app / Path(exe).relative_to(root)
+    folder = app / "Contents" / "Resources" / "rom" / "mine"
+    folder.mkdir()
+    image = folder / "work.img"
+    contents = b"X" * 512
+    image.write_bytes(contents)
+    cfg = Path(profile)
+    text = cfg.read_text(encoding="utf-8")
+    settings = {
+        "dsk_path": "../Resources/rom/mine",
+        "ide_master": "../Resources/rom/mine/work.img",
+    }
+    for key, value in settings.items():
+        text, count = re.subn(rf"^{key}=.*$", f"{key}={value}", text, flags=re.M)
+        if count != 1:
+            fail(f"expected one {key} in {profile}")
+    cfg.write_text(text, encoding="utf-8")
+    for label in ("shared folder", "shared folder after restart"):
+        code, out = run(str(binary), ["-E", "5f"], work, env, BOOT_TIMEOUT_S)
+        if code or "Updates disabled" not in out or "ide_master" not in out:
+            fail(f"{label}: expected the IDE image to block updates", out)
+        check_config(label, out, str(app), profile)
+        if not image.is_file() or image.read_bytes() != contents:
+            fail(f"{label}: lost the configured IDE image", out)
+        saved = cfg.read_text(encoding="utf-8").splitlines()
+        for key, value in settings.items():
+            if f"{key}={value}" not in saved:
+                fail(f"{label}: lost {key} on save", out)
+    print("Shared folder and IDE image survived both launches")
+
+
 def main():
     if len(sys.argv) != 4:
         print(__doc__, file=sys.stderr)
@@ -186,6 +224,8 @@ def main():
             if not os.path.isfile(profile):
                 fail(f"GUI exit did not create {profile}")
             run_basic("second GUI boot", exe, [], work, env, root, profile)
+            if sys.platform == "darwin" and root.endswith(".app"):
+                check_shared_folder(exe, root, profile, work, env)
 
     print(f"PASS: {exe}")
 

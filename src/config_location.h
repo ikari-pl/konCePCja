@@ -778,28 +778,25 @@ inline std::vector<UserFileMoves> migrate_bundle_settings(
   const auto needs = [&](const BundleSettingMove& setting) {
     return bundle_user_source(setting.source, resources, shipped);
   };
-  settings.erase(std::remove_if(settings.begin(), settings.end(),
-                                [&](const BundleSettingMove& setting) {
-                                  return needs(setting) == BundleSource::Skip;
-                                }),
-                 settings.end());
-  // Legacy entries have no INI key. They include the profile sidecars.
-  std::vector<BundleSettingMove> moves;
-  for (const auto& [from, to] :
-       bundle_user_file_moves(resources.string(), user.string(), profile_dir)) {
-    std::error_code ec;
-    bundle_path_status(contents, fs::path(from).lexically_relative(contents),
-                       ec);
-    if (ec != std::errc::no_such_file_or_directory)
-      moves.push_back({from, to, {}});
-  }
   // Parents move before children, so a failed copy cannot be bypassed
   // by a second setting for a subdirectory.
   std::sort(settings.begin(), settings.end(),
             [](const BundleSettingMove& a, const BundleSettingMove& b) {
               return a.source < b.source;
             });
-  for (const auto& move : moves) sources.insert(move.source);
+  // Legacy entries have no INI key. Put them first so that the profile
+  // sidecars go to the profile even when an enclosing folder also moves.
+  // All entries need the same check against the shipped-file list.
+  std::vector<BundleSettingMove> legacy;
+  for (const auto& [from, to] :
+       bundle_user_file_moves(resources.string(), user.string(), profile_dir))
+    legacy.push_back({from, to, {}});
+  settings.insert(settings.begin(), legacy.begin(), legacy.end());
+  settings.erase(std::remove_if(settings.begin(), settings.end(),
+                                [&](const BundleSettingMove& setting) {
+                                  return needs(setting) == BundleSource::Skip;
+                                }),
+                 settings.end());
   for (const auto& setting : settings) sources.insert(setting.source);
   for (const auto& source : sources)
     inspect_bundle_source(contents, source, inspection, &shipped);
@@ -816,9 +813,8 @@ inline std::vector<UserFileMoves> migrate_bundle_settings(
       settings.begin(), settings.end(), [&](const BundleSettingMove& setting) {
         return needs(setting) == BundleSource::Move;
       });
-  moves.insert(moves.end(), settings.begin(), mixed);
-
-  for (auto& [source, destination, key] : moves) {
+  for (auto it = settings.begin(); it != mixed; ++it) {
+    auto& [source, destination, key] = *it;
     if (migration.defer_if_pending(source, key)) continue;
     destination = bundle_strip_slash(destination);
     const auto root = key.empty() ? destination.parent_path() : user;
