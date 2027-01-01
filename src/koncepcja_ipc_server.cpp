@@ -716,9 +716,6 @@ IpcConfigMachine ipc_config_machine() {
   m.m4_rom_slot = g_m4board.rom_slot;
   m.stereo_width = CPC.snd_stereo_width;
   m.channel_b = CPC.snd_channel_b;
-  std::string const sd_path = g_m4board.sd_root_path;
-  m.m4_sd_path_len = std::min(sd_path.size(), m.m4_sd_path.size());
-  std::memcpy(m.m4_sd_path.data(), sd_path.data(), m.m4_sd_path_len);
   return m;
 }
 
@@ -771,7 +768,7 @@ IpcConfigStatus ipc_config_get(const std::string& key,
     return IpcConfigStatus::Ok;
   }
   if (key == "m4_sd_path") {
-    out.value.assign(machine.m4_sd_path.data(), machine.m4_sd_path_len);
+    out.value = g_m4board.sd_root_path.get().substr(0, 1024);
     return IpcConfigStatus::Ok;
   }
   if (key == "m4_rom_slot") {
