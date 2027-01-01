@@ -182,7 +182,11 @@ bool tape_line_in_start(int channel) {
     LOG_ERROR("tape line-in: no recording device: " << SDL_GetError());
     return false;
   }
-  SDL_ResumeAudioStreamDevice(g_stream);
+  if (!SDL_ResumeAudioStreamDevice(g_stream)) {
+    LOG_ERROR("tape line-in: cannot start recording: " << SDL_GetError());
+    tape_line_in_stop();
+    return false;
+  }
   g_channel = channel;
   g_schmitt = Schmitt{};
   LOG_INFO("tape line-in: recording (channel " << (channel == 0   ? "left"

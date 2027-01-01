@@ -174,8 +174,14 @@ TEST(TapeMotor, LineInStartsFreshWhenTheStreamChanges) {
   EXPECT_EQ(0, m.line_in_pos().clock);
 
   m.feed_line_levels(high.data(), 2048, 44100);
+  m.run_frame();
+  ASSERT_TRUE(m.tape_read_level());
   m.tape_line_in(false);
   m.run_frame();
+  EXPECT_FALSE(m.tape_read_level());
+  TapeRegs deck{};
+  tape_peek(m.tape(), &deck);
+  EXPECT_EQ(0, deck.level);
   EXPECT_EQ(0u, m.line_in_pos().at);
   EXPECT_EQ(0, m.line_in_pos().clock);
 }

@@ -279,6 +279,18 @@ TEST(Tape, MotorGatesPlaybackAndLineInFollowsHostLevel) {
   in.tape.motor = false;
   dev.tick(dev.self, &in, &out);
   EXPECT_FALSE(out.tape.rdata) << "a real deck wired to the DIN goes quiet";
+
+  // The live signal must not overwrite the CDT's own half-pulse.
+  in.tape.motor = true;
+  tape_line_level(&dev, !before.level);
+  dev.tick(dev.self, &in, &out);
+  tape_peek(&dev, &after);
+  EXPECT_NE(before.level, after.level);
+  tape_line_mode(&dev, 0);
+  dev.tick(dev.self, &in, &out);
+  tape_peek(&dev, &after);
+  EXPECT_EQ(before.level, after.level);
+  EXPECT_EQ(before.level != 0, out.tape.rdata);
 }
 
 TEST(Tape, DirectRecordingBlockDrivesLevelsSampleExact) {

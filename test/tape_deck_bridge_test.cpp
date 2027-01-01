@@ -228,6 +228,22 @@ TEST_F(TapeDeckBridgeTest, ASpeedChangeStopsTheLineInInThePump) {
   SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
+TEST(BridgeStop, ClosesTheRecordingStreamBeforeARebuild) {
+  if (SDL_WasInit(SDL_INIT_AUDIO) != 0) GTEST_SKIP() << "audio is up";
+  TestBridgeRom rom(kMotorOn);
+  ASSERT_TRUE(rom.started());
+  SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE);
+  const bool up = SDL_InitSubSystem(SDL_INIT_AUDIO);
+  SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
+  if (!up) GTEST_SKIP() << SDL_GetError();
+  EXPECT_TRUE(tape_line_in_start(0));
+  subcycle_bridge_machine()->tape_line_in(true);
+  rom.stop();
+  EXPECT_FALSE(tape_line_in_active());
+  tape_line_audio_shutdown();
+  SDL_QuitSubSystem(SDL_INIT_AUDIO);
+}
+
 // The next machine starts with both motors off and never reports them stopping,
 // so the noises of the one taken down must end with it.
 TEST(BridgeStop, SilencesTheDriveAndTheTape) {
