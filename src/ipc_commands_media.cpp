@@ -277,7 +277,8 @@ std::string cmd_tape(const Words& parts, const std::string& /*line*/) {
       CpcPauseLease lease;
       if (!lease.idle()) return z80_not_idle(lease);
       bool const started = tape_line_in_start(ch);
-      if (started) mach->tape_line_in(true);
+      // Opening a new input closes the old stream even if the open fails.
+      mach->tape_line_in(started);
       lease.restore_run_state();
       return started ? "OK\n" : "ERR 503 no-recording-device\n";
     }
