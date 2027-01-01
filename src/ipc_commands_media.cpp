@@ -269,6 +269,7 @@ std::string cmd_tape(const Words& parts, const std::string& /*line*/) {
       return "OK\n";
     }
     if (parts[2] == "on") {
+      if (!tape_line_in_speed_ok()) return "ERR 409 speed-not-real-time\n";
       int ch = 0;
       if (parts.size() >= 4)
         // NOLINTNEXTLINE(readability-avoid-nested-conditional-operator)
@@ -566,7 +567,10 @@ void register_media_commands() {
       "play/stop drive the PLAY button (the firmware owns the motor relay). "
       "status reports deck state (sub-cycle engine adds block/pos/level). "
       "linein routes the microphone through the host Schmitt stage into the "
-      "deck; 'tape lineout on [left|right] [rdata|wdata]' renders the deck "
+      "deck. A cassette plays in real time: ERR 409 speed-not-real-time "
+      "while the machine is held to a system.speed other than 4, and a change "
+      "to one stops it. 'tape lineout on [left|right] [rdata|wdata]' renders "
+      "the deck "
       "(or the CPC's SAVE) + the 19 kHz motor-REMOTE carrier to the jack — "
       "opt-in, soft-ramped, auto-disarmed on device change (sub-cycle only).",
       cmd_tape);

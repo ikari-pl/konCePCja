@@ -111,6 +111,8 @@ Aim with the mouse pointer over the display; the trigger maps to a fire button.
 
 == Drive and tape sounds
 
-#idx("drive sounds")For atmosphere, konCePCja can mix in procedurally generated
-floppy-drive motor hum and head-seek clicks, and tape loading hiss, alongside the
-emulated audio.
+#idx("drive sounds")In *Settings ▸ Audio*, turn on *Disk Drive Sounds* to hear
+the motor hum and the clicks as the head moves. *Disk volume* adjusts both.
+Turn on *Tape Sounds* for the hiss of a running cassette and adjust it with
+*Tape hiss volume*. Drag either slider to zero to mute that effect.
+To change the sound of the tape data itself, right-click the tape waveform.

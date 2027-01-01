@@ -134,10 +134,17 @@ kcpc::GateHost gate_host() {
 kcpc::Gate g_gate{gate_host()};
 kcpc::Server g_kcpc_server;
 
-// How long a change waits for a frame boundary. A paced frame is 20 ms; this
-// is that and room for a late wake-up. A runner that turns out no frame in
-// that time does not hold the change up any longer.
-constexpr int kBoundaryWaitMs = 50;
+// How long a change waits for a frame boundary. A paced frame is 20 ms at real
+// time; this is that and room for a late wake-up. A runner that turns out no
+// frame in that time does not hold the change up any longer. At a [system]
+// speed below real time the frames are further apart.
+int boundary_wait_ms() {
+  constexpr int kWakeUpMs = 30;
+  constexpr int kRealTime = DEF_SPEED_SETTING;
+  int const speed =
+      std::min(static_cast<int>(subcycle_bridge_speed()), kRealTime);
+  return kWakeUpMs + (20 * kRealTime / speed);
+}
 
 // Every change under a lease pauses the machine between two frames, and reads
 // of a running machine are taken at a frame boundary. A client that sends its
@@ -152,7 +159,7 @@ void let_waiting_reads_in() {
   if (cpc_in_frame_turn() || g_gate.waiting() == 0) return;
   std::uint64_t const frame = g_gate.frame();
   auto const deadline = std::chrono::steady_clock::now() +
-                        std::chrono::milliseconds(kBoundaryWaitMs);
+                        std::chrono::milliseconds(boundary_wait_ms());
   while (g_gate.waiting() != 0 && g_gate.frame() == frame &&
          !g_emu_paused.load(std::memory_order_acquire) &&
          std::chrono::steady_clock::now() < deadline) {
@@ -202,7 +209,7 @@ Status written(std::size_t cost, std::size_t writes, Change&& change) {
   if (!cpc_in_frame_turn() && (g_gate.reading() || !subcycle_bridge_paced())) {
     Status status = Status::kInternal;
     if (g_gate.at_boundary(
-            cost, kBoundaryWaitMs,
+            cost, boundary_wait_ms(),
             [&](const kcpc::Stamp& stamp) { status = change(stamp); })) {
       g_writes_at_boundary.fetch_add(writes, std::memory_order_relaxed);
       return status;

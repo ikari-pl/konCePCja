@@ -89,6 +89,26 @@ inline bool frameskip_should_skip(bool prev_complete, bool limit,
          consecutive_skips < kMaxConsecutiveSkips;
 }
 
+// Which frames of a machine that runs faster than real time are converted for
+// the window: 60 a second. The next one is due a sixtieth after the last was
+// due, not after it came, or a machine at 62 frames a second would show every
+// second frame.
+class BlitThrottle {
+ public:
+  // A frame is about to run at `now` (`freq` ticks a second). `every_frame`: at
+  // real time or below, where each one is converted.
+  bool due(uint64_t now, uint64_t freq, bool every_frame) {
+    uint64_t const period = freq / 60;
+    if (!every_frame && now - last_ < period) return false;
+    bool const on_grid = !every_frame && now - last_ < 2 * period;
+    last_ = on_grid ? last_ + period : now;
+    return true;
+  }
+
+ private:
+  uint64_t last_ = 0;
+};
+
 // The stop half of emu_run_frame: classify an EC_BREAKPOINT exit from
 // z80.breakpoint_reached / watchpoint_reached / step_in. Exposed for tests.
 EmuFrameResult emu_handle_stop();

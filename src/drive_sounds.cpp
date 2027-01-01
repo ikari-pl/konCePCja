@@ -113,10 +113,20 @@ void generate_tape_samples(std::vector<int16_t>& out,
 }  // namespace
 
 void drive_sounds_reset_tuning() {
-  DriveSounds const shipped;
-  g_drive_sounds.params = shipped.params;
-  g_drive_sounds.volume = shipped.volume;
-  g_drive_sounds.pan_left = shipped.pan_left;
+  g_drive_sounds.params = DriveSoundParams{};
+  drive_sounds_set_output(
+      {g_drive_sounds.output.disk_enabled, g_drive_sounds.output.tape_enabled});
+}
+
+void drive_sounds_set_output(DriveSoundOutput output) {
+  output.disk_volume = std::clamp(output.disk_volume, 0, 100);
+  output.tape_volume = std::clamp(output.tape_volume, 0, 100);
+  drive_sounds_lock();
+  if (g_drive_sounds.output.disk_enabled && !output.disk_enabled) {
+    g_drive_sounds.seek_playing = false;
+  }
+  g_drive_sounds.output = output;
+  drive_sounds_unlock();
 }
 
 void drive_sounds_regenerate(unsigned which) {
@@ -158,12 +168,13 @@ void drive_sounds_init(int target_sample_rate) {
 
 int16_t drive_sounds_next_sample() {
   int32_t mix = 0;
-  double const vol = g_drive_sounds.volume / 100.0;
+  const DriveSoundOutput& output = g_drive_sounds.output;
+  double const disk_vol = output.disk_volume / 100.0;
 
-  if (g_drive_sounds.disk_enabled && g_drive_sounds.motor_playing &&
+  if (output.disk_enabled && g_drive_sounds.motor_playing &&
       !g_drive_sounds.motor_samples.empty()) {
     mix += static_cast<int32_t>(
-        g_drive_sounds.motor_samples[g_drive_sounds.motor_pos] * vol);
+        g_drive_sounds.motor_samples[g_drive_sounds.motor_pos] * disk_vol);
     // Advance with resampling
     g_drive_sounds.motor_frac += 1.0 / g_drive_sounds.resample_ratio;
     while (g_drive_sounds.motor_frac >= 1.0) {
@@ -177,7 +188,7 @@ int16_t drive_sounds_next_sample() {
 
   if (g_drive_sounds.seek_playing && !g_drive_sounds.seek_samples.empty()) {
     mix += static_cast<int32_t>(
-        g_drive_sounds.seek_samples[g_drive_sounds.seek_pos] * vol);
+        g_drive_sounds.seek_samples[g_drive_sounds.seek_pos] * disk_vol);
     g_drive_sounds.seek_pos++;
     if (g_drive_sounds.seek_pos >= g_drive_sounds.seek_samples.size()) {
       g_drive_sounds.seek_playing = false;
@@ -185,10 +196,11 @@ int16_t drive_sounds_next_sample() {
     }
   }
 
-  if (g_drive_sounds.tape_enabled && g_drive_sounds.tape_playing &&
+  if (output.tape_enabled && g_drive_sounds.tape_playing &&
       !g_drive_sounds.tape_samples.empty()) {
     mix += static_cast<int32_t>(
-        g_drive_sounds.tape_samples[g_drive_sounds.tape_pos] * vol);
+        g_drive_sounds.tape_samples[g_drive_sounds.tape_pos] *
+        (output.tape_volume / 100.0));
     g_drive_sounds.tape_frac += 1.0 / g_drive_sounds.resample_ratio;
     while (g_drive_sounds.tape_frac >= 1.0) {
       g_drive_sounds.tape_frac -= 1.0;
@@ -210,10 +222,10 @@ void drive_sounds_fill_stereo(int16_t* out, int frames) {
   // motor/seek/tape events on the emulation thread cannot tear the playback
   // state mid-render.
   drive_sounds_lock();
-  const float pan_left = g_drive_sounds.pan_left;
+  const float pan_left = g_drive_sounds.output.pan_left;
   for (int i = 0; i < frames; i++) {
     int16_t const ds = drive_sounds_next_sample();
-    // Right-pan bias (g_drive_sounds.pan_left, tunable in the Drive Sound Lab):
+    // Right-pan bias (tunable in the Drive Sound Lab):
     // the left channel is attenuated relative to the right for the historical
     // drive-sound feel. pan_left == 1.0 is dead-centre.
     out[2 * i] = static_cast<int16_t>(ds * pan_left);
@@ -233,10 +245,11 @@ void drive_sounds_motor(bool on) {
 }
 
 void drive_sounds_seek() {
-  if (!g_drive_sounds.disk_enabled) return;
   drive_sounds_lock();
-  g_drive_sounds.seek_playing = true;
-  g_drive_sounds.seek_pos = 0;
+  if (g_drive_sounds.output.disk_enabled) {
+    g_drive_sounds.seek_playing = true;
+    g_drive_sounds.seek_pos = 0;
+  }
   drive_sounds_unlock();
 }
 
@@ -254,20 +267,23 @@ void drive_sounds_tape(bool playing) {
 //
 // The whole tuning (live volume/pan + all generation params) round-trips as one
 // compact, versioned CSV token so it fits a single [sound] drivesnd_params key.
-// Field order matches the "v1" layout below; bump the tag if it ever changes.
+// v2 keeps the v1 fields in order and appends the tape volume. The original
+// shared volume now controls the disk motor and seek.
 
 std::string drive_sounds_params_to_string() {
   const DriveSoundParams& p = g_drive_sounds.params;
+  const auto& output = g_drive_sounds.output;
   char buf[512];
   snprintf(buf, sizeof(buf),
-           "v1,%d,%.4f,"
+           "v2,%d,%.4f,"
            "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.1f,"  // motor
            "%.2f,%.2f,%.2f,%.4f,%.1f,"            // seek
-           "%.4f,%.4f,%.4f,%.1f",                 // tape
-           g_drive_sounds.volume, g_drive_sounds.pan_left, p.motor_len_s,
-           p.motor_f0, p.motor_a0, p.motor_a1, p.motor_a2, p.motor_rumble,
-           p.motor_gain, p.seek_len_ms, p.seek_freq, p.seek_decay, p.seek_noise,
-           p.seek_gain, p.tape_len_s, p.tape_noise, p.tape_lpf, p.tape_gain);
+           "%.4f,%.4f,%.4f,%.1f,%d",              // tape
+           output.disk_volume, output.pan_left, p.motor_len_s, p.motor_f0,
+           p.motor_a0, p.motor_a1, p.motor_a2, p.motor_rumble, p.motor_gain,
+           p.seek_len_ms, p.seek_freq, p.seek_decay, p.seek_noise, p.seek_gain,
+           p.tape_len_s, p.tape_noise, p.tape_lpf, p.tape_gain,
+           output.tape_volume);
   return {buf};
 }
 
@@ -285,11 +301,25 @@ void drive_sounds_params_from_string(const std::string& s) {
     start = comma + 1;
   }
   // "v1" tag + 2 live + 7 motor + 5 seek + 4 tape = 19 tokens.
-  if (tok.size() < 19 || tok[0] != "v1") return;
+  if (tok.size() < 19) return;
+  bool const legacy = tok[0] == "v1";
+  if (!legacy && (tok[0] != "v2" || tok.size() < 20)) return;
   auto flt = [&](int i) { return strtof(tok[i].c_str(), nullptr); };
   DriveSoundParams& p = g_drive_sounds.params;
-  g_drive_sounds.volume = static_cast<int>(strtol(tok[1].c_str(), nullptr, 10));
-  g_drive_sounds.pan_left = flt(2);
+  auto read_volume = [&](int i, int& value) {
+    const char* text = tok[i].c_str();
+    char* end = nullptr;
+    long const parsed = strtol(text, &end, 10);
+    if (end == text || *end != '\0') return false;
+    value = static_cast<int>(std::clamp(parsed, 0L, 100L));
+    return true;
+  };
+  auto output = g_drive_sounds.output;
+  if (!read_volume(1, output.disk_volume)) return;
+  output.tape_volume = output.disk_volume;
+  if (!legacy && !read_volume(19, output.tape_volume)) return;
+  output.pan_left = flt(2);
+  drive_sounds_set_output(output);
   p.motor_len_s = flt(3);
   p.motor_f0 = flt(4);
   p.motor_a0 = flt(5);

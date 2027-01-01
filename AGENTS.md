@@ -260,7 +260,7 @@ OK available commands (usage: help <command>):
 | `input mouse move <dx> <dy>` | Relative mouse motion (needs AMX/Symbiface mouse enabled) | `input mouse move 10 -4` |
 | `input mouse button <L\|M\|R> <down\|up>` | Press/release a mouse button | `input mouse button L down` |
 | `input mouse buttons <mask>` | Set whole SDL button mask (L=1,M=2,R=4) | `input mouse buttons 0` |
-| `input gun move <x> <y>` | Absolute light-gun aim in px of the window that shows the CPC screen (needs a phazer type enabled) | `input gun move 100 60` |
+| `input gun move <x> <y>` | Absolute light-gun aim in px of the window that shows the CPC screen; headless, px of the 768x544 `screenshot` (needs a phazer type enabled) | `input gun move 100 60` |
 | `input gun trigger <down\|up>` | Press/release the gun trigger (Trojan also pulses J0 FIRE1) | `input gun trigger down` |
 | `input state [row]` | Read back held keys (all, or one row's byte + names) | `input state`, `input state 2` |
 | `autotype <text>` | Queue text via AutoTypeQueue (supports WinAPE `~KEY~`) | `autotype run"game~RETURN~` |
@@ -721,6 +721,13 @@ file in use, as does `config get file` over IPC. The sidecars — `imgui.ini` an
 the DevTools `layouts/` directory — live next to whichever config file wins, so
 they move with it.
 
+Without `-c`, a save goes to the profile config when no file was loaded or the
+loaded one is not writable by this user (`/etc/koncepcja.cfg` from the `.deb`);
+the first such save copies the loaded file there. The automatic saves (exit,
+Recent lists) do so only for `/etc/koncepcja.cfg` or with no file loaded. A
+read-only `-c` file or profile is never swapped: the save fails
+(`ERR 403 config-not-writable`).
+
 ### Scripted runs and dialogs
 
 Only a user gesture (window close, F10, native Quit, menu Quit) may raise the
@@ -763,7 +770,7 @@ asked on the second launch; Settings ▸ General ▸ Updates holds the switch an
 model=2           # 0=464, 1=664, 2=6128, 3=6128+
 crtc_type=-1      # -1 = the model's own; 0-3 = that type for every model, reset included
 ram_size=128      # RAM in KB: 64, 128, 192, 256, 320, 512, 576 … 4160
-speed=4           # Clock speed MHz
+speed=4           # Pace of the whole machine while limit_speed=1: 4 = real time, 8 = 200 %, 2 = 50 % (1-32)
 run_tier=0        # 0=auto (Fast; drops to Wake while any watchpoint/IO-BP is set),
                   # 1=fast, 2=wake, 3=soldered, 4=faithful. Shift+F9 cycles auto→fast→wake;
                   # `tier` on IPC reads/sets it; KONCPC_TIER / KONCPC_WAKE pin it.

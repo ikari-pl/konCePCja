@@ -32,7 +32,20 @@ in the following locations, in order of precedence (the first one found wins):
 
 Your profile configuration therefore wins over a #cfg-key[koncepcja.cfg]
 that happens to sit in the directory you launch from. The Settings ▸ System
-tab shows which file is in use; over IPC, `config get file` reports it. The
+tab shows which file is in use; over IPC, `config get file` reports it.
+
+Settings are saved to the file in use. When you may not write that file (the
+#cfg-key[/etc/koncepcja.cfg] of an installed Linux package, for example), the
+first save copies it to your profile configuration and later starts read the
+copy. A read-only file in some other folder is copied only when you press
+*Save* in Settings; the automatic saves (when you quit or open a file) leave
+it alone. On Windows a read-only file in one of the places listed before
+#cfg-key[%APPDATA%] is not copied either, and the save fails. When no file was
+found, the first save makes the profile configuration. A folder the file does
+not name follows the folder konCePCja was started from; it is saved only once
+you change it.
+A file named with `-c` is never swapped for another: if it is read-only, the
+save fails and konCePCja says so. The
 window-layout file (`imgui.ini`) and the DevTools `layouts/` folder are kept
 next to whichever configuration file is in use.
 
@@ -65,7 +78,7 @@ in `silicon-disc.ksdx`, next to the configuration file.
 model=2           ; 0=464, 1=664, 2=6128, 3=6128+
 crtc_type=-1      ; video chip: -1=the model's own, 0-3=that type
 ram_size=128      ; RAM in KB
-speed=4           ; clock speed in MHz
+speed=4           ; pace: 4=a real CPC, 8=twice as fast, 2=half
 ```
 
 #idx("CPC model")The #cfg-key[system.model] option selects which machine to
@@ -101,6 +114,11 @@ enabled=1
 volume=80         ; 0-100
 playback_rate=2   ; fixed: the emulated machine's sound is 44100 Hz stereo
 ```
+
+In *Settings ▸ Audio*, *Volume* controls the CPC sound. Use *Disk volume*
+and *Tape hiss volume* for the two effects. Both start at 40% on a fresh
+installation. If you saved a single level in the Drive Sound Lab, both
+sliders start at that level.
 
 == Updates
 

@@ -4,6 +4,8 @@
 <dict>
   <key>CFBundleDevelopmentRegion</key>
   <string>English</string>
+  <key>CFBundleDisplayName</key>
+  <string>konCePCja</string>
   <key>CFBundleExecutable</key>
   <string>koncepcja</string>
   <key>CFBundleIconFile</key>
@@ -12,6 +14,8 @@
   <string>pl.ikari.koncepcja</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>konCePCja</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleVersion</key>

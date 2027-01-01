@@ -143,6 +143,14 @@ if [ -d "$app/Contents" ]; then
     echo "!! Info.plist has no LSMinimumSystemVersion" >&2
     exit 1
   }
+  # The name in the menu bar and in the system's lists. Without these it is
+  # the executable's, "koncepcja" (beads-1w33).
+  for key in CFBundleName CFBundleDisplayName; do
+    [ "$(plist_get "$key" || true)" = konCePCja ] || {
+      echo "!! $key is '$(plist_get "$key" || true)', not konCePCja" >&2
+      exit 1
+    }
+  done
   # Nothing in the bundle may need a newer macOS than the bundle says: one
   # library built for a newer system stops the app loading there, whatever the
   # executable's own minimum. Each Mach-O's minos against LSMinimumSystemVersion.

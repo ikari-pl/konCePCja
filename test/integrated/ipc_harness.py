@@ -756,6 +756,7 @@ def test_headless_honours_the_speed_limiter():
     said, so 500 frames took 0.27 s (~1850 FPS) where the GUI took 10 s. Both
     loops now pace through the bridge's 50 Hz deadline, and limit_speed=0
     keeps -H unpaced for benches. 100 frames are 99 periods: >= 1.98 s paced.
+    system.speed scales that pace (beads-kxrj): 2 is half as fast, 8 twice.
     """
     print("Running headless speed-limiter test...")
     exe = EmulatorRunner().exe_path
@@ -768,9 +769,10 @@ def test_headless_honours_the_speed_limiter():
         cfg.write(example.read_text())
         cfg.close()
 
-        def run(limit):
+        def run(limit, speed=4):
             cmd = [exe, '--headless', '--exit-after=100f', '-c', cfg.name,
-                   '-O', f'system.limit_speed={limit}']
+                   '-O', f'system.limit_speed={limit}',
+                   '-O', f'system.speed={speed}']
             started = time.monotonic()
             proc = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL,
                                   stderr=subprocess.DEVNULL, timeout=60)
@@ -778,10 +780,19 @@ def test_headless_honours_the_speed_limiter():
 
         rc_paced, paced = run(1)
         rc_fast, fast = run(0)
+        rc_half, half = run(1, speed=2)
+        rc_double, double = run(1, speed=8)
     finally:
         os.unlink(cfg.name)
     if rc_paced != 0 or rc_fast != 0:
         print(f"FAIL: -H runs exited {rc_paced}/{rc_fast}, expected 0")
+        return False
+    if rc_half != 0 or rc_double != 0:
+        print(f"FAIL: -H runs at speed 2/8 exited {rc_half}/{rc_double}")
+        return False
+    if half < 3.7 or not 0.9 < double < paced - 0.4:
+        print(f"FAIL: 100 frames took {half:.2f}s at system.speed=2 (4.0s), "
+              f"{paced:.2f}s at 4 (2.0s), {double:.2f}s at 8 (1.0s)")
         return False
     if paced < 1.8:
         print(f"FAIL: -H with limit_speed=1 ran 100 frames in {paced:.2f}s "
@@ -3842,9 +3853,10 @@ def test_gun_input():
     Verifies the 'input gun' command layer (IPC Phase 2, beads-vrsr):
       - rejected when no phazer type is enabled,
       - move/trigger accepted once a phazer is enabled (input.lightgun),
-      - malformed sub-commands are rejected.
-    The aim mapping and LPEN latch live in the light_gun Device (covered by the
-    LightGun gtest suite); this asserts the IPC command contract end-to-end.
+      - malformed sub-commands are rejected,
+      - under -H the aim is a pixel of the 768x544 screenshot (beads-oobm).
+    The LPEN latch lives in the light_gun Device (covered by the LightGun gtest
+    suite); this asserts the IPC command contract end-to-end.
     """
     print("Running gun input test...")
 
@@ -3881,8 +3893,37 @@ def test_gun_input():
                 return False
             print(f"  {cmd!r} -> {resp.strip()}")
 
-        print("PASS: gun input test")
-        return True
+    # 3. No window -> two aims latch two addresses in the CRTC's R16/R17.
+    with EmulatorRunner() as emu:
+        if not emu.start('--headless', '-O', 'input.lightgun=1',
+                         '-O', 'system.model=2'):
+            print("FAIL: Could not start a headless emulator with light gun")
+            return False
+        # The BASIC screen: 40 characters of 16 pixels a row, 8 lines (16
+        # screenshot rows) each.
+        latched = []
+        for cmd in ('wait vbl 100', 'input gun trigger down'):
+            ok, resp = emu.ipc.send_command(cmd)
+            if not ok:
+                print(f"FAIL: {cmd!r}: {resp.strip()}")
+                return False
+        for x, y in ((200, 168), (456, 328)):
+            for cmd in (f'input gun move {x} {y}', 'wait vbl 3', 'regs crtc'):
+                ok, resp = emu.ipc.send_command(cmd)
+                if not ok:
+                    print(f"FAIL: {cmd!r}: {resp.strip()}")
+                    return False
+            regs = dict(re.findall(r'(R1[67])=([0-9A-Fa-f]{2})', resp))
+            latched.append(int(regs['R16'] + regs['R17'], 16))
+            print(f"  aim {x},{y} -> R16/R17={latched[-1]:04X}")
+        # 16 characters right and 10 rows down.
+        moved = latched[1] - latched[0]
+        if moved != 10 * 40 + 16:
+            print(f"FAIL: the second aim is {moved} characters on, not 416")
+            return False
+
+    print("PASS: gun input test")
+    return True
 
 
 def test_chord_hold_input():

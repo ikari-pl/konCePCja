@@ -78,6 +78,7 @@
 // SDL-free and emulator-free: test_runner runs it against kcpc::Server.
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -396,7 +397,8 @@ class Session {
   mutable std::condition_variable cv_;  // the session thread and waiters
   std::condition_variable pump_cv_;     // the pump
   std::string ring_why_;                // the last ring failure logged
-  bool stopping_ = false;
+  // Also read during socket setup, outside mutex_.
+  std::atomic<bool> stopping_{false};
   Status status_;
   std::deque<std::shared_ptr<Job>> jobs_;
   std::deque<InputOp> input_;

@@ -343,6 +343,12 @@ inline const std::vector<OptionsButtonSpec>& options_button_row() {
   return row;
 }
 
+// The Speed slider's value with the pace it means: "8 (200%)". A printf format
+// for ImGui; `real_time` is the setting that is 100 %.
+inline std::string speed_slider_format(int speed, int real_time) {
+  return "%d (" + std::to_string(speed * 100 / real_time) + "%%)";
+}
+
 // What Cancel must undo beyond copying the old settings back. Copying CPC
 // restores the values, but the live side effects of a previewed change do
 // not follow the struct: the window keeps a previewed size, the renderer a

@@ -1,7 +1,9 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <string>
+#include <vector>
 
 // DK'Tronics Silicon Disc: 256K battery-backed RAM
 // Occupies expansion banks 4-7 (4 banks x 64K each)
@@ -48,6 +50,13 @@ bool silicon_disc_load(SiliconDisc& sd, const std::string& path);
 // The file the disc's contents outlive the process in; "" (the default) for
 // none. Set at startup.
 void silicon_disc_keep_in(const std::string& path);
+// Selects `kept` for persistence and copies `name` there from the
+// first of `places` that has it. A file already at `kept` stays, and a copy
+// that fails is logged. Restore then reads the original, and store retries
+// the copy with the current contents. True if the initial copy succeeded.
+bool silicon_disc_adopt(const std::vector<std::filesystem::path>& places,
+                        const std::string& name,
+                        const std::filesystem::path& kept);
 // Fills the disc from that file, the first time it is called after
 // silicon_disc_keep_in().
 void silicon_disc_restore(SiliconDisc& sd);

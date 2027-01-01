@@ -561,7 +561,7 @@ void ipc_publish_config_file(const std::string& path) {
 namespace {
 // One 50Hz frame of emulated time. `wait vbl` counts real frames, so this only
 // sizes its default deadline: a machine held to real time needs this long per
-// blank (an unpaced one needs less).
+// blank (an unpaced one needs less, a [system] speed under 4 more).
 constexpr int kWaitVblMsPerBlank = 20;
 // How often a frame-step wait looks at its stop conditions.
 constexpr int kFrameStepPollMs = 10;
@@ -584,8 +584,12 @@ std::chrono::milliseconds ipc_wait_vbl_default_timeout(int count) {
   // complete — 'ERR 408 timeout' for a wait that was merely long
   // (beads-mtak). The nominal length of the wait plus the usual slack.
   long long const blanks = count > 0 ? count : 0;
-  return std::chrono::milliseconds(kWaitDefaultTimeoutMs +
-                                   (blanks * kWaitVblMsPerBlank));
+  constexpr long long kRealTime = DEF_SPEED_SETTING;
+  long long const speed =
+      std::min<long long>(subcycle_bridge_speed(), kRealTime);
+  return std::chrono::milliseconds(
+      kWaitDefaultTimeoutMs +
+      (blanks * kWaitVblMsPerBlank * kRealTime / speed));
 }
 
 // Drained once per frame on the main thread.  Safe no-op when no input is

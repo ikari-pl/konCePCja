@@ -92,7 +92,9 @@ it does not.
 
 The host tracks the aim in framebuffer pixels (`CPC.phazer_x/phazer_y`, the
 mouse position within the drawn picture, `cpc_aim_light_gun()`: the main
-window's picture, or in the docked layout the one in the CPC Screen window). The bridge converts once per frame into beam space using
+window's picture, or in the docked layout the one in the CPC Screen window).
+Without a window a point is a pixel of the 768x544 picture `screenshot` saves,
+so its row is halved. The bridge converts once per frame into beam space using
 the machine's fixed render geometry:
 
 ```
