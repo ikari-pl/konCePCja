@@ -1979,7 +1979,9 @@ KoncepcjaIpcServer::FrameStepWait KoncepcjaIpcServer::wait_frame_step_until(
                                std::chrono::milliseconds(kFrameStepPollMs));
     if (frame_step_cv.wait_until(lock, slice, done)) return FrameStepWait::Done;
     FrameStepWait why = FrameStepWait::Done;
-    if (CPC.paused && breakpoint_hit_pending()) {
+    // The frame-step mutex does not protect CPC.paused. Only report
+    // a breakpoint once the stop has landed, never for a pause lease.
+    if (cpc_announced_stopped() && breakpoint_hit_pending()) {
       why = FrameStepWait::Breakpoint;
     } else if (should_abort && should_abort()) {
       why = FrameStepWait::Aborted;

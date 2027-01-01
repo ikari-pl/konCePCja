@@ -1690,8 +1690,13 @@ std::string cmd_wait(const Words& parts, const std::string& /*line*/) {
           // it runs again; a pause that stays (a client's `pause`) is not
           // ours to undo, so that runs out the deadline as before -- but
           // if that pause left us standing on `addr`, the wait is over.
-          while (CPC.paused) {
-            if (z80.PC.w.l == addr) return ok_with_context();
+          while (g_emu_paused.load()) {
+            // A lease may be changing PC, or a run may follow the pause
+            // we saw. Sample only while stopped and idle.
+            bool landed = false;
+            if (cpc_read_while_stopped([&] { landed = z80.PC.w.l == addr; }) &&
+                landed)
+              return ok_with_context();
             if (server_stopping()) return "ERR 503 shutting-down\n";
             if (std::chrono::steady_clock::now() > deadline)
               return err_with_context(408, "timeout");
@@ -1808,7 +1813,9 @@ std::string cmd_wait(const Words& parts, const std::string& /*line*/) {
     // which would then set it running again behind an OK (seen in the
     // unpaced -H loop, ~1800 frames/s). A paused one can still complete
     // the frame it was in when the pause landed, so check afterwards too.
-    bool const was_paused = CPC.paused;
+    // Include a temporary lease here: cpc_run() queues the run for
+    // the last holder to perform, even before a stop is announced.
+    bool const was_paused = g_emu_paused.load();
     uint64_t const ticket = g_ipc_instance->arm_frame_step(count);
     if (ticket == 0) return err_with_context(409, "frame-step-busy");
     if (was_paused) {
