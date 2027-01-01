@@ -739,6 +739,27 @@ TEST(ConfigLocation, AFolderAnotherSettingUsesStaysAndKeepsUpdatesOff) {
   EXPECT_EQ("hd", t.read(t.resources / "disk/hd.img"));
 }
 
+TEST(ConfigLocation, AnImageInTheAppKeepsUpdatesOffEvenWithoutAMove) {
+  ShippedTree t;
+  const auto image = t.resources / "private/hd.img";
+  const auto rom = t.resources / "rom/extra.rom";
+  t.write(image, "disk");
+  t.write(rom, "rom");
+  const auto first =
+      t.launch({}, {{"peripheral.ide_master", image}, {"rom.slot07", rom}});
+  EXPECT_TRUE(first.pending());
+  EXPECT_NE(std::string::npos, first.problem().find("ide_master"));
+  EXPECT_EQ("disk", t.read(image));
+  EXPECT_EQ("rom", t.read(rom));
+  fs::remove(image);
+  EXPECT_TRUE(t.launch({}).pending()) << "the ROM is still in the app";
+  fs::remove(rom);
+  EXPECT_FALSE(t.launch({}, {{"rom.slot07", t.resources / "rom/cpc.rom"},
+                             {"rom.rom_path", t.resources / "rom"}})
+                   .pending());
+  t.expect_shipped_files_intact();
+}
+
 TEST(ConfigLocation, AnotherLetterCaseIsTheSameFolder) {
   ShippedTree t;
   if (!fs::exists(t.root / "TEST.APP")) {

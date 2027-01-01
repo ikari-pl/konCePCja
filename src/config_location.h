@@ -817,6 +817,22 @@ inline std::vector<UserFileMoves> migrate_bundle_settings(
     migration.record(report, it->key, it->source);
     reports.push_back(std::move(report));
   }
+  // A ROM slot or IDE image can point into the app without sharing any
+  // folder the migration moves. Check what remains after the moves. Record
+  // it for later launches too, even if they use another configuration.
+  for (const auto& setting : in_place) {
+    const auto source =
+        bundle_disk_path(setting.path.string(), resources.string(), {});
+    auto file = source;
+    if (bundle_user_source(source, resources, shipped, &file) ==
+        BundleSource::Skip)
+      continue;
+    UserFileMoves report;
+    report.failed.push_back(file.string() +
+                            ": move outside the app and check " + setting.name);
+    migration.record(report, {}, source);
+    reports.push_back(std::move(report));
+  }
   return reports;
 }
 
