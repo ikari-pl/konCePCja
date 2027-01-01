@@ -33,14 +33,17 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <iterator>
 #include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
+#include <streambuf>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 // TODO(cpitrat): Cleaner way to handle this
 extern char chAppPath[_MAX_PATH + 1];
@@ -1435,6 +1438,42 @@ class ConfigLookupTest : public testing::Test {
     EXPECT_EQ(expected, std::filesystem::path(getConfigurationFilename()));
   }
 };
+
+namespace {
+// A buffer that keeps each write it was given apart.
+class WriteRecordingBuf : public std::streambuf {
+ public:
+  std::vector<std::string> writes;
+
+ protected:
+  std::streamsize xsputn(const char* s, std::streamsize n) override {
+    writes.emplace_back(s, static_cast<size_t>(n));
+    return n;
+  }
+  int_type overflow(int_type ch) override {
+    if (!traits_type::eq_int_type(ch, traits_type::eof())) {
+      writes.emplace_back(1, traits_type::to_char_type(ch));
+    }
+    return traits_type::not_eof(ch);
+  }
+};
+}  // namespace
+
+// Scripts read the path from this line. Written in pieces, it could have
+// another thread's log line inside it (beads-naqs).
+TEST_F(ConfigLookupTest, TheFileInUseIsNamedInOneWrite) {
+  write_file(root_ / "xdg" / "koncepcja" / "koncepcja.cfg",
+             "[system]\nmodel=2\n");
+  WriteRecordingBuf out;
+  std::streambuf* saved = std::cout.rdbuf(&out);
+  std::string const to_read = getConfigurationFilename();
+  std::cout.rdbuf(saved);
+
+  EXPECT_EQ(root_ / "xdg" / "koncepcja" / "koncepcja.cfg",
+            std::filesystem::path(to_read));
+  EXPECT_EQ(out.writes, (std::vector<std::string>{
+                            "Using configuration file: " + to_read + "\n"}));
+}
 
 TEST_F(ConfigLookupTest, TheProfileConfigOutranksTheWorkingDirectory) {
   write_file(root_ / "cwd" / "koncepcja.cfg", "[system]\nmodel=0\n");

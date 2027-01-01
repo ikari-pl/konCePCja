@@ -3619,7 +3619,8 @@ std::string getConfigurationFilename() {
     if (!p.first) continue;
     std::string s = std::string(p.first) + p.second;
     if (access(s.c_str(), mode) == 0) {
-      std::cout << "Using configuration file: " << s << '\n';
+      // Write the whole line under the log lock so scripts can read the path.
+      log_write_line(std::cout, "Using configuration file: " + s + "\n");
       // When config is found relative to the binary (not CWD), change
       // to the binary dir so relative paths in the config resolve correctly.
       // This handles Finder double-click (CWD=~) and macOS bundles.
@@ -3650,7 +3651,8 @@ std::string getConfigurationFilename() {
     }
   }
 
-  std::cout << "No valid configuration file found, using empty config." << '\n';
+  log_write_line(std::cout,
+                 "No valid configuration file found, using empty config.\n");
   return "";
 }
 
