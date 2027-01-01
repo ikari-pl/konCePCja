@@ -1,10 +1,12 @@
 // The local IDebugTarget: the machine in this process (beads-3sp.6).
 //
-// Every method is the call the DevTools windows made before the interface
-// existed, in the same order, so the in-process debugger costs one virtual
-// call per access and nothing else: no allocation, lock or copy was added.
+// The GUI can still be drawing a breakpoint when a client resumes the
+// machine. Give the four core windows a stable view for the entire draw.
 
+#include <array>
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -13,6 +15,7 @@
 #include "expr_parser.h"
 #include "imgui_ui.h"
 #include "koncepcja.h"
+#include "subcycle/machine.h"
 #include "subcycle_bridge.h"
 #include "symfile.h"
 #include "z80_view.h"
@@ -36,7 +39,7 @@ bool change_local_machine_alone(const std::function<void()>& change) {
 
 namespace {
 
-class LocalDebugTarget final : public IDebugTarget {
+class LocalDebugTarget : public IDebugTarget {
  public:
   bool has_local_state() const override { return true; }
   bool has_trace() const override { return true; }
@@ -219,11 +222,133 @@ class LocalDebugTarget final : public IDebugTarget {
   void pause() override { cpc_pause(); }
 };
 
+// Both address spaces can be browsed anywhere, including disassembly
+// following a branch. The machine copies whole mapped slots where possible.
+struct DebugFrame {
+  t_z80regs regs;
+  uint64_t ticks = 0;
+  std::array<byte, 65536> cpu{}, ram{};
+  std::array<bool, 4> rom{};
+  byte ram_config = 0, rom_config = 0, ram_bank = 0;
+  uint64_t epoch = 0;
+
+  bool capture() {
+    const auto* machine = subcycle_bridge_machine();
+    if (!machine) return false;
+    regs = z80;
+    ticks = g_tstate_counter;
+    machine->peek_mem_range(0, cpu.data(), cpu.size());
+    machine->peek_ram_range(0, ram.data(), ram.size());
+    for (int i = 0; i < 4; ++i) rom[i] = membank_read[i] != membank_write[i];
+    ram_config = GateArray.RAM_config;
+    rom_config = GateArray.ROM_config;
+    ram_bank = GateArray.RAM_bank;
+    epoch = cpc_resume_epoch();
+    return true;
+  }
+};
+
+std::atomic<bool> requested{false};
+std::mutex frame_mutex;
+DebugFrame published;
+bool pending = false;
+// Single-threaded fixtures can use the live view, with no GUI runner.
+LocalDebugTarget direct;
+IDebugTarget* selected = &direct;  // render thread only
+
+class ThreadedDebugTarget final : public LocalDebugTarget {
+  DebugFrame frame_;
+  t_z80regs edits_;
+  bool ready_ = false;
+  bool editable_ = false;
+
+ public:
+  void begin_frame() override {
+    // At a stop, edits have to show even though no more frames arrive.
+    editable_ = false;
+    if (stopped() && cpc_read_while_stopped([&] {
+          ready_ = frame_.capture();
+          editable_ = ready_;
+        })) {
+      std::scoped_lock const lock(frame_mutex);
+      pending = false;
+    } else {
+      std::scoped_lock const lock(frame_mutex);
+      if (pending) {
+        frame_ = published;
+        pending = false;
+        ready_ = true;
+      }
+      requested.store(true);
+    }
+    edits_ = frame_.regs;
+  }
+
+  bool has_state(const char*& why) const override {
+    why = ready_ ? nullptr : "Waiting for a frame";
+    return ready_;
+  }
+  t_z80regs& regs() override { return edits_; }
+  bool regs_editable() const override {
+    return editable_ && stopped() && frame_.epoch == cpc_resume_epoch();
+  }
+  void commit_regs() override {
+    if (!regs_editable()) return;
+    change_local_machine_alone([&] {
+      if (!regs_editable()) return;
+      // An IPC edit may have landed since the draw began. Copy only fields
+      // actually edited by the UI and never overwrite breakpoint metadata.
+      auto apply = [&](auto field) {
+        if ((edits_.*field).w.l != (frame_.regs.*field).w.l)
+          (z80.*field).w.l = (edits_.*field).w.l;
+      };
+      for (auto field :
+           {&t_z80regs::AF, &t_z80regs::BC, &t_z80regs::DE, &t_z80regs::HL,
+            &t_z80regs::AFx, &t_z80regs::BCx, &t_z80regs::DEx, &t_z80regs::HLx,
+            &t_z80regs::IX, &t_z80regs::IY, &t_z80regs::SP, &t_z80regs::PC})
+        apply(field);
+      if (edits_.I != frame_.regs.I) z80.I = edits_.I;
+      if (edits_.R != frame_.regs.R) z80.R = edits_.R;
+      subcycle_bridge_regs_to_machine();
+    });
+  }
+  bool tstates(std::uint64_t& out) const override {
+    out = frame_.ticks;
+    return ready_;
+  }
+  byte read(View view, word addr) const override {
+    return view == View::kCpu ? frame_.cpu[addr] : frame_.ram[addr];
+  }
+  bool slot_in_rom(int slot) const override { return frame_.rom[slot]; }
+  byte ram_config() const override { return frame_.ram_config; }
+  byte rom_config() const override { return frame_.rom_config; }
+  byte ram_bank() const override { return frame_.ram_bank; }
+  DisassembledLine disassemble(dword addr, DisassembledCode& code,
+                               std::vector<dword>& entry_points) override {
+    return disassemble_one(
+        addr, code, entry_points,
+        [](const void* ctx, word a) {
+          return static_cast<const DebugFrame*>(ctx)->cpu[a];
+        },
+        &frame_);
+  }
+};
+
 }  // namespace
 
-IDebugTarget& local_debug_target() {
-  static LocalDebugTarget target;
-  return target;
+void publish_local_debug_frame() {
+  if (!requested.exchange(false)) return;
+  std::scoped_lock const lock(frame_mutex);
+  pending = published.capture();
 }
+
+IDebugTarget& threaded_debug_target() {
+  static ThreadedDebugTarget gui;
+  return gui;
+}
+
+void use_threaded_debug_target() { selected = &threaded_debug_target(); }
+
+IDebugTarget& local_debug_target() { return *selected; }
 
 }  // namespace dbg

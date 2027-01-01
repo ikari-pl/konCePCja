@@ -2184,6 +2184,56 @@ TEST_F(DevToolsRenderTest, LocalTargetReadsTheMachineOfThisProcess) {
   EXPECT_TRUE(bps.empty());
 }
 
+// A client may resume the core while the GUI is still drawing its stop.
+// The draw must keep the bytes and registers it began with (beads-xl9c).
+TEST(ThreadedDebugTarget, DrawKeepsThePublishedFrameAcrossResume) {
+  LiveBoard const board;
+  PausedFlag const paused(true);
+  auto& t = dbg::threaded_debug_target();
+  subcycle_bridge_sync_regs_view();
+  t.set_pc(0x8000);
+  ASSERT_TRUE(t.write(0x8000, 0x00));  // NOP
+  t.begin_frame();
+  ASSERT_TRUE(t.regs_editable());
+  cpc_run();
+  EXPECT_FALSE(t.regs_editable());
+  t.set_pc(0x8123);
+  ASSERT_TRUE(t.write(0x8000, 0xC9));  // RET
+  EXPECT_EQ(t.regs().PC.w.l, 0x8000);
+  EXPECT_EQ(t.read(dbg::View::kCpuRam, 0x8000), 0);
+  DisassembledCode code;
+  std::vector<dword> calls;
+  EXPECT_EQ(t.disassemble(0x8000, code, calls).instruction_, "nop");
+  t.begin_frame();  // request the next frame
+  dbg::publish_local_debug_frame();
+  ASSERT_TRUE(t.write(0x8000, 0xFF));
+  t.begin_frame();
+  EXPECT_EQ(t.regs().PC.w.l, 0x8123);
+  EXPECT_EQ(t.read(dbg::View::kCpu, 0x8000), 0xC9);
+  cpc_pause();
+  t.begin_frame();
+  EXPECT_EQ(t.read(dbg::View::kCpu, 0x8000), 0xFF);
+}
+
+TEST(ThreadedDebugTarget, AnEditOnlyUpdatesItsOwnFieldAtTheSameStop) {
+  LiveBoard const board;
+  PausedFlag const paused(true);
+  auto& t = dbg::threaded_debug_target();
+  subcycle_bridge_sync_regs_view();
+  t.begin_frame();
+  ASSERT_TRUE(t.regs_editable());
+  t.set_pc(0x7000);  // another writer after the snapshot
+  t.regs().HL.w.l = 0xBEEF;
+  t.commit_regs();
+  EXPECT_EQ(subcycle_bridge_machine()->regs().hl, 0xBEEF);
+  EXPECT_EQ(subcycle_bridge_machine()->regs().pc, 0x7000);
+  cpc_run();
+  cpc_pause();
+  t.regs().HL.w.l = 0xCAFE;
+  t.commit_regs();
+  EXPECT_EQ(subcycle_bridge_machine()->regs().hl, 0xBEEF);
+}
+
 TEST(LocalDebugTargetWrites, EditsLandOnTheMachine) {
   LiveBoard const board;
   subcycle::Machine* m = subcycle_bridge_machine();

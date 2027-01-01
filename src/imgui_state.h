@@ -15,6 +15,7 @@
 // which is unconditionally compiled into `koncepcja_lib` (both MODERN_UI
 // ON and OFF), so the symbol is always resolvable.
 
+#include <atomic>
 #include <bitset>
 #include <cstdint>
 #include <deque>
@@ -46,7 +47,22 @@ struct ImGuiUIState {
   // Dialog visibility flags
   bool show_menu = false;
   bool show_options = false;
-  bool show_devtools = false;
+  // Breakpoints open DevTools on the frame runner, IPC and the UI also
+  // set the flag. Keep the UI state copyable for save/restore.
+  struct DebugVisibility {
+    std::atomic<bool> visible{false};
+    DebugVisibility() = default;
+    DebugVisibility(const DebugVisibility& other)
+        : visible(other.visible.load()) {}
+    DebugVisibility& operator=(const DebugVisibility& other) {
+      return *this = other.visible.load();
+    }
+    DebugVisibility& operator=(bool value) {
+      visible.store(value);
+      return *this;
+    }
+    operator bool() const { return visible.load(); }
+  } show_devtools;
   bool show_vkeyboard = false;
   bool show_vjoystick = false;
   bool show_about = false;

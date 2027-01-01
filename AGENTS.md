@@ -125,7 +125,11 @@ make -j$(nproc) HARDEN=1 unit_test
 # Sanitizers: use of freed memory, an out-of-range raw array index, signed
 # overflow and other undefined behaviour end the program (objects in
 # obj/<arch>-address-undefined). CI runs the unit suite this way on Linux.
-# SANITIZE=thread builds the data-race checker; no CI job runs it.
+# SANITIZE=thread builds the data-race checker. No CI job runs it.
+# On macOS run its tests with TSAN_OPTIONS=abort_on_error=0:halt_on_error=1
+# so a report fails the process without opening a crash dialog per launch.
+# For harnesses that capture stderr, add :log_path=/path/to/logdir/tsan
+# and check the per-process reports even if the Python tests passed.
 make -j$(nproc) SANITIZE=address,undefined test_runner
 scripts/unit-test-shards.sh
 
