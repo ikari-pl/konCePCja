@@ -4372,7 +4372,9 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
 
   for (int iRomNum = 0; iRomNum < MAX_ROM_SLOTS;
        iRomNum++) {  // loop for ROMs 0-31
-    conf.setStringValue("rom", rom_slot_key(iRomNum), CPC.rom_file[iRomNum]);
+    char chRomId[14];
+    snprintf(chRomId, sizeof(chRomId), "slot%02d", iRomNum);  // build ROM ID
+    conf.setStringValue("rom", chRomId, CPC.rom_file[iRomNum]);
   }
 
   // Save MRU (recent files) lists
