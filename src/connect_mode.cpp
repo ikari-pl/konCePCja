@@ -196,6 +196,7 @@ std::string frame_copy_reply(std::vector<std::uint8_t>& rgb, std::uint64_t& seq,
   }
 }
 
+#ifdef KONCPC_SDL
 // Input the text IPC hands to the window is refused up front when it could
 // not be sent: the same answers as `pause` and `run`. Empty when it may go.
 std::string input_refusal() {
@@ -209,6 +210,7 @@ std::string input_refusal() {
   }
   return {};
 }
+#endif
 
 std::string queued_reply(remote::InputQueued queued) {
   switch (queued) {
