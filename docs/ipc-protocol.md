@@ -686,7 +686,7 @@ Single characters work directly: `A`-`Z`, `a`-`z`, `0`-`9`, punctuation.
 | `input mouse move <dx> <dy>` | Relative mouse motion (mickeys) fed to the AMX/Symbiface mouse. Requires a mouse device enabled (`input.amx_mouse=1` or `peripheral.symbiface=1`), else `ERR 409`. |
 | `input mouse button <L\|M\|R> <down\|up>` | Press/release one mouse button. |
 | `input mouse buttons <mask>` | Set the whole SDL button mask at once (Left=1, Middle=2, Right=4). |
-| `input gun move <x> <y>` | Aim the light gun, in pixels of the window that shows the CPC screen. Requires a light gun (`input.lightgun`), else `ERR 409`. |
+| `input gun move <x> <y>` | Aim the light gun, in pixels of the window that shows the CPC screen. Without a window (`--headless`, the UI-free build, or a GUI build whose video did not start) they are pixels of the picture `screenshot` saves: `x` 0-767, `y` 0-543. Requires a light gun (`input.lightgun`), else `ERR 409`. |
 | `input gun trigger <down\|up>` | Press or release the gun's trigger (with the Trojan gun, joystick 0's Fire 1 too). |
 | `input state [row]` | The keys held now: `OK held=<names>` (`(none)` for none), or for one matrix row (0-9) `OK row<N>=0x<byte> held=<names>`; a 0 bit is a pressed key. |
 

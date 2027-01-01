@@ -1,5 +1,6 @@
 // The light gun aims at the picture where the window shows it: the main
 // window's in the classic layout, the CPC Screen window's in the docked one.
+// With no window it aims at the picture `screenshot` saves.
 
 #include <gtest/gtest.h>
 
@@ -26,6 +27,7 @@ class LightGunAimTest : public ::testing::Test {
     saved_state_ = imgui_state;
     saved_cpc_ = CPC;
     saved_plugin_ = vid_plugin;
+    saved_headless_ = g_headless;
     imgui_state = ImGuiUIState{};
     plugin_.x_offset = 10;
     plugin_.y_offset = 20;
@@ -39,6 +41,7 @@ class LightGunAimTest : public ::testing::Test {
     imgui_state = saved_state_;
     CPC = saved_cpc_;
     vid_plugin = saved_plugin_;
+    g_headless = saved_headless_;
   }
 
   // The CPC Screen window at (700, 300), its picture 768x540 pixels.
@@ -55,6 +58,7 @@ class LightGunAimTest : public ::testing::Test {
   ImGuiUIState saved_state_;
   t_CPC saved_cpc_;
   video_plugin* saved_plugin_ = nullptr;
+  bool saved_headless_ = false;
 };
 
 TEST_F(LightGunAimTest, TheDockedPictureIsTheTarget) {
@@ -87,6 +91,26 @@ TEST_F(LightGunAimTest, TheClassicLayoutUsesTheMainWindowsPicture) {
   cpc_aim_light_gun(10 + 192, 20 + 68);
   EXPECT_EQ(CPC.phazer_x, 384U);
   EXPECT_NEAR(CPC.phazer_y, 136, 1);
+}
+
+// No window: the point is a pixel of the 768x544 screenshot, whose rows are the
+// frame's 272, each twice. A docked picture drawn before the video fell back to
+// headless is not on show any more (beads-oobm).
+TEST_F(LightGunAimTest, WithoutAWindowTheScreenshotIsTheTarget) {
+  draw();
+  ASSERT_GT(imgui_state.docked_picture.width, 0);
+  plugin_ = video_headless_plugin();
+  g_headless = true;
+
+  cpc_aim_light_gun(100, 100);
+  EXPECT_EQ(CPC.phazer_x, 100U);
+  EXPECT_EQ(CPC.phazer_y, 50U);
+  cpc_aim_light_gun(767, 543);
+  EXPECT_EQ(CPC.phazer_x, 767U);
+  EXPECT_EQ(CPC.phazer_y, 271U);
+  cpc_aim_light_gun(0, 0);
+  EXPECT_EQ(CPC.phazer_x, 0U);
+  EXPECT_EQ(CPC.phazer_y, 0U);
 }
 
 // The UI keeps the mouse over its windows; a shot at the docked picture has to

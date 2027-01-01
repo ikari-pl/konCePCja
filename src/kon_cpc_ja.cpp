@@ -4623,6 +4623,15 @@ void cpc_aim_light_gun(std::optional<float> x, std::optional<float> y,
   // The video plugin is set up on this same thread, but an IPC command can
   // come before that.
   if (vid_plugin == nullptr) return;
+  if (g_headless) {
+    // No window: a point is a pixel of what `screenshot` saves, the whole frame
+    // with every row twice.
+    constexpr auto kWidth = static_cast<float>(kHostFrameWidth);
+    constexpr auto kHeight = static_cast<float>(kHostFrameHeight * 2);
+    if (x) CPC.phazer_x = host_frame_x_at(*x, 0, kWidth);
+    if (y) CPC.phazer_y = host_frame_y_at(*y, 0, kHeight, kHostFrameHeight);
+    return;
+  }
   HostPicture shown{static_cast<float>(vid_plugin->x_offset),
                     static_cast<float>(vid_plugin->y_offset),
                     static_cast<float>(vid_plugin->width),
