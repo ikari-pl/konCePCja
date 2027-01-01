@@ -7,9 +7,10 @@
 // whole .app) throws the settings away. So a config read from the bundle is
 // only a template: the first save copies it to the profile path and writes
 // the copy, which outranks the bundle file on every later launch (see
-// getConfigurationFilename()). Pure, so a unit test covers it
-// (test/config_location_test.cpp); only macOS calls it, since only macOS has
-// a bundle.
+// getConfigurationFilename()). The same goes for a file this user cannot
+// write (/etc/koncepcja.cfg of the .deb), and a session that read no file at
+// all (the AppImage) starts a new one there. Pure, so a unit test covers it
+// (test/config_location_test.cpp).
 
 #pragma once
 
@@ -45,22 +46,31 @@ inline std::string config_windows_profile_path(const char* appdata) {
   return std::string(appdata) + "/konCePCja/koncepcja.cfg";
 }
 
+// Whether `path` is one of the places under XDG_CONFIG_HOME and HOME, which
+// getConfigurationFilename() looks at before the Windows profile.
+inline bool config_is_read_before_appdata(const std::string& path,
+                                          const char* xdg_config_home,
+                                          const char* home) {
+  namespace fs = std::filesystem;
+  const fs::path file = fs::path(path).lexically_normal();
+  const auto is_in = [&file](const char* dir, const char* name) {
+    return dir != nullptr && *dir != '\0' &&
+           file == fs::path(std::string(dir) + name).lexically_normal();
+  };
+  return is_in(xdg_config_home, "/koncepcja/koncepcja.cfg") ||
+         is_in(home, "/.config/koncepcja/koncepcja.cfg") ||
+         is_in(xdg_config_home, "/koncepcja.cfg") ||
+         is_in(home, "/.config/koncepcja.cfg") ||
+         is_in(home, "/.koncepcja.cfg");
+}
+
 // Copies what lives beside a configuration (the window layout imgui.ini, the
 // DevTools layouts) along when its place moves. A file that is there already
-// stays; the originals are left where they are.
-inline void copy_config_sidecars(const std::filesystem::path& from,
-                                 const std::filesystem::path& to) {
-  namespace fs = std::filesystem;
-  std::error_code ec;
-  if (fs::exists(from / "imgui.ini", ec)) {
-    fs::copy_file(from / "imgui.ini", to / "imgui.ini",
-                  fs::copy_options::skip_existing, ec);
-  }
-  if (fs::is_directory(from / "layouts", ec)) {
-    fs::copy(from / "layouts", to / "layouts",
-             fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
-  }
-}
+// stays; the originals are left where they are. The copies are the user's own:
+// they do not stay read-only when the originals are.
+// False leaves the original location active so the next launch can retry.
+bool copy_config_sidecars(const std::filesystem::path& from,
+                          const std::filesystem::path& to);
 
 // The file a save of `loaded` should write: `profile_path` when `loaded`
 // lies directly in `bundle_resources_dir` (the running bundle's
@@ -85,6 +95,51 @@ inline std::string config_save_path(const std::string& loaded,
   std::error_code ec;
   return dir == bundle || fs::equivalent(dir, bundle, ec) ? profile_path
                                                           : loaded;
+}
+
+// The file a save of `loaded` (not named with -c) should write when that is
+// not a template: `profile_path` when no configuration was read or when
+// `cannot_write(loaded)`, `loaded` otherwise. A read-only profile stays the
+// target, so the save reports the failure.
+template <typename CannotWrite>
+std::string config_writable_save_path(const std::string& loaded,
+                                      const std::string& profile_path,
+                                      CannotWrite&& cannot_write) {
+  if (profile_path.empty()) return loaded;
+  return loaded.empty() || cannot_write(loaded) ? profile_path : loaded;
+}
+
+// Whether a save nobody asked for (at exit, for the Recent lists) may move the
+// settings of `loaded`, which cannot be written, to the profile: only when no
+// configuration was read or it is the installed `system_file`. A read-only
+// file in some working folder would otherwise become the profile, and with it
+// the ROM folder it names, for every later start.
+inline bool config_autosave_may_move(const std::string& loaded,
+                                     const std::string& system_file) {
+  return loaded.empty() ||
+         std::filesystem::path(loaded) == std::filesystem::path(system_file);
+}
+
+// What to save for a ROM slot. An AppImage (`appdir`, its $APPDIR, is set) is
+// mounted in another folder on every run, so a ROM picked from the folder it
+// ships is saved by its name, which is read against that folder. That holds
+// only while `rom_dir`, the ROM folder in use, is the shipped one.
+inline std::string config_rom_slot_value(const std::string& rom,
+                                         const std::string& rom_dir,
+                                         const char* appdir) {
+  namespace fs = std::filesystem;
+  if (appdir == nullptr || *appdir == '\0') return rom;
+  const fs::path path(rom);
+  std::error_code ec;
+  const fs::path mount = fs::weakly_canonical(appdir, ec);
+  if (ec) return rom;
+  const fs::path dir = fs::weakly_canonical(rom_dir, ec);
+  if (ec) return rom;
+  const fs::path below = dir.lexically_relative(mount);
+  if (below.empty() || *below.begin() == "..") return rom;
+  return path.is_absolute() && fs::equivalent(path.parent_path(), dir, ec)
+             ? path.filename().string()
+             : rom;
 }
 
 // ── Which config keys name a path, and of which kind ──────────────────────

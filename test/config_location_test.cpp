@@ -53,6 +53,43 @@ TEST(ConfigLocation, OtherConfigsAreSavedWhereTheyWereRead) {
       config_save_path(kResources + "/x/koncepcja.cfg", kResources, kProfile));
 }
 
+TEST(ConfigLocation, AFileThatCannotBeWrittenIsSavedToTheProfile) {
+  const std::string etc = "/etc/koncepcja.cfg";
+  const auto read_only = [](const std::string&) { return true; };
+  const auto writable = [](const std::string&) { return false; };
+  EXPECT_EQ(kProfile, config_writable_save_path(etc, kProfile, read_only));
+  EXPECT_EQ(kProfile, config_writable_save_path("", kProfile, writable));
+  // root, or a member of the group that may write it
+  EXPECT_EQ(etc, config_writable_save_path(etc, kProfile, writable));
+  EXPECT_EQ(kProfile, config_writable_save_path(kProfile, kProfile, read_only));
+  EXPECT_EQ(etc, config_writable_save_path(etc, "", read_only));
+  EXPECT_EQ("", config_writable_save_path("", "", writable));
+}
+
+TEST(ConfigLocation, AnAutomaticSaveMovesOnlyTheSystemFileOrNone) {
+  const std::string etc = "/etc/koncepcja.cfg";
+  EXPECT_TRUE(config_autosave_may_move("", etc));
+  EXPECT_TRUE(config_autosave_may_move(etc, etc));
+  EXPECT_FALSE(config_autosave_may_move("/games/koncepcja.cfg", etc));
+}
+
+TEST(ConfigLocation, TheFilesReadBeforeTheWindowsProfile) {
+  const auto before = [](const char* path) {
+    return config_is_read_before_appdata(path, "C:/xdg", "C:/home");
+  };
+  EXPECT_TRUE(before("C:/xdg/koncepcja/koncepcja.cfg"));
+  EXPECT_TRUE(before("C:/xdg/koncepcja.cfg"));
+  EXPECT_TRUE(before("C:/home/.config/koncepcja/koncepcja.cfg"));
+  EXPECT_TRUE(before("C:/home/.config/koncepcja.cfg"));
+  EXPECT_TRUE(before("C:/home/.koncepcja.cfg"));
+  EXPECT_FALSE(before("C:/home/games/koncepcja.cfg"));
+  EXPECT_FALSE(before("C:/appdata/konCePCja/koncepcja.cfg"));
+  EXPECT_FALSE(before(""));
+  EXPECT_FALSE(
+      config_is_read_before_appdata("/koncepcja.cfg", nullptr, nullptr));
+  EXPECT_FALSE(config_is_read_before_appdata("/koncepcja.cfg", "", ""));
+}
+
 TEST(ConfigLocation, NoBundleNoProfileOrNoConfigKeepsThePath) {
   const std::string bundle_cfg = kResources + "/koncepcja.cfg";
   EXPECT_EQ(bundle_cfg, config_save_path(bundle_cfg, "", kProfile));

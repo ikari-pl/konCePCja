@@ -31,13 +31,13 @@ void koncpc_mru_push(std::vector<std::string>& list, const std::string& path) {
   // write-back here is cheap. Use the intent-preserving path so a failed
   // printer_start() or live fullscreen toggle cannot poison the file
   // (Options▸Save is the deliberate path that captures new intent).
-  koncpc_save_configuration_preserving_intent();
+  koncpc_autosave_configuration();
 }
 
 void koncpc_mru_save_deferred() {
   if (!g_save_deferred) return;
   g_save_deferred = false;
-  koncpc_save_configuration_preserving_intent();
+  koncpc_autosave_configuration();
 }
 
 void koncpc_mru_forget_deferred() { g_save_deferred = false; }

@@ -321,15 +321,9 @@ Pick one:
 | `konCePCja-<version>-x86_64.AppImage`, `konCePCja-<version>-aarch64.AppImage` | Any other distribution (Fedora, Arch, openSUSE, …) with glibc 2.35 or newer, or when you don’t want to install anything | `chmod +x konCePCja-*.AppImage` and run it. Nothing is installed; deleting the file removes it |
 | `koncepcja-v<version>.tar.bz2` | Building it yourself | See [INSTALL.md](INSTALL.md) |
 
-To keep the settings you change in the app, give yourself a config file of
-your own first (otherwise konCePCja tries to save into a file it cannot
-write):
-
-```
-mkdir -p ~/.config/koncepcja
-cp /etc/koncepcja.cfg ~/.config/koncepcja/      # .deb
-touch ~/.config/koncepcja/koncepcja.cfg         # AppImage
-```
+The settings you change in the app are saved to
+`~/.config/koncepcja/koncepcja.cfg`, which the first save makes for you (for
+the `.deb`, from a copy of `/etc/koncepcja.cfg`). Later starts read that file.
 
 ### From source
 

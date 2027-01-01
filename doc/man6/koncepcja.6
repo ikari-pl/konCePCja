@@ -47,9 +47,9 @@ When launched, konCePCja will look for a configuration file in several locations
 konCePCja will use the first valid file it finds. If no configuration file is found, a default configuration will be used.
 .PP
 The configuration file contains various configuration parameters, some of which can be modified from the GUI.
-When saving the configuration from the GUI, it will be written in the configuration file following the same order than previously described, except for the addition of the write permission condition.
+The configuration is saved to the file it was read from. When that file cannot be written, or none was found, it is saved to \fB$XDG_CONFIG_HOME/koncepcja/koncepcja.cfg\fR or \fB$HOME/.config/koncepcja/koncepcja.cfg\fR (on Windows \fB%APPDATA%\ekonCePCja\ekoncepcja.cfg\fR), which later starts read. The automatic saves, on exit and when a file is opened, do so only for \fB/etc/koncepcja.cfg\fR or when no file was found. A file specified with \fB\-\-cfg_file\fR is never replaced by another: when it is read-only, saving fails.
 .PP
-Most of the configuration file entries are commented in the configuration file provided by default with konCePCja. However, when overwriting the configuration file from the emulator menu, all comments will be lost.
+Most of the configuration file entries are commented in the configuration file provided by default with konCePCja. Saving from the emulator keeps the comments.
 .RE
 
 .PP
@@ -166,6 +166,8 @@ This manual page covers ikari's fork of konCePCja.
 The screen capture code uses driedfruit SDL_SavePNG code (https://github.com/driedfruit/SDL_SavePNG).
 
 .SH FILES
+$HOME/.config/koncepcja/koncepcja.cfg
+.br
 $HOME/.koncepcja.cfg
 .br
 /etc/koncepcja.cfg
