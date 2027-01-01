@@ -3729,8 +3729,10 @@ void apply_device_config(const t_CPC& CPC) {
     silicon_disc_init(g_silicon_disc);
   }
   g_amdrum.enabled = d.amdrum;
-  g_drive_sounds.disk_enabled = d.disk_sounds;
-  g_drive_sounds.tape_enabled = d.tape_sounds;
+  auto output = g_drive_sounds.output;
+  output.disk_enabled = d.disk_sounds;
+  output.tape_enabled = d.tape_sounds;
+  drive_sounds_set_output(output);
   g_smartwatch.enabled = d.smartwatch;
   g_amx_mouse.enabled = d.amx_mouse;
   g_symbiface.enabled = d.symbiface;
@@ -3761,8 +3763,8 @@ void capture_device_config(t_CPC& CPC) {
   t_DeviceConfig& d = CPC.devices;
   d.silicon_disc = g_silicon_disc.enabled;
   d.amdrum = g_amdrum.enabled;
-  d.disk_sounds = g_drive_sounds.disk_enabled;
-  d.tape_sounds = g_drive_sounds.tape_enabled;
+  d.disk_sounds = g_drive_sounds.output.disk_enabled;
+  d.tape_sounds = g_drive_sounds.output.tape_enabled;
   d.smartwatch = g_smartwatch.enabled;
   d.amx_mouse = g_amx_mouse.enabled;
   d.symbiface = g_symbiface.enabled;

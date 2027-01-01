@@ -102,6 +102,11 @@ volume=80         ; 0-100
 playback_rate=2   ; fixed: the emulated machine's sound is 44100 Hz stereo
 ```
 
+In *Settings ▸ Audio*, *Volume* controls the CPC sound. Use *Disk volume*
+and *Tape hiss volume* for the two effects. Both start at 40% on a fresh
+installation. If you saved a single level in the Drive Sound Lab, both
+sliders start at that level.
+
 == Updates
 
 #idx("updates")The konCePCja builds published on the project's release

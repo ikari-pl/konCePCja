@@ -4231,12 +4231,17 @@ void DevToolsUI::render_drive_sound_lab() {
 
   // ── Output (live — no re-bake) ──
   ImGui::SeparatorText("Output");
-  ImGui::SliderInt("Volume", &g_drive_sounds.volume, 0, 100);
-  ImGui::SliderFloat("Pan (L bias)", &g_drive_sounds.pan_left, 0.0f, 1.0f,
-                     "%.2f");
-  ImGui::Checkbox("Disk enabled", &g_drive_sounds.disk_enabled);
+  auto output = g_drive_sounds.output;
+  bool changed = ImGui::SliderInt("Disk volume", &output.disk_volume, 0, 100,
+                                  "%d%%", ImGuiSliderFlags_AlwaysClamp);
+  changed |= ImGui::SliderInt("Tape hiss volume", &output.tape_volume, 0, 100,
+                              "%d%%", ImGuiSliderFlags_AlwaysClamp);
+  changed |= ImGui::SliderFloat("Pan (L bias)", &output.pan_left, 0.0f, 1.0f,
+                                "%.2f", ImGuiSliderFlags_AlwaysClamp);
+  changed |= ImGui::Checkbox("Disk enabled", &output.disk_enabled);
   ImGui::SameLine();
-  ImGui::Checkbox("Tape enabled", &g_drive_sounds.tape_enabled);
+  changed |= ImGui::Checkbox("Tape enabled", &output.tape_enabled);
+  if (changed) drive_sounds_set_output(output);
   ImGui::SameLine();
   ImGui::TextDisabled("(?)");
   if (ImGui::IsItemHovered())

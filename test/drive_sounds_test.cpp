@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <string>
+#include <utility>
 
 #include "gtest/gtest.h"
 
@@ -68,8 +69,9 @@ TEST(DriveSounds, DefaultsMatchTunedProfile) {
   EXPECT_FLOAT_EQ(p.tape_lpf, 0.70f);
   EXPECT_FLOAT_EQ(p.tape_gain, 2000.0f);
 
-  DriveSounds d;  // live playback defaults
-  EXPECT_EQ(d.volume, 40);
+  DriveSoundOutput d;  // live playback defaults
+  EXPECT_EQ(d.disk_volume, 40);
+  EXPECT_EQ(d.tape_volume, 40);
   EXPECT_FLOAT_EQ(d.pan_left, 0.80f);
 }
 
@@ -77,20 +79,23 @@ TEST(DriveSounds, DefaultsMatchTunedProfile) {
 // order drifting out of sync with the struct.
 TEST(DriveSounds, ParamsRoundTrip) {
   set_distinctive(g_drive_sounds.params);
-  g_drive_sounds.volume = 55;
-  g_drive_sounds.pan_left = 0.5f;
+  g_drive_sounds.output.disk_volume = 55;
+  g_drive_sounds.output.tape_volume = 23;
+  g_drive_sounds.output.pan_left = 0.5f;
 
   const std::string blob = drive_sounds_params_to_string();
 
   // Wipe to defaults, then restore from the serialized blob.
   g_drive_sounds.params = DriveSoundParams{};
-  g_drive_sounds.volume = 0;
-  g_drive_sounds.pan_left = 1.0f;
+  g_drive_sounds.output.disk_volume = 0;
+  g_drive_sounds.output.tape_volume = 0;
+  g_drive_sounds.output.pan_left = 1.0f;
   drive_sounds_params_from_string(blob);
 
   const DriveSoundParams& p = g_drive_sounds.params;
-  EXPECT_EQ(g_drive_sounds.volume, 55);
-  EXPECT_NEAR(g_drive_sounds.pan_left, 0.5f, 1e-4);
+  EXPECT_EQ(g_drive_sounds.output.disk_volume, 55);
+  EXPECT_EQ(g_drive_sounds.output.tape_volume, 23);
+  EXPECT_NEAR(g_drive_sounds.output.pan_left, 0.5f, 1e-4);
   EXPECT_NEAR(p.motor_len_s, 1.25f, 1e-4);
   EXPECT_NEAR(p.motor_f0, 73.0f, 1e-3);
   EXPECT_NEAR(p.motor_a0, 0.6f, 1e-4);
@@ -109,17 +114,62 @@ TEST(DriveSounds, ParamsRoundTrip) {
   EXPECT_NEAR(p.tape_gain, 3000.0f, 0.1);
 }
 
+TEST(DriveSounds, LegacyPresetSetsBothVolumes) {
+  const auto saved = drive_sounds_params_to_string();
+  drive_sounds_params_from_string(
+      "v1,67,0.7000,0.9000,43.6000,0.4000,0.6700,0.1220,0.2430,1778.0,"
+      "69.00,208.00,33.00,0.1110,8000.0,2.0000,1.0000,0.7000,2100.0");
+  EXPECT_EQ(67, g_drive_sounds.output.disk_volume);
+  EXPECT_EQ(67, g_drive_sounds.output.tape_volume);
+  EXPECT_FLOAT_EQ(2100.0f, g_drive_sounds.params.tape_gain);
+  const auto upgraded = drive_sounds_params_to_string();
+  drive_sounds_reset_tuning();
+  drive_sounds_params_from_string(upgraded);
+  EXPECT_EQ(67, g_drive_sounds.output.disk_volume);
+  EXPECT_EQ(67, g_drive_sounds.output.tape_volume);
+  drive_sounds_params_from_string(saved);
+}
+
+TEST(DriveSounds, LiveVolumesSeparateMotorAndSeekFromHiss) {
+  auto saved = std::move(g_drive_sounds);
+  g_drive_sounds = DriveSounds{};
+  g_drive_sounds.motor_samples = {1000};
+  g_drive_sounds.seek_samples = {200, 200, 200, 200};
+  g_drive_sounds.tape_samples = {-400};
+  drive_sounds_set_output({true, true, 50, 25, 0.5f});
+  drive_sounds_motor(true);
+  drive_sounds_seek();
+  drive_sounds_tape(true);
+
+  int16_t stereo[2] = {};
+  drive_sounds_fill_stereo(stereo, 1);
+  EXPECT_EQ(500, stereo[1]);  // (1000 + 200) * .5 - 400 * .25
+  EXPECT_EQ(250, stereo[0]);
+  drive_sounds_set_output({true, true, 0, 100});
+  EXPECT_EQ(-400, drive_sounds_next_sample());
+  drive_sounds_set_output({true, true, 100, 0});
+  EXPECT_EQ(1200, drive_sounds_next_sample());
+  drive_sounds_set_output({true, true, 0, 0});
+  EXPECT_EQ(0, drive_sounds_next_sample());
+  drive_sounds_set_output({true, true, 100, 100});
+  EXPECT_EQ(600, drive_sounds_next_sample()) << "the muted seek finished";
+  g_drive_sounds = std::move(saved);
+}
+
 // Malformed / empty input must be a no-op (leave the current tuning intact),
 // never a partial-parse or crash — a corrupt config line can't wipe the sound.
 TEST(DriveSounds, FromStringRejectsMalformed) {
   set_distinctive(g_drive_sounds.params);
-  const float f0_before = g_drive_sounds.params.motor_f0;
+  const auto before = drive_sounds_params_to_string();
 
   drive_sounds_params_from_string("");              // empty
   drive_sounds_params_from_string("not,a,tuning");  // wrong tag, too short
   drive_sounds_params_from_string("v1,1,2,3");      // right tag, too few fields
 
-  EXPECT_FLOAT_EQ(g_drive_sounds.params.motor_f0, f0_before);
+  const auto partial = before.substr(0, before.rfind(','));
+  drive_sounds_params_from_string(partial);
+  drive_sounds_params_from_string(partial + ",bad");
+  EXPECT_EQ(before, drive_sounds_params_to_string());
 }
 
 // Regenerate must bake buffers whose lengths follow the length knobs, and
@@ -149,8 +199,8 @@ TEST(DriveSounds, RegenerateHonoursLengthsAndMask) {
 // Turning the sounds off silences a running motor or tape at once, and a motor
 // that stops meanwhile stays silent when they come back.
 TEST(DriveSounds, TheSwitchesSilenceWhatIsPlaying) {
-  const bool saved_disk = g_drive_sounds.disk_enabled;
-  const bool saved_tape = g_drive_sounds.tape_enabled;
+  const bool saved_disk = g_drive_sounds.output.disk_enabled;
+  const bool saved_tape = g_drive_sounds.output.tape_enabled;
   drive_sounds_init(kGenRate);
   const auto audible = [] {
     int peak = 0;
@@ -158,38 +208,44 @@ TEST(DriveSounds, TheSwitchesSilenceWhatIsPlaying) {
       peak = std::max(peak, std::abs(int{drive_sounds_next_sample()}));
     return peak > 0;
   };
-  g_drive_sounds.disk_enabled = g_drive_sounds.tape_enabled = true;
+  g_drive_sounds.output.disk_enabled = g_drive_sounds.output.tape_enabled =
+      true;
   drive_sounds_motor(true);
   EXPECT_TRUE(audible());
-  g_drive_sounds.disk_enabled = false;
+  drive_sounds_seek();
+  auto muted = g_drive_sounds.output;
+  muted.disk_enabled = false;
+  drive_sounds_set_output(muted);
   EXPECT_FALSE(audible());
-  g_drive_sounds.disk_enabled = true;
+  g_drive_sounds.output.disk_enabled = true;
   EXPECT_TRUE(audible()) << "the motor still turns";
-  g_drive_sounds.disk_enabled = false;
+  g_drive_sounds.output.disk_enabled = false;
   drive_sounds_motor(false);
-  g_drive_sounds.disk_enabled = true;
+  g_drive_sounds.output.disk_enabled = true;
   EXPECT_FALSE(audible()) << "the motor stopped meanwhile";
 
   drive_sounds_tape(true);
   EXPECT_TRUE(audible());
-  g_drive_sounds.tape_enabled = false;
+  g_drive_sounds.output.tape_enabled = false;
   drive_sounds_tape(false);
-  g_drive_sounds.tape_enabled = true;
+  g_drive_sounds.output.tape_enabled = true;
   EXPECT_FALSE(audible()) << "the tape stopped meanwhile";
 
-  g_drive_sounds.disk_enabled = saved_disk;
-  g_drive_sounds.tape_enabled = saved_tape;
+  g_drive_sounds.output.disk_enabled = saved_disk;
+  g_drive_sounds.output.tape_enabled = saved_tape;
 }
 
 TEST(DriveSoundParams, ResetGivesTheShippedTuning) {
   set_distinctive(g_drive_sounds.params);
-  g_drive_sounds.volume = 7;
-  g_drive_sounds.pan_left = 0.1f;
+  g_drive_sounds.output.disk_volume = 7;
+  g_drive_sounds.output.tape_volume = 85;
+  g_drive_sounds.output.pan_left = 0.1f;
   drive_sounds_reset_tuning();
   std::string const after_reset = drive_sounds_params_to_string();
 
   g_drive_sounds.params = DriveSoundParams{};
-  g_drive_sounds.volume = DriveSounds{}.volume;
-  g_drive_sounds.pan_left = DriveSounds{}.pan_left;
+  g_drive_sounds.output.disk_volume = DriveSoundOutput{}.disk_volume;
+  g_drive_sounds.output.tape_volume = DriveSoundOutput{}.tape_volume;
+  g_drive_sounds.output.pan_left = DriveSoundOutput{}.pan_left;
   EXPECT_EQ(drive_sounds_params_to_string(), after_reset);
 }

@@ -13,6 +13,7 @@
 
 #include "argparse.h"
 #include "configuration.h"
+#include "drive_sounds.h"
 #include "headless_imgui.h"
 #include "hw_views.h"
 #include "imgui.h"
@@ -177,6 +178,29 @@ TEST_F(SettingsRenderTest, OpensWithTheTabsAndTheButtonsInView) {
   ASSERT_NE(nullptr, body());
   EXPECT_FLOAT_EQ(0.0f, body()->ScrollMax.y)
       << "the General tab must fit the default size";
+}
+
+TEST_F(SettingsRenderTest, CancelRestoresBothLiveDriveVolumes) {
+  const auto before = g_drive_sounds.output;
+  open_tab(4);  // Audio
+  const auto nudge = [&](const char* label, int volume) {
+    press_in_tab(label);
+    const auto key = volume == 100 ? ImGuiKey_LeftArrow : ImGuiKey_RightArrow;
+    ImGui::GetIO().AddKeyEvent(key, true);
+    draw();
+    ImGui::GetIO().AddKeyEvent(key, false);
+    draw();
+  };
+  nudge("Disk volume", before.disk_volume);
+  EXPECT_NE(before.disk_volume, g_drive_sounds.output.disk_volume);
+  EXPECT_EQ(before.tape_volume, g_drive_sounds.output.tape_volume);
+  const int disk = g_drive_sounds.output.disk_volume;
+  nudge("Tape hiss volume", before.tape_volume);
+  EXPECT_NE(before.tape_volume, g_drive_sounds.output.tape_volume);
+  EXPECT_EQ(disk, g_drive_sounds.output.disk_volume);
+  press("Cancel");
+  EXPECT_EQ(before.disk_volume, g_drive_sounds.output.disk_volume);
+  EXPECT_EQ(before.tape_volume, g_drive_sounds.output.tape_volume);
 }
 
 TEST_F(SettingsRenderTest, LargeTextDoesNotMakeItWiderThanTheMainWindow) {

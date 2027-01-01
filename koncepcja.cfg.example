@@ -173,7 +173,7 @@ bits=1
 #   1: Use stereo sound
 stereo=1
 # volume
-#   Audio volume
+#   CPC sound volume
 #   Integer number ranging from 0 (silent) to 100 (very loud)
 volume=80
 # stereo_width
@@ -188,6 +188,8 @@ channel_b=45
 #   0: No Digiblaster/soundplayer device attached to the printer port
 #   1: Digiblaster/soundplayer device attached to the printer port
 pp_device=0
+# Settings > Audio stores both effect volumes in the drivesnd_params preset.
+# To copy the preset, use F12 > Hardware > Drive Sound Lab > Copy config line.
 disk_sounds=1
 tape_sounds=1
 
