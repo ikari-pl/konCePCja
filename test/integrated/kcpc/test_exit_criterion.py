@@ -28,6 +28,7 @@ Exit status 0 when every run passed.
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -67,7 +68,12 @@ def guard_core(cmd: List[str]) -> int:
                 try:
                     os.read(0, 1)
                 finally:
-                    core.kill()
+                    # SIGTERM lets a responsive core unlink its frame ring.
+                    # A hung core must still die even if the test is gone.
+                    fallback = threading.Timer(2.0, core.kill)
+                    fallback.daemon = True
+                    fallback.start()
+                    core.terminate()
 
             try:
                 threading.Thread(target=watch_parent, daemon=True).start()
@@ -216,7 +222,10 @@ def check_parent_exit(exe: Path, mode: str) -> None:
                 except ConnectionResetError:
                     pass
         code = core.proc.wait(timeout=IO_TIMEOUT_S)
-        assert code != 0, 'expected a killed core'
+        if os.name == 'posix':
+            assert code == 128 + signal.SIGTERM, code
+        else:
+            assert code != 0, 'expected a terminated core'
     finally:
         core.stop()
 
