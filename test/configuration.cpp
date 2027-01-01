@@ -2066,6 +2066,27 @@ TEST_F(ConfigNotWritableTest, AReadOnlyFileUnderHomeReportsTheFailure) {
 }
 #endif
 
+TEST_F(ConfigNotWritableTest, AFailedLayoutCopyCanBeRetried) {
+  const auto dir = root_ / "cwd";
+  const auto cfg = dir / "koncepcja.cfg";
+  write_file(cfg, "[system]\nmodel=1\n");
+  write_file(dir / "layouts" / "mine.ini", "mine");
+  if (!make_read_only(cfg)) GTEST_SKIP() << "this user writes to any file";
+  const auto layouts = profile().parent_path() / "layouts";
+  write_file(layouts, "blocked");
+  start("", cfg.string());
+  EXPECT_EQ(cfg, std::filesystem::path(koncpc_config_sidecar_file()));
+  EXPECT_FALSE(koncpc_save_configuration_preserving_intent());
+  EXPECT_FALSE(std::filesystem::exists(profile()));
+  EXPECT_EQ("blocked", text_of(layouts));
+  std::filesystem::remove(layouts);
+  start("", getConfigurationFilename());
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  EXPECT_EQ("mine", text_of(layouts / "mine.ini"));
+  EXPECT_EQ("mine", text_of(dir / "layouts" / "mine.ini"));
+  expect_found(profile());
+}
+
 // The window layouts follow, as the user's own files.
 TEST_F(ConfigNotWritableTest, TheSidecarsFollowAndAreWritable) {
   auto const dir = root_ / "cwd";

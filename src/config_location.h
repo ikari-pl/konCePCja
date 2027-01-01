@@ -68,33 +68,9 @@ inline bool config_is_read_before_appdata(const std::string& path,
 // DevTools layouts) along when its place moves. A file that is there already
 // stays; the originals are left where they are. The copies are the user's own:
 // they do not stay read-only when the originals are.
-inline void copy_config_sidecars(const std::filesystem::path& from,
-                                 const std::filesystem::path& to) {
-  namespace fs = std::filesystem;
-  std::error_code ec;
-  const auto copy_one = [](const fs::path& src, const fs::path& dst) {
-    std::error_code e;
-    if (fs::copy_file(src, dst, fs::copy_options::skip_existing, e)) {
-      fs::permissions(dst, fs::perms::owner_read | fs::perms::owner_write,
-                      fs::perm_options::add, e);
-    }
-  };
-  if (fs::exists(from / "imgui.ini", ec)) {
-    copy_one(from / "imgui.ini", to / "imgui.ini");
-  }
-  if (!fs::is_directory(from / "layouts", ec)) return;
-  fs::create_directories(to / "layouts", ec);
-  for (fs::recursive_directory_iterator it(from / "layouts", ec), end;
-       !ec && it != end; it.increment(ec)) {
-    const fs::path dst = to / it->path().lexically_relative(from);
-    std::error_code e;
-    if (it->is_directory(e)) {
-      fs::create_directories(dst, e);
-    } else {
-      copy_one(it->path(), dst);
-    }
-  }
-}
+// False leaves the original location active so the next launch can retry.
+bool copy_config_sidecars(const std::filesystem::path& from,
+                          const std::filesystem::path& to);
 
 // The file a save of `loaded` should write: `profile_path` when `loaded`
 // lies directly in `bundle_resources_dir` (the running bundle's

@@ -3674,6 +3674,69 @@ bool copy_config(const std::string& from, const std::string& to,
 }
 }  // namespace
 
+bool copy_config_sidecars(const std::filesystem::path& from,
+                          const std::filesystem::path& to) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const auto copy_one = [&](const fs::path& src, const fs::path& dst) {
+    const auto status = fs::symlink_status(dst, ec);
+    if (fs::exists(status)) return fs::is_regular_file(status);
+    if (status.type() != fs::file_type::not_found) return false;
+    std::vector<uint8_t> bytes;
+    if (!disc_read_file(src.string(), bytes)) return false;
+    // Create exclusively. Only a file we created may be removed on a short
+    // write. A partial layout must never count as a successful earlier copy.
+    FILE* out = fopen(dst.string().c_str(), "wbx");
+    if (out == nullptr) return false;
+    const bool whole = bytes.empty() || fwrite(bytes.data(), 1, bytes.size(),
+                                               out) == bytes.size();
+    if (fclose(out) == 0 && whole) return true;
+    fs::remove(dst, ec);
+    return false;
+  };
+  const auto ini = fs::status(from / "imgui.ini", ec);
+  if (ini.type() != fs::file_type::not_found &&
+      (!fs::is_regular_file(ini) ||
+       !copy_one(from / "imgui.ini", to / "imgui.ini")))
+    return false;
+  const auto layouts = from / "layouts";
+  const auto status = fs::status(layouts, ec);
+  if (status.type() == fs::file_type::not_found) return true;
+  if (!fs::is_directory(status)) return false;
+  fs::create_directories(to / "layouts", ec);
+  if (ec) return false;
+  for (fs::recursive_directory_iterator it(layouts, ec), end; !ec && it != end;
+       it.increment(ec)) {
+    const fs::path dst = to / it->path().lexically_relative(from);
+    const auto entry = it->symlink_status(ec);
+    if (ec) return false;
+    if (fs::is_directory(entry)) {
+      fs::create_directories(dst, ec);
+      if (ec) return false;
+    } else if (!fs::is_regular_file(entry) || !copy_one(it->path(), dst)) {
+      return false;
+    }
+  }
+  return !ec;
+}
+
+namespace {
+bool prepare_config_sidecars(const std::string& cfg,
+                             const std::string& target) {
+  if (cfg.empty() || target == cfg) return true;
+#ifndef _WIN32
+  // Bundle migration handles these. A new -c file is a separate choice.
+  if (!args.cfgFilePath.empty() || is_shipped_template(cfg)) return true;
+#endif
+  if (copy_config_sidecars(std::filesystem::path(cfg).parent_path(),
+                           std::filesystem::path(target).parent_path()))
+    return true;
+  LOG_ERROR("Cannot copy window layouts from beside '" << cfg << "' to beside '"
+                                                       << target << "'");
+  return false;
+}
+}  // namespace
+
 std::string koncpc_config_write_path(const std::string& path) {
   std::string target = koncpc_config_save_target(path);
   if (target == path) return path;
@@ -3687,6 +3750,8 @@ std::string koncpc_config_write_path(const std::string& path) {
   // With no configuration read there is nothing to copy: the save writes a
   // new file.
   if (is_new && !path.empty()) {
+    // Publishing the profile first would hide the original layouts on restart.
+    if (!prepare_config_sidecars(path, target)) return {};
     // The file read is the template: comments, keys this build does not
     // set and the bundle's relative paths all carry over, and the save then
     // edits the copy (saveConfiguration() reads before it writes).
@@ -3714,17 +3779,7 @@ std::string koncpc_config_sidecar_file() {
     std::error_code ec;
     std::filesystem::create_directories(
         std::filesystem::path(target).parent_path(), ec);
-#ifdef _WIN32
-    const bool copy = !cfg.empty();
-#else
-    // Those in the app bundle are moved by migrate_bundle_settings().
-    const bool copy =
-        !cfg.empty() && args.cfgFilePath.empty() && !is_shipped_template(cfg);
-#endif
-    if (copy) {
-      copy_config_sidecars(std::filesystem::path(cfg).parent_path(),
-                           std::filesystem::path(target).parent_path());
-    }
+    if (!prepare_config_sidecars(cfg, target)) return cfg;
   }
   return target;
 }
@@ -3838,7 +3893,7 @@ bool koncpc_save_live_configuration(const std::string& path,
   capture_device_config(CPC);
   if (serial_override != nullptr) CPC.devices.serial = *serial_override;
   const std::string target = koncpc_config_write_path(path);
-  if (!saveConfiguration(CPC, target, intent)) return false;
+  if (target.empty() || !saveConfiguration(CPC, target, intent)) return false;
   // Until the first successful write, a session that loaded no file still
   // has none to show in Settings or publish to IPC.
   if (g_config_file != target &&
