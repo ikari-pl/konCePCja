@@ -236,7 +236,14 @@ TEST(BridgeStop, ClosesTheRecordingStreamBeforeARebuild) {
   const bool up = SDL_InitSubSystem(SDL_INIT_AUDIO);
   SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
   if (!up) GTEST_SKIP() << SDL_GetError();
+  std::string error;
+  EXPECT_FALSE(tape_line_in_start(0, &error, [](SDL_AudioStream*) {
+    return SDL_SetError("forced resume failure");
+  }));
+  EXPECT_EQ("forced resume failure", error);
+  EXPECT_FALSE(tape_line_in_active());
   EXPECT_TRUE(tape_line_in_start(0));
+  EXPECT_TRUE(tape_line_in_active());
   subcycle_bridge_machine()->tape_line_in(true);
   rom.stop();
   EXPECT_FALSE(tape_line_in_active());

@@ -170,29 +170,23 @@ void tape_line_out_pump(subcycle::Machine& machine) {
                            static_cast<int>(frames.size() * sizeof(int16_t)));
 }
 
-bool tape_line_in_start(int channel) {
+bool tape_line_in_start(int channel, std::string* error,
+                        decltype(&SDL_ResumeAudioStreamDevice) resume) {
   tape_line_in_stop();
   SDL_AudioSpec want{};
   want.format = SDL_AUDIO_S16LE;
   want.channels = 2;
   want.freq = g_rate;
-  g_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_RECORDING,
-                                       &want, nullptr, nullptr);
-  if (g_stream == nullptr) {
-    LOG_ERROR("tape line-in: no recording device: " << SDL_GetError());
-    return false;
-  }
-  if (!SDL_ResumeAudioStreamDevice(g_stream)) {
-    LOG_ERROR("tape line-in: cannot start recording: " << SDL_GetError());
-    tape_line_in_stop();
+  auto* const stream = SDL_OpenAudioDeviceStream(
+      SDL_AUDIO_DEVICE_DEFAULT_RECORDING, &want, nullptr, nullptr);
+  if (!stream || !resume(stream)) {
+    if (error) *error = SDL_GetError();
+    if (stream) SDL_DestroyAudioStream(stream);
     return false;
   }
   g_channel = channel;
   g_schmitt = Schmitt{};
-  LOG_INFO("tape line-in: recording (channel " << (channel == 0   ? "left"
-                                                   : channel == 1 ? "right"
-                                                                  : "mix")
-                                               << ")");
+  g_stream = stream;
   return true;
 }
 
@@ -246,8 +240,8 @@ namespace {
 float g_out_volume = 0.35f;  // same default as the SDL build
 }  // namespace
 
-bool tape_line_in_start(int /*channel*/) {
-  LOG_ERROR("tape line-in: no audio devices in this build");
+bool tape_line_in_start(int /*channel*/, std::string* error) {
+  if (error) *error = "no audio devices in this build";
   return false;
 }
 void tape_line_in_stop() {}

@@ -7,13 +7,26 @@
 #ifndef KONCPC_TAPE_LINE_IN_H
 #define KONCPC_TAPE_LINE_IN_H
 
+#include <string>
+
+#ifdef KONCPC_SDL
+#include <SDL3/SDL_audio.h>
+#endif
+
 namespace subcycle {
 class Machine;
 }
 
 /* Open the default recording device (stereo s16). Returns false when no
  * recording device is available. channel: 0 = left, 1 = right, 2 = mix. */
-bool tape_line_in_start(int channel);
+// The caller can log the error after releasing the pause lease.
+#ifdef KONCPC_SDL
+bool tape_line_in_start(int channel, std::string* error = nullptr,
+                        decltype(&SDL_ResumeAudioStreamDevice) resume =
+                            SDL_ResumeAudioStreamDevice);
+#else
+bool tape_line_in_start(int channel, std::string* error = nullptr);
+#endif
 void tape_line_in_stop();
 bool tape_line_in_active();
 
