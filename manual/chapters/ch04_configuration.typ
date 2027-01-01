@@ -49,9 +49,10 @@ next to your profile configuration. Files
 of yours that lie among the app's own, for example snapshots directly in its
 `rom/` folder, are not moved, and neither is a folder that another setting
 still uses, such as a ROM slot. Updates stay off until you move those files
-outside the app, adjust the settings and restart. Updates also stay off if serial output, an
-IDE image or the M4 SD folder points inside the app, even if the destination
-is empty. Choose a location outside the app for each of these.
+outside the app, adjust the settings and restart. At startup, konCePCja
+also disables updates if serial output, an IDE image or the M4 SD folder
+points inside the app, even if the destination is empty. Always choose
+locations outside the app, including when changing settings during a session.
 
 If a folder cannot be written, screenshots and snapshots go to that same
 `Application Support` folder. A path value may start with `~/`, which is your

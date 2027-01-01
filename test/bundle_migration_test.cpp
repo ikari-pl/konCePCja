@@ -1,5 +1,8 @@
 // User files in folders the macOS bundle ships (beads-hp2r.15).
 #include <gtest/gtest.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include <filesystem>
 #include <fstream>
@@ -318,6 +321,21 @@ TEST(ConfigLocation, AnotherLetterCaseIsTheSameFolder) {
 }
 
 #ifndef _WIN32
+TEST(ConfigLocation, SearchPermissionAloneCannotVerifyTheSpelling) {
+  ShippedTree t;
+  if (geteuid() == 0 || !fs::exists(t.resources / "DOCS"))
+    GTEST_SKIP() << "needs an unprivileged user and a case-insensitive volume";
+  const auto saved = fs::status(t.resources).permissions();
+  fs::permissions(t.resources, fs::perms::owner_exec);
+  const auto first = t.launch({{"snap_path", "../Resources/DOCS"}});
+  fs::permissions(t.resources, saved);
+  EXPECT_TRUE(first.pending());
+  EXPECT_TRUE(first.retry("snap_path"));
+  EXPECT_EQ("shipped", t.read(t.resources / "docs/ipc-protocol.md"));
+  EXPECT_FALSE(t.launch({}).pending());
+  t.expect_shipped_files_intact();
+}
+
 TEST(ConfigLocation, ProtectBothAnOutputAliasAndItsTargetInsideTheApp) {
   ShippedTree t;
   fs::create_directories(t.user);

@@ -260,13 +260,27 @@ inline std::string config_relocate_out_of_bundle(
 // the only record of the source may be in .pending-bundle-moves.
 inline std::filesystem::file_status bundle_path_status(
     std::filesystem::path root, const std::filesystem::path& relative,
-    std::error_code& ec) {
+    std::error_code& ec, bool verify_spelling = false) {
   namespace fs = std::filesystem;
   auto status = fs::symlink_status(root, ec);
   for (const auto& part : relative) {
     if (ec || fs::is_symlink(status) || !fs::exists(status)) break;
-    root /= part;
-    status = fs::symlink_status(root, ec);
+    const auto child = root / part;
+    status = fs::symlink_status(child, ec);
+    // A searchable directory need not be listable. A successful stat of
+    // DOCS alone cannot prove it is distinct from the shipped docs folder.
+    if (verify_spelling && !ec && fs::exists(status) && part != "." &&
+        part != "..") {
+      fs::directory_iterator it(root, ec), end;
+      while (!ec && it != end && it->path().filename() != part)
+        it.increment(ec);
+      if (ec) break;
+      if (it == end) {
+        ec = std::make_error_code(std::errc::invalid_argument);
+        break;
+      }
+    }
+    root = child;
   }
   return status;
 }
@@ -483,7 +497,10 @@ class BundleMigration {
           problem_ = "Invalid entry in " + file.string();
           return false;
         }
-        saved.insert(source);
+        // An earlier launch may have lacked permission to discover
+        // the spelling on disk. Try again before checking the manifest.
+        saved.insert(bundle_disk_path(source.string(),
+                                      (contents / "Resources").string(), {}));
       }
       if (!in.eof()) {
         problem_ = "Cannot read " + file.string();
@@ -648,8 +665,8 @@ inline void inspect_bundle_source(const std::filesystem::path& root,
                                   const ShippedFiles* shipped = nullptr) {
   namespace fs = std::filesystem;
   std::error_code ec;
-  const auto status =
-      bundle_path_status(root, src.lexically_relative(root), ec);
+  const auto status = bundle_path_status(root, src.lexically_relative(root), ec,
+                                         shipped != nullptr);
   if (ec == std::errc::no_such_file_or_directory) return;
   if (ec || fs::is_symlink(status)) {
     out.failed.push_back(src.string() + ": linked or inaccessible path");
