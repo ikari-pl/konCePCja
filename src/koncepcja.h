@@ -1139,14 +1139,11 @@ bool autotype_waitbreak_in_flight();
 //  - $HOME/.koncepcja.cfg
 //  - /etc/koncepcja.cfg
 std::string getConfigurationFilename();
-// The file this session loaded, or what the lookup above finds when it loaded
-// none. The file every save passes on. Main thread.
-std::string koncpc_config_file_in_use();
 // The file a save of `path` writes: the one named with -c, when there is one
 // (made from `path` when it does not exist yet). On macOS, a config read from
 // the running app bundle (Contents/Resources) is written to the profile config
 // instead (config_location.h): the first such call copies the bundle file
-// there, and from then on koncpc_config_file() names the profile file. The
+// there. After a successful save koncpc_config_file() names the new file. The
 // same goes, without -c, for a file this user cannot write and for no file
 // (an empty `path`). Otherwise, and when the copy fails, `path` itself. Main
 // thread.

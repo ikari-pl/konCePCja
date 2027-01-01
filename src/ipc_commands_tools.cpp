@@ -444,7 +444,7 @@ std::string cmd_config(const Words& parts, const std::string& line) {
     }
     switch (result) {
       case IpcConfigSaveResult::Ok: {
-        // koncpc_config_write_path() republished the file when it is not
+        // koncpc_save_live_configuration() republished the file when it is not
         // the one that was read: name the one written.
         std::scoped_lock const lock(g_ipc_config_file.mutex);
         return "OK saved to " + g_ipc_config_file.path + "\n";

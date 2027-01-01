@@ -1817,7 +1817,7 @@ TEST_F(ConfigNotWritableTest, OnlyAnAskedForSaveMovesAFileOfSomeFolder) {
   EXPECT_FALSE(std::filesystem::exists(profile()));
 
   // Settings Save, and from then on the automatic ones follow.
-  ASSERT_TRUE(koncpc_save_live_configuration(koncpc_config_file_in_use()));
+  ASSERT_TRUE(koncpc_save_live_configuration(koncpc_config_file()));
   EXPECT_EQ(0, saved_model(profile()));
   CPC.model = 2;
   EXPECT_TRUE(koncpc_autosave_configuration());
@@ -1935,18 +1935,40 @@ TEST_F(ConfigNotWritableTest, ASavedFolderCanBeSetBackAndAHandEditStays) {
 
 // Looking the file up again could find the one beside the program, and go to
 // its folder.
-TEST_F(ConfigLookupTest, ASaveStaysInTheWorkingFolder) {
+TEST_F(ConfigNotWritableTest, ASaveStaysInTheWorkingFolder) {
   auto const loaded = root_ / "home" / "mine.cfg";
   write_file(loaded, "[system]\nmodel=1\n");
   write_file(root_ / "program" / "koncepcja.cfg", "[system]\nmodel=0\n");
   binPath = root_ / "program";
-  t_CPC other;
-  loadConfiguration(other, loaded.string());
+  start("", loaded.string());
   std::filesystem::current_path(root_ / "home");
   auto const before = std::filesystem::current_path();
-  EXPECT_EQ(loaded, std::filesystem::path(koncpc_config_file_in_use()));
+  ASSERT_TRUE(koncpc_save_live_configuration(koncpc_config_file()));
+  EXPECT_EQ(loaded, std::filesystem::path(koncpc_config_file()));
   EXPECT_EQ(before, std::filesystem::current_path());
-  loadConfiguration(other, "");
+}
+
+TEST_F(ConfigNotWritableTest, AnotherSessionMadeTheProfileFirst) {
+  start("", "");
+  write_file(profile(), "[system]\nmodel=1\n");
+  CPC.model = 2;
+  EXPECT_FALSE(koncpc_autosave_configuration());
+  EXPECT_EQ(1, saved_model(profile()));
+  EXPECT_TRUE(koncpc_config_file().empty());
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  EXPECT_EQ(2, saved_model(profile()));
+  EXPECT_EQ(profile(), std::filesystem::path(koncpc_config_file()));
+}
+
+TEST_F(ConfigNotWritableTest, FailedFirstSaveDoesNotPublishAMissingProfile) {
+  start("", "");
+  const auto parent = profile().parent_path();
+  write_file(parent, "not a directory");
+  EXPECT_FALSE(koncpc_save_configuration_preserving_intent());
+  EXPECT_TRUE(koncpc_config_file().empty());
+  std::filesystem::remove(parent);
+  ASSERT_TRUE(koncpc_save_configuration_preserving_intent());
+  EXPECT_EQ(profile(), std::filesystem::path(koncpc_config_file()));
 }
 
 TEST_F(ConfigNotWritableTest, WithNoConfigTheProfileIsMade) {

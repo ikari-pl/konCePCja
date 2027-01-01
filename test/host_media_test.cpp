@@ -552,6 +552,33 @@ TEST_F(HostMediaTest, ASiliconDiscKeptElsewhereIsBroughtAlong) {
   EXPECT_TRUE(fs::is_empty(dir_ / "full"));
 }
 
+TEST_F(HostMediaTest, AFailedSiliconDiscCopyStillRestoresTheOriginal) {
+  if (!ScopedFileSizeLimit::supported()) GTEST_SKIP() << "no file size limit";
+  const char* const name = "silicon-disc.ksdx";
+  const auto kept = dir_ / "hd" / name;
+  silicon_disc_init(g_silicon_disc);
+  g_silicon_disc.data[13] = 0x5A;
+  ASSERT_TRUE(silicon_disc_save(g_silicon_disc, (dir_ / name).string()));
+  silicon_disc_clear(g_silicon_disc);
+  {
+    const ScopedFileSizeLimit full(4096);
+    ASSERT_TRUE(full.active());
+    ASSERT_FALSE(silicon_disc_adopt({dir_}, name, kept));
+  }
+  ASSERT_FALSE(fs::exists(kept));
+  silicon_disc_restore(g_silicon_disc);
+  EXPECT_EQ(0x5A, g_silicon_disc.data[13]);
+  g_silicon_disc.data[27] = 0x33;
+  silicon_disc_store(g_silicon_disc);
+  silicon_disc_clear(g_silicon_disc);
+  silicon_disc_keep_in(kept.string());
+  silicon_disc_restore(g_silicon_disc);
+  EXPECT_EQ(0x5A, g_silicon_disc.data[13]);
+  EXPECT_EQ(0x33, g_silicon_disc.data[27]);
+  ASSERT_TRUE(silicon_disc_load(g_silicon_disc, (dir_ / name).string()));
+  EXPECT_EQ(0, g_silicon_disc.data[27]);
+}
+
 TEST_F(HostMediaTest, ASnapshotLeavesTheSiliconDiscAlone) {
   g_silicon_disc.enabled = true;
   constexpr size_t kFirst = 0x10000 + subcycle::Machine::kSiliconStart;

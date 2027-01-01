@@ -50,9 +50,10 @@ bool silicon_disc_load(SiliconDisc& sd, const std::string& path);
 // The file the disc's contents outlive the process in; "" (the default) for
 // none. Set at startup.
 void silicon_disc_keep_in(const std::string& path);
-// Brings a disc kept elsewhere before to `kept`: a copy of `name` from the
+// Selects `kept` for persistence and copies `name` there from the
 // first of `places` that has it. A file already at `kept` stays, and a copy
-// that fails is logged and leaves nothing there. True when it was copied.
+// that fails is logged. Restore then reads the original, and store retries
+// the copy with the current contents. True if the initial copy succeeded.
 bool silicon_disc_adopt(const std::vector<std::filesystem::path>& places,
                         const std::string& name,
                         const std::filesystem::path& kept);

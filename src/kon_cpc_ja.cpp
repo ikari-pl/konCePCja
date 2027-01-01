@@ -602,7 +602,7 @@ bool koncpc_save_configuration_preserving_intent() {
   // key whose live value EQUALS the loaded one, and a toggled scr_window
   // differs. CPC itself is not touched: other threads read it meanwhile.
   ConfigIntent const intent{g_cfg_intent_printer, g_cfg_intent_scr_window};
-  std::string const cfg = koncpc_config_file_in_use();
+  std::string const& cfg = koncpc_config_file();
   // The serial settings get the same treatment through the override: a
   // "save without restart" edit would otherwise be overwritten by the live
   // (still old) config the next time anything writes the file.
@@ -617,7 +617,18 @@ bool koncpc_save_configuration_preserving_intent() {
 
 bool koncpc_autosave_configuration() {
   if (!g_config_loaded) return false;
-  std::string const cfg = koncpc_config_file_in_use();
+  std::string const& cfg = koncpc_config_file();
+  // Another instance may have created the profile since we started.
+  // We have no baseline for it: an automatic save would replace its choices
+  // with our defaults. An explicit Save still writes the current settings.
+  if (cfg.empty() && args.cfgFilePath.empty()) {
+    const auto target = koncpc_config_save_target(cfg);
+    if (!target.empty() && access(target.c_str(), F_OK) == 0) {
+      LOG_WARNING("Skipping automatic save: " << target
+                                              << " appeared after startup");
+      return false;
+    }
+  }
   if (args.cfgFilePath.empty() && koncpc_config_save_target(cfg) != cfg &&
       !is_shipped_template(cfg) &&
       !config_autosave_may_move(cfg, DESTDIR "/etc/koncepcja.cfg")) {
@@ -3596,12 +3607,6 @@ std::string getConfigurationFilename() {
 
 const std::string& koncpc_config_file() { return g_config_file; }
 
-std::string koncpc_config_file_in_use() {
-  // Not a new lookup when there is one: that can move the working folder,
-  // and its first hit need not be the file this session loaded.
-  return g_config_file.empty() ? getConfigurationFilename() : g_config_file;
-}
-
 namespace {
 bool is_shipped_template(const std::string& path) {
   return config_save_path(path, shipped_config_dir(), profile_config_path()) !=
@@ -3698,10 +3703,6 @@ std::string koncpc_config_write_path(const std::string& path) {
       return path;
     }
     LOG_INFO("Configuration copied to '" << target << "'");
-  }
-  if (g_config_file == path) {
-    g_config_file = target;
-    ipc_publish_config_file(target);
   }
   return target;
 }
@@ -3800,6 +3801,7 @@ void keep_silicon_disc_beside_config() {
       places.push_back(fs::path(g_config_file).parent_path());
     places.emplace_back(koncpc_pref_dir());
     silicon_disc_adopt(places, name, kept);
+    return;
   }
   silicon_disc_keep_in(kept.string());
 }
@@ -3835,7 +3837,16 @@ bool koncpc_save_live_configuration(const std::string& path,
   std::scoped_lock const save_lock(g_config_save_mutex);
   capture_device_config(CPC);
   if (serial_override != nullptr) CPC.devices.serial = *serial_override;
-  return saveConfiguration(CPC, koncpc_config_write_path(path), intent);
+  const std::string target = koncpc_config_write_path(path);
+  if (!saveConfiguration(CPC, target, intent)) return false;
+  // Until the first successful write, a session that loaded no file still
+  // has none to show in Settings or publish to IPC.
+  if (g_config_file != target &&
+      (g_config_file.empty() || g_config_file == path)) {
+    g_config_file = target;
+    ipc_publish_config_file(target);
+  }
+  return true;
 }
 
 namespace {
