@@ -608,11 +608,26 @@ TEST(ConfigLocation, UserFolderInsideAShippedOneIsMoved) {
   t.expect_shipped_files_intact();
 }
 
+TEST(ConfigLocation, ASignatureFolderNameDoesNotHideUserFiles) {
+  ShippedTree t;
+  const auto folder = t.resources / "mine/_CodeSignature";
+  t.write(folder / "game.sna", "snapshot");
+  t.write(folder / "CodeResources", "mine");
+  const auto migration = t.launch({{"snap_path", "../Resources/mine"}});
+  EXPECT_FALSE(migration.pending()) << migration.problem();
+  EXPECT_EQ("snapshot", t.read(t.user / "mine/_CodeSignature/game.sna"));
+  EXPECT_EQ("mine", t.read(t.user / "mine/_CodeSignature/CodeResources"));
+  EXPECT_FALSE(fs::exists(folder));
+}
+
 TEST(ConfigLocation, LocationsWithoutUserFilesNeedNothing) {
   ShippedTree t;
   t.write(t.resources / "rom/.DS_Store", "finder");
   t.write(t.contents / "_CodeSignature/CodeResources", "signature");
   t.write(t.contents / "CodeResources", "notarisation ticket");
+  t.write(t.contents /
+              "Frameworks/S.framework/Versions/B/_CodeSignature/CodeResources",
+          "signature");
   fs::create_directories(t.resources / "rom/empty");
   for (const char* value :
        {"../Resources/rom", "../Resources/rom/", "../Resources/rom/cpc.rom",

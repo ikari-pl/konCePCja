@@ -299,7 +299,12 @@ class ShippedFiles {
   bool holds(const std::filesystem::path& file) const {
     const auto rel = file.lexically_relative(contents_);
     if (files_.count(rel) != 0 || rel == "CodeResources") return true;
-    return std::find(rel.begin(), rel.end(), "_CodeSignature") != rel.end();
+    // Only the code seal is added by signing. A user folder may also
+    // be named _CodeSignature, even below Resources.
+    return rel == "_CodeSignature/CodeResources" ||
+           (!rel.empty() && *rel.begin() == "Frameworks" &&
+            rel.parent_path().filename() == "_CodeSignature" &&
+            rel.filename() == "CodeResources");
   }
 
  private:
