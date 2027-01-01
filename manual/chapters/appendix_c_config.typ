@@ -51,14 +51,16 @@ also be set for one run with #cmd[-O section.key=value].
   stroke: 0.4pt + rule-grey, inset: 4.5pt,
   [*Key*], [*Meaning*],
   [#cfg-key[enabled]], [Enable sound],
-  [#cfg-key[volume]], [Output volume, 0--100 (default 80)],
+  [#cfg-key[volume]], [CPC sound volume, 0--100 (default 80)],
   [#cfg-key[stereo_width]], [Distance between the sound channels in percent: 100 (default) = A left, C right; 0 = the same on both sides],
   [#cfg-key[channel_b]], [Level of the middle channel, B, on each side, 40--100 percent of A and C (default 45, as a CPC mixes it)],
   [#cfg-key[playback_rate]], [Fixed at 2 (44100 Hz): the emulated machine's sound is 16-bit stereo at 44.1 kHz, and another value is put back to 2 when the file is read],
   [#cfg-key[pp_device]], [1 = Digiblaster on the printer port],
   [#cfg-key[amdrum]], [1 = AmDrum plugged in],
   [#cfg-key[disk_sounds]], [1 = drive motor and seek sounds],
-  [#cfg-key[tape_sounds]], [1 = tape loading sounds],
+  [#cfg-key[tape_sounds]], [1 = tape hiss],
+  [#cfg-key[drivesnd_params]], [Drive Sound Lab preset, including separate disk and tape hiss volumes (0--100, default 40 each)],
+  [#cfg-key[tape_data_volume]], [Tape data sound volume, 0--100 (default 35)],
 )
 
 == [peripheral]

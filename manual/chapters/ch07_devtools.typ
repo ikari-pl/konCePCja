@@ -99,6 +99,13 @@ three PSG channels, the envelope generator, and any active DAC peripherals).
 
 #figure(image("../images/devtools-audio-state.png", width: 48%), caption: [The audio-state window: the three PSG channels with tone, volume, and noise settings, plus live waveform and envelope displays])
 
+== Drive Sound Lab
+
+#idx("Drive Sound Lab")Press F12 and choose *Hardware ▸ Drive Sound Lab*
+to tune the motor hum, head clicks and tape hiss on a local machine. The two
+volume sliders are the same ones you see in *Settings ▸ Audio*. Use *Copy
+config line* to share the levels and tuning as one preset.
+
 == Other windows
 
 The toolbar also opens windows for the data-area map, disassembly export, the

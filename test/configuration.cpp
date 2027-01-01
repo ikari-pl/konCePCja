@@ -704,7 +704,7 @@ amdrum=1
 bits=1
 channel_b=70
 disk_sounds=1
-drivesnd_params=v1,41,0.7000,0.9000,43.6000,0.4000,0.6700,0.1220,0.2430,1778.0,69.00,208.00,33.00,0.1110,8000.0,2.0000,1.0000,0.7000,2100.0
+drivesnd_params=v2,41,0.7000,0.9000,43.6000,0.4000,0.6700,0.1220,0.2430,1778.0,69.00,208.00,33.00,0.1110,8000.0,2.0000,1.0000,0.7000,2100.0,63
 enabled=0
 playback_rate=2
 pp_device=1
@@ -874,8 +874,8 @@ namespace {
 struct DeviceGlobals {
   bool silicon_disc = g_silicon_disc.enabled;
   bool amdrum = g_amdrum.enabled;
-  bool disk_sounds = g_drive_sounds.disk_enabled;
-  bool tape_sounds = g_drive_sounds.tape_enabled;
+  bool disk_sounds = g_drive_sounds.output.disk_enabled;
+  bool tape_sounds = g_drive_sounds.output.tape_enabled;
   bool smartwatch = g_smartwatch.enabled;
   bool amx_mouse = g_amx_mouse.enabled;
   bool symbiface = g_symbiface.enabled;
@@ -887,8 +887,8 @@ struct DeviceGlobals {
   void restore() const {
     g_silicon_disc.enabled = silicon_disc;
     g_amdrum.enabled = amdrum;
-    g_drive_sounds.disk_enabled = disk_sounds;
-    g_drive_sounds.tape_enabled = tape_sounds;
+    g_drive_sounds.output.disk_enabled = disk_sounds;
+    g_drive_sounds.output.tape_enabled = tape_sounds;
     g_smartwatch.enabled = smartwatch;
     g_amx_mouse.enabled = amx_mouse;
     g_symbiface.enabled = symbiface;

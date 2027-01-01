@@ -4110,12 +4110,11 @@ void imgui_render_options() {
       &g_symbiface.enabled,
       &g_amdrum.enabled,
       &g_amx_mouse.enabled,
-      &g_drive_sounds.disk_enabled,
-      &g_drive_sounds.tape_enabled,
   };
   static constexpr size_t kPeripheralToggleCount =
       sizeof(kPeripheralToggles) / sizeof(kPeripheralToggles[0]);
   static bool old_peripheral_toggles[kPeripheralToggleCount] = {};
+  static DriveSoundOutput old_drive_output;
   static SerialConfig old_serial_config;
   static SerialConfig edited_serial_config;
   if (first_open) {
@@ -4124,6 +4123,7 @@ void imgui_render_options() {
           (SDL_GetWindowFlags(mainSDLWindow) & SDL_WINDOW_FULLSCREEN) ? 0 : 1;
     }
     imgui_state.old_cpc_settings = CPC;
+    old_drive_output = g_drive_sounds.output;
     imgui_state.options_old_crtc_type = CRTC.crtc_type;
     old_win_w = 0;
     old_win_h = 0;
@@ -4658,18 +4658,18 @@ void imgui_render_options() {
       if (ImGui::Checkbox("AmDrum", &amdrum)) {
         g_amdrum.enabled = amdrum;
       }
-      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-      // mutated (out-param/compound-assign/loop/reference)
-      bool disk_snd = g_drive_sounds.disk_enabled;
-      if (ImGui::Checkbox("Disk Drive Sounds", &disk_snd)) {
-        g_drive_sounds.disk_enabled = disk_snd;
+      auto output = g_drive_sounds.output;
+      bool changed = ImGui::Checkbox("Disk Drive Sounds", &output.disk_enabled);
+      changed |= ImGui::SliderInt("Disk volume", &output.disk_volume, 0, 100,
+                                  "%d%%", ImGuiSliderFlags_AlwaysClamp);
+      changed |= ImGui::Checkbox("Tape Sounds", &output.tape_enabled);
+      changed |= ImGui::SliderInt("Tape hiss volume", &output.tape_volume, 0,
+                                  100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip(
+            "For the tape data sound, right-click the tape waveform.");
       }
-      // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
-      // mutated (out-param/compound-assign/loop/reference)
-      bool tape_snd = g_drive_sounds.tape_enabled;
-      if (ImGui::Checkbox("Tape Sounds", &tape_snd)) {
-        g_drive_sounds.tape_enabled = tape_snd;
-      }
+      if (changed) drive_sounds_set_output(output);
 
       end_tab();
     }
@@ -5443,6 +5443,9 @@ void imgui_render_options() {
     g_m4board.enabled = imgui_state.options_old_m4_enabled;
     restore_toggle_values(kPeripheralToggles, old_peripheral_toggles,
                           kPeripheralToggleCount);
+    // Pan belongs to the Drive Sound Lab alone.
+    old_drive_output.pan_left = g_drive_sounds.output.pan_left;
+    drive_sounds_set_output(old_drive_output);
     edited_serial_config = old_serial_config;
     // Revert video plugin if it was changed live
     if (plan.reinit_video) imgui_state.video_reinit_pending = true;
