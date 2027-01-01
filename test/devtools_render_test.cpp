@@ -2234,6 +2234,22 @@ TEST(ThreadedDebugTarget, AnEditOnlyUpdatesItsOwnFieldAtTheSameStop) {
   EXPECT_EQ(subcycle_bridge_machine()->regs().hl, 0xBEEF);
 }
 
+TEST(ThreadedDebugTarget, TogglingCarryKeepsANewerAccumulator) {
+  LiveBoard const board;
+  PausedFlag const paused(true);
+  auto& t = dbg::threaded_debug_target();
+  subcycle_bridge_sync_regs_view();
+  t.begin_frame();
+  ASSERT_TRUE(t.regs_editable());
+  byte const newer = t.regs().AF.b.h ^ 0xFF;
+  z80.AF.b.h = newer;  // IPC reg set A between the draw and the commit
+  subcycle_bridge_regs_to_machine();
+  t.regs().AF.b.l ^= 1;
+  t.commit_regs();
+  EXPECT_EQ(subcycle_bridge_machine()->regs().af,
+            (newer << 8) | t.regs().AF.b.l);
+}
+
 TEST(LocalDebugTargetWrites, EditsLandOnTheMachine) {
   LiveBoard const board;
   subcycle::Machine* m = subcycle_bridge_machine();

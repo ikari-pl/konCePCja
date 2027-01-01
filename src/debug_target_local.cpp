@@ -298,8 +298,13 @@ class ThreadedDebugTarget final : public LocalDebugTarget {
       if (!regs_editable()) return;
       // An IPC edit may have landed since the draw began. Copy only fields
       // actually edited by the UI and never overwrite breakpoint metadata.
+      // Each flag has its own checkbox. Merge just the changed flags so
+      // an intervening edit to A (or another flag) survives.
+      if (edits_.AF.b.h != frame_.regs.AF.b.h) z80.AF.b.h = edits_.AF.b.h;
+      byte const flags = edits_.AF.b.l ^ frame_.regs.AF.b.l;
+      z80.AF.b.l =
+          static_cast<byte>((z80.AF.b.l & ~flags) | (edits_.AF.b.l & flags));
       for (auto const field : {
-               &t_z80regs::AF,
                &t_z80regs::BC,
                &t_z80regs::DE,
                &t_z80regs::HL,
