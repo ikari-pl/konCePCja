@@ -117,6 +117,55 @@ TEST(FramePacer, FractionsOfATickAddUp) {
   EXPECT_EQ(5000u + 19968u, release);
 }
 
+// [system] speed (beads-kxrj): 8 is twice real time, 2 half.
+TEST(FramePacer, TheSpeedScalesTheGrid) {
+  FramePacer fast;
+  FramePacer slow;
+  FramePacer real;
+  FramePacer plain;
+  for (uint64_t f = 0; f < 10; ++f) {
+    uint64_t const now = 5000 + f;  // the host is always early
+    EXPECT_EQ(5000 + f * kPeriod / 2, fast.arrive(now, kFreq, kMasters, 8));
+    EXPECT_EQ(5000 + f * kPeriod * 2, slow.arrive(now, kFreq, kMasters, 2));
+    EXPECT_EQ(plain.arrive(now, kFreq, kMasters),
+              real.arrive(now, kFreq, kMasters, 4));
+  }
+}
+
+// At 75 % a 20 ms frame is due after 26 2/3 ticks: the thirds are carried.
+TEST(FramePacer, TheSpeedKeepsTheFractions) {
+  FramePacer p;
+  p.arrive(5000, kFreq, kMasters, 3);
+  EXPECT_EQ(5026u, p.arrive(5001, kFreq, kMasters, 3));
+  EXPECT_EQ(5053u, p.arrive(5027, kFreq, kMasters, 3));
+  EXPECT_EQ(5080u, p.arrive(5054, kFreq, kMasters, 3));
+  uint64_t release = 0;
+  for (int f = 0; f < 3000; ++f) release = p.arrive(5081, kFreq, kMasters, 3);
+  EXPECT_EQ(5080u + 80000u, release);
+}
+
+TEST(FramePacer, ASpeedChangeCountsFromTheLastFrame) {
+  FramePacer p;
+  p.arrive(5000, kFreq, kMasters);
+  EXPECT_EQ(5020u, p.arrive(5001, kFreq, kMasters));
+  EXPECT_EQ(5030u, p.arrive(5021, kFreq, kMasters, 8)) << "up";
+  EXPECT_EQ(5040u, p.arrive(5031, kFreq, kMasters, 8));
+  EXPECT_EQ(5080u, p.arrive(5041, kFreq, kMasters, 2)) << "down";
+  EXPECT_EQ(5100u, p.arrive(5081, kFreq, kMasters)) << "and back";
+}
+
+// A host too slow for 800 % is up to a quarter second behind; back at 100 %
+// that debt would be ten frames released at once.
+TEST(FramePacer, ASpeedChangeDropsWhatTheOldSpeedOwed) {
+  FramePacer p;
+  p.arrive(5000, kFreq, kMasters, 32);
+  p.arrive(5200, kFreq, kMasters, 32);  // due at 5002
+  ASSERT_TRUE(p.late());
+  EXPECT_EQ(5210u, p.arrive(5210, kFreq, kMasters));
+  EXPECT_FALSE(p.late());
+  EXPECT_EQ(5230u, p.arrive(5211, kFreq, kMasters));
+}
+
 TEST(FramePacer, AnUnpacedFrameRestartsPacing) {
   FramePacer p;
   p.arrive(5000, kFreq, kMasters);
@@ -169,4 +218,15 @@ TEST(PacingThreadRule, ALongFrameRestartsTheWait) {
     EXPECT_FALSE(r.frame(true, 500)) << i;
   }
   EXPECT_TRUE(r.frame(true, 500));
+}
+
+// The budget is the period of the speed the machine is held to.
+TEST(PacingThreadRule, TheBudgetFollowsTheSpeed) {
+  EXPECT_EQ(PacingThreadRule::kPeriodUs, PacingThreadRule::period_us(4));
+  EXPECT_EQ(10000u, PacingThreadRule::period_us(8));
+  EXPECT_EQ(40000u, PacingThreadRule::period_us(2));
+  PacingThreadRule slow;
+  EXPECT_TRUE(slow.frame(true, 25000, PacingThreadRule::period_us(2)));
+  PacingThreadRule fast;
+  EXPECT_FALSE(fast.frame(true, 14000, PacingThreadRule::period_us(8)));
 }

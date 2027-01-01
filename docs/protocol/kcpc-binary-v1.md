@@ -65,7 +65,8 @@ stepping, symbols, and input.
   it).
 - **Runner**: the one thread that runs emulated frames. In the GUI build it is
   the Z80 thread; under `-H` it is the main thread.
-- **Frame**: one 50 Hz picture of emulated time, about 20 ms.
+- **Frame**: one 50 Hz picture of emulated time, about 20 ms. A paced machine takes
+  `80 / speed` ms of host time for it (`[system] speed`; 4 is real time).
 - **Frame boundary**: the point between two frames where the runner is in
   `emu_run_frame()`'s epilogue and the machine is not being clocked.
 - **Pause lease**: `CpcPauseLease`, the existing RAII object that pauses the
@@ -528,8 +529,10 @@ writes a second before, 41 to 48 after; unpaced: 146 to 174 writes and 637
 to 791 frames a second before, 2728 to 2803 of both after). With nobody
 reading, on a paced machine, and on a paused one, the write takes its lease
 at once, which waits for no boundary at all (thousands of writes a second).
-A write the runner has not taken within 50 ms (the machine paused under it,
-or no frame came) takes its lease after all. A client with a lot to write
+A write the runner has not taken within the boundary wait (the machine paused
+under it, or no frame came) takes its lease after all. The boundary wait is
+50 ms at real time or faster, and `30 + 80 / speed` ms at a `[system] speed`
+below 4, where frames are further apart (110 ms at speed 1). A client with a lot to write
 puts it in one `MEM_WRITE`.
 
 **Writes made together.** On an unpaced machine a lease per write stops a
@@ -550,8 +553,8 @@ are one change (~54000 writes and ~2900 frames a second, against 90000 and
 131). Paced, a lease per run, unchanged (~2000-4500 writes a second, the
 same spread before and after). The other changes (media, the tape deck, snapshots,
 configuration) do file I/O or more, and stay off the runner: one that finds
-reads waiting on a running machine lets one frame boundary pass first, at
-most 50 ms, and then takes its lease.
+reads waiting on a running machine lets one frame boundary pass first, for at
+most the boundary wait above, and then takes its lease.
 
 **Leases do not exclude one another.** Two holders both find the runner idle
 and both go ahead. That is deliberate: the text IPC's `profile load` holds a
@@ -1565,7 +1568,8 @@ is never `BUSY`.
     describes: `x` 0–767, `y` 0–271. A frontend aims at the pixel it shows,
     whatever the core's own window looks like. (The text IPC's
     `input gun move` takes pixels of the core's window and maps them through
-    its video plugin; a remote frontend does not know that window.)
+    its video plugin, or without a window pixels of the 768x544
+    `screenshot`; a remote frontend does not know that window.)
   - Without bit 0 the aim stays where it is and `x`, `y` are not looked at;
     without bit 1 the trigger stays as it is and `trigger` is not looked at.
     The other bits of `flags` are ignored.

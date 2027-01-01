@@ -180,10 +180,10 @@ struct IpcGunPending {
   std::mutex mutex;  // guards the x/y/trigger group as one snapshot
   // std::optional over a -1 sentinel: negative window px (a left/top monitor in
   // a multi-monitor setup) is a valid aim and must not read as "untouched".
-  std::optional<int32_t> x;  // staged window px (motion.x equivalent)
+  std::optional<int32_t> x;  // staged window px (headless: screenshot px)
   std::optional<int32_t> y;
   // x/y are already frame pixels (CPC.phazer_x/y's own units: KCPC's GUN),
-  // not window pixels to map through the video plugin.
+  // not pixels to map through cpc_aim_light_gun().
   bool aim_in_frame = false;
   std::optional<int> trigger;  // 0 = released, 1 = pressed; nullopt = untouched
   std::atomic<bool> dirty{false};  // fast-path: skip the lock when idle

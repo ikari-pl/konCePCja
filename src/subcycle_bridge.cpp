@@ -234,6 +234,7 @@ struct Bridge {
   // starts as an ordinary one.
   PacingThreadRule pacing_rule;
   bool pacing_thread = false;
+  uint32_t pacing_period_us = 0;  // the frame period the OS was told
   // The OS wakes it on time from a sleep, so the pacer sleeps to the deadline.
   bool pacing_exact = false;
   std::thread::id pacing_owner;
@@ -292,6 +293,9 @@ std::atomic<bool> g_ide_altered{false};
 // Whether the last frame was paced, for threads off the runner
 // (subcycle_bridge_paced()).
 std::atomic<bool> g_paced{true};
+// The pace of a paced frame (subcycle_bridge_set_speed()): written by the
+// threads that change CPC.speed, read by the frame runner.
+std::atomic<unsigned> g_speed{FramePacer::kRealTimeSpeed};
 
 // A breakpoint stop shows the halted instruction's address (probe spec §3),
 // not the machine's PC, which is already past the opcode it just fetched.
@@ -2899,18 +2903,21 @@ namespace {
 // Applies PacingThreadRule to the frame runner, the calling thread: the GUI's
 // Z80 thread in one loop and the main thread in the other. Calls the host
 // only when the answer changes.
-void pacing_thread(Bridge& b, bool paced, uint64_t busy_us) {
+void pacing_thread(Bridge& b, bool paced, uint64_t busy_us,
+                   uint32_t period_us) {
   std::thread::id const self = std::this_thread::get_id();
   if (b.pacing_owner != self) {
     b.pacing_owner = self;
     b.pacing_rule = PacingThreadRule{};
     b.pacing_thread = b.pacing_exact = false;
   }
-  bool const want = b.pacing_rule.frame(paced, busy_us);
-  if (want == b.pacing_thread) return;
+  bool const want = b.pacing_rule.frame(paced, busy_us, period_us);
+  if (want == b.pacing_thread && (!want || period_us == b.pacing_period_us))
+    return;
   b.pacing_thread = want;
-  b.pacing_exact =
-      host_pacing_thread(want, PacingThreadRule::kPeriodUs, kPacingBusyUs);
+  b.pacing_period_us = period_us;
+  b.pacing_exact = host_pacing_thread(want, period_us,
+                                      std::min(kPacingBusyUs, period_us / 2));
 }
 
 }  // namespace
@@ -3079,12 +3086,15 @@ const std::vector<int16_t>& subcycle_bridge_frame(const uint8_t rows[16],
   if (limit) {  // drift-corrected deadline (the emulation's only pacer)
     const uint64_t freq = host_perf_frequency();
     const uint64_t now = host_perf_counter();
-    pacing_thread(b, true, (now - frame_start) * 1000000ULL / freq);
-    b.frame_due = b.pacer.arrive(now, freq,
-                                 b.machine.master_cycle() - frame_first_master);
+    const unsigned speed = g_speed.load(std::memory_order_relaxed);
+    pacing_thread(b, true, (now - frame_start) * 1000000ULL / freq,
+                  PacingThreadRule::period_us(speed));
+    b.frame_due = b.pacer.arrive(
+        now, freq, b.machine.master_cycle() - frame_first_master, speed);
   } else {
     b.frame_due = 0;
-    if (b.pacing_thread) pacing_thread(b, false, 0);
+    if (b.pacing_thread)
+      pacing_thread(b, false, 0, PacingThreadRule::kPeriodUs);
     b.pacer.unpaced();
   }
 
@@ -3121,6 +3131,16 @@ void subcycle_bridge_pace() {
 bool subcycle_bridge_frame_was_late() { return g_bridge.pacer.late(); }
 
 bool subcycle_bridge_paced() { return g_paced.load(std::memory_order_relaxed); }
+
+void subcycle_bridge_set_speed(unsigned speed) {
+  g_speed.store(std::clamp(speed, static_cast<unsigned>(MIN_SPEED_SETTING),
+                           static_cast<unsigned>(MAX_SPEED_SETTING)),
+                std::memory_order_relaxed);
+}
+
+unsigned subcycle_bridge_speed() {
+  return g_speed.load(std::memory_order_relaxed);
+}
 
 void subcycle_bridge_pacing_stopped() { g_bridge.pacer.stopped(); }
 

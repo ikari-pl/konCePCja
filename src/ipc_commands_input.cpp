@@ -187,9 +187,8 @@ std::string cmd_input(const Words& parts, const std::string& line) {
 
   // Report held keys in one matrix row as "<name>,<name>,..." (empty if
   // none). The matrix is active-LOW: a clear bit is a held key.
-  auto row_held_names = [&](int row) -> std::string {
+  auto row_held_names = [&](int row, byte cur) -> std::string {
     const auto& names = scancode_to_name();
-    const byte cur = keyboard_matrix[row].load(std::memory_order_relaxed);
     std::string out;
     for (int b = 0; b < 8; ++b) {
       if (cur & bit_values[b]) continue;  // bit set = released
@@ -391,8 +390,10 @@ std::string cmd_input(const Words& parts, const std::string& line) {
     // koncpc_main after the IPC server starts, so a query during early
     // startup must not deref it.
     if (!CPC.InputMapper) return "ERR 503 emulator-not-ready\n";
-    // Input-state readback: report which keys are currently held
-    // from keyboard_matrix[] (active-LOW). 'input state' lists every held
+    byte rows[kKbdMatrixRows];
+    kbd_matrix_read(keyboard_matrix, rows);
+    // The pending rows include mouse directions (active-LOW).
+    // 'input state' lists every held
     // key by name; 'input state <row>' reports one row's raw byte + names.
     if (parts.size() >= 3) {
       int row = -1;
@@ -402,8 +403,8 @@ std::string cmd_input(const Words& parts, const std::string& line) {
         return "ERR 400 bad-row\n";
       }
       if (row < 0 || row > 9) return "ERR 400 bad-row (0-9)\n";
-      const byte cur = keyboard_matrix[row].load(std::memory_order_relaxed);
-      std::string const names = row_held_names(row);
+      const byte cur = rows[row];
+      std::string const names = row_held_names(row, cur);
       char buf[256];  // fits a full row of long key names
       snprintf(buf, sizeof(buf), "OK row%d=0x%02X held=%s\n", row, cur,
                names.empty() ? "(none)" : names.c_str());
@@ -413,7 +414,7 @@ std::string cmd_input(const Words& parts, const std::string& line) {
     // fully released.
     std::string all;
     for (int row = 0; row <= 9; ++row) {
-      std::string const names = row_held_names(row);
+      std::string const names = row_held_names(row, rows[row]);
       if (names.empty()) continue;
       if (!all.empty()) all += ",";
       all += names;
@@ -485,7 +486,8 @@ void register_input_commands() {
       "'buttons <mask>' sets the whole SDL button mask. Requires a mouse "
       "device to be enabled.\n"
       "  gun:     Drives the light gun (phazer). 'move <x> <y>' sets the "
-      "absolute aim in pixels of the window that shows the CPC screen; "
+      "absolute aim in pixels of the window that shows the CPC screen, or, "
+      "without a window, of the 768x544 picture 'screenshot' saves; "
       "'trigger <down|up>' sets the trigger "
       "(Trojan also pulses joystick Fire 1). Requires a phazer type to be "
       "enabled.\n"

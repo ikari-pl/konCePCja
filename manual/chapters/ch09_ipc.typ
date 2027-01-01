@@ -188,7 +188,7 @@ PC >= #8000 and PC < #C000
   [`wait pc <addr> [ms]`], [Resume, block until PC reaches addr, then pause],
   [`wait mem <addr> <val> [mask] [ms]`], [Block until memory matches],
   [`wait bp [ms]`], [Block until any breakpoint fires],
-  [`wait vbl <count> [ms]`], [Wait N vertical blanks (~20 ms each)],
+  [`wait vbl <count> [ms]`], [Wait N vertical blanks (~20 ms each at speed 4)],
 )
 
 `wait pc`, `wait mem` and `wait vbl` resume emulation and pause again
@@ -196,7 +196,8 @@ when done. `wait bp` leaves the run state alone. Send `run` first if
 the machine is paused and you want to catch the next hit.
 
 The default timeout is 5000 ms. For `wait vbl`, add 20 ms per frame,
-so `wait vbl 150` allows 8000 ms. An explicit timeout replaces the
+so `wait vbl 150` allows 8000 ms. Below speed 4 a frame takes longer, and
+the allowance is 80 ms divided by the speed: 40 ms per frame at speed 2. An explicit timeout replaces the
 whole allowance. Expiry returns `ERR 408 timeout`.
 
 == Inspecting code and memory

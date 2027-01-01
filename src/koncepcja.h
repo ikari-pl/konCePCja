@@ -561,6 +561,10 @@ void koncpc_capture_config_intent();
 // intent.  Live CPC values are preserved across the call.  No-op (false)
 // when the config was never loaded.
 bool koncpc_save_configuration_preserving_intent();
+// The same for a save nobody asked for (at exit, for the Recent lists). It
+// leaves a read-only file of some working folder alone, where a save the user
+// asks for goes to the profile (config_autosave_may_move()).
+bool koncpc_autosave_configuration();
 
 class CpcStopCoordinationGuard {
  public:
@@ -1070,6 +1074,7 @@ void koncpc_inject_launch_regs(t_z80regs& regs, word entry,
                                byte opcode_at_bd16);
 // The configuration file this session loaded ("" before loadConfiguration).
 const std::string& koncpc_config_file();
+// Hands CPC.speed to the pacer. Call it after every change of CPC.speed.
 void update_cpc_speed();
 int printer_start();
 void printer_stop();
@@ -1134,22 +1139,23 @@ bool autotype_waitbreak_in_flight();
 //  - $HOME/.config/koncepcja.cfg
 //  - $HOME/.koncepcja.cfg
 //  - /etc/koncepcja.cfg
-std::string getConfigurationFilename(bool forWrite = false);
+std::string getConfigurationFilename();
 // The file a save of `path` writes: the one named with -c, when there is one
 // (made from `path` when it does not exist yet). On macOS, a config read from
 // the running app bundle (Contents/Resources) is written to the profile config
 // instead (config_location.h): the first such call copies the bundle file
-// there, and from then on koncpc_config_file() names the profile file.
-// Elsewhere, and when the copy fails, `path` itself. Main thread.
+// there. After a successful save koncpc_config_file() names the new file. The
+// same goes, without -c, for a file this user cannot write and for no file
+// (an empty `path`). Otherwise, and when the copy fails, `path` itself. Main
+// thread.
 std::string koncpc_config_write_path(const std::string& path);
 // The file a save of `path` will write, as koncpc_config_write_path() decides
 // it, without copying anything or changing koncpc_config_file(). Any thread
 // (it reads only binPath, the command line and the environment).
 std::string koncpc_config_save_target(const std::string& path);
 // The config file the sidecars (imgui.ini, layouts/) sit next to: the one
-// getConfigurationFilename() finds, or on macOS the profile config when that
-// one is in the app bundle (its directory is created). Empty without a
-// config.
+// getConfigurationFilename() finds, or the one a save of it goes to when that
+// is another (its directory is created). Empty without either.
 std::string koncpc_config_sidecar_file();
 // SDL_GetPrefPath("konCePCja", "konCePCja") (created; ends in '/'), the
 // fallback for user exports; empty when SDL has none or is not linked.
@@ -1210,7 +1216,8 @@ void set_cursor_visibility(bool show);
 
 // Main thread: aims the light gun at a point of the window that shows the
 // picture, in either layout. A coordinate left out stays as it is, and a point
-// of another window (window_id; 0: the right one) is ignored.
+// of another window (window_id; 0: the right one) is ignored. Headless, the
+// point is a pixel of the 768x544 picture `screenshot` saves.
 void cpc_aim_light_gun(std::optional<float> x, std::optional<float> y,
                        uint32_t window_id = 0);
 

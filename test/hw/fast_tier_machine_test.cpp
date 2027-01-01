@@ -560,3 +560,45 @@ TEST(FastTierMachine, PlusDmaHandsTheAyBusBackToThePpi) {
     EXPECT_EQ(pr.reg[9], 11);
   }
 }
+
+// A real Z80 write every eight characters, including the displayed area.
+// Rewriting the same value leaves the sprite solid except for bus contention.
+TEST(FastTierMachine, PlusSpriteWriteLosesTheSameQuarterAsWake) {
+  using Tier = subcycle::Machine::RunTier;
+  std::vector<uint8_t> rom(0x8000, 0);
+  const uint8_t loop[] = {0xF3, 0x3E, 1,      // DI : LD A,1
+                          0x32, 0x55, 0x40,   // LD (&4055),A
+                          0x00, 0x18, 0xFA};  // NOP : JR back to LD
+  std::copy(std::begin(loop), std::end(loop), rom.begin());
+  Twin fast, wake;
+  for (Twin* t : {&fast, &wake}) {
+    boot(*t, rom, t == &fast ? Tier::Fast : Tier::Wake);
+    auto& m = t->m;
+    m.set_asic(true);
+    const uint8_t regs[] = {63, 40, 46, 0x8E, 38, 0, 25, 30, 0, 7};
+    for (uint8_t i = 0; i < 10; ++i) crtc_poke_reg(m.crtc(), i, regs[i]);
+    const Device* asic = m.asic();
+    asic_set_locked(asic, 0);
+    asic_fast_io_write(asic, 0x7F00, 0xB8, -1);
+    for (uint16_t i = 0; i < 256; ++i)
+      ASSERT_TRUE(asic_fast_mem_write(asic, 0x4000 + i, 1, -1));
+    ASSERT_TRUE(asic_fast_mem_write(asic, 0x6000, 192, -1));
+    ASSERT_TRUE(asic_fast_mem_write(asic, 0x6002, 40, -1));
+    ASSERT_TRUE(asic_fast_mem_write(asic, 0x6004, 0x0F, -1));  // 64 x 64
+    for (uint16_t pen = 0; pen < 16; ++pen)
+      ASSERT_TRUE(asic_fast_mem_write(asic, 0x6400 + 2 * pen, 0, -1));
+    ASSERT_TRUE(asic_fast_mem_write(asic, 0x6422, 0x0F, -1));  // blue
+    t->frame();
+    t->frame();
+  }
+  ASSERT_EQ(fast.m.fast_frames_run(), 2u);
+  ASSERT_EQ(fast.fb, wake.fb);
+  // Sprite (192,40) starts at monitor pixel (256,76). Each 64-character
+  // scanline puts a write in character 18, hiding pixels 4 through 7.
+  for (int y = 76; y < 140; ++y) {
+    for (int x = 256; x < 320; ++x) {
+      const auto blue = fast.fb[(y * subcycle::kFbWidth + x) * 3 + 2];
+      ASSERT_EQ(blue, x >= 292 && x < 296 ? 0 : 255) << x << "," << y;
+    }
+  }
+}

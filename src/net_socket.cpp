@@ -285,7 +285,8 @@ Socket accept_client(Socket listener) {
   return wrap(s);
 }
 
-Socket connect_loopback(int port, int timeout_ms) {
+Socket connect_loopback(int port, int timeout_ms,
+                        const std::atomic<bool>* cancel) {
   if (port <= 0 || port > 65535) return kInvalidSocket;
   NativeSocket const s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (wrap(s) == kInvalidSocket) return kInvalidSocket;
@@ -298,7 +299,17 @@ Socket connect_loopback(int port, int timeout_ms) {
   if (::connect(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) !=
       0) {
     bool connected = false;
-    if (connect_pending() && wait_for(s, true, timeout_ms)) {
+    bool ready = false;
+    if (connect_pending()) {
+      // A full accept queue can delay even a loopback connection.
+      do {
+        if (cancel && cancel->load()) break;
+        const int slice = cancel ? std::min(timeout_ms, 50) : timeout_ms;
+        ready = wait_for(s, true, slice);
+        timeout_ms -= slice;
+      } while (!ready && timeout_ms > 0);
+    }
+    if (ready) {
       int err = 0;
 #ifdef _WIN32
       int len = sizeof(err);

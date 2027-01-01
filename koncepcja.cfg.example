@@ -28,7 +28,8 @@ jumpers=30
 #   CPC physical RAM size in kB
 ram_size=128
 # speed
-#   clock speed (MHz)
+#   How fast the whole CPC runs, sound included, while limit_speed=1.
+#   4 is a real CPC (100%), 8 is 200%, 2 is 50%. 1 to 32.
 speed=4
 # auto_pause
 #   Pause the emulator when it loses focus
@@ -173,7 +174,7 @@ bits=1
 #   1: Use stereo sound
 stereo=1
 # volume
-#   Audio volume
+#   CPC sound volume
 #   Integer number ranging from 0 (silent) to 100 (very loud)
 volume=80
 # stereo_width
@@ -188,6 +189,8 @@ channel_b=45
 #   0: No Digiblaster/soundplayer device attached to the printer port
 #   1: Digiblaster/soundplayer device attached to the printer port
 pp_device=0
+# Settings > Audio stores both effect volumes in the drivesnd_params preset.
+# To copy the preset, use F12 > Hardware > Drive Sound Lab > Copy config line.
 disk_sounds=1
 tape_sounds=1
 

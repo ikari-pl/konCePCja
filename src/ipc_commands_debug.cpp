@@ -2523,8 +2523,8 @@ void register_debug_commands() {
       "not wall time) have passed, then pauses -- from a paused machine the "
       "same N frames `step frame N` runs. A breakpoint stopping it first is "
       "ERR 409 stopped-elsewhere. Without an explicit timeout the deadline "
-      "is N x 20ms plus 5000ms, so a long count completes instead of timing "
-      "out at 5s.",
+      "is N x 20ms (longer at a system.speed below 4) plus 5000ms, so a long "
+      "count completes instead of timing out at 5s.",
       cmd_wait, always_waits);
 
   register_command(

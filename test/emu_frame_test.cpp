@@ -92,6 +92,7 @@ class EmuFrameTest : public testing::Test {
     CPC.model = 2;  // chROMFile[2] == "cpc6128.rom"
     CPC.ram_size = 128;
     CPC.limit_speed = 0;
+    subcycle_bridge_set_speed(4);
     // A queue another (shuffled) test left behind would type through
     // CPC.InputMapper, which the test binary never builds, and would force
     // real-time pacing on.
@@ -112,6 +113,7 @@ class EmuFrameTest : public testing::Test {
     CPC.ram_size = saved_ram_;
     CPC.keyboard_support_mode = saved_mode_;
     CPC.limit_speed = saved_limit_;
+    subcycle_bridge_set_speed(4);
     CPC.frameskip = saved_frameskip_;
     CPC.skip_rendering = false;
     std::error_code ec;
@@ -285,6 +287,32 @@ TEST_F(EmuFramePacingTest, FrameskipOffNeverSkips) {
     ASSERT_EQ(EmuFrameResult::kFrameComplete, emu_run_frame());
     EXPECT_FALSE(CPC.skip_rendering);
   }
+}
+
+// [system] speed did nothing (beads-kxrj). At 50 % three deadlines are 120 ms
+// apart, and a frame is still the same length on the machine.
+TEST_F(EmuFramePacingTest, TheSpeedSettingPacesTheFrames) {
+  uint8_t rows[16];
+  for (auto& r : rows) r = 0xFF;
+  for (int i = 0; i < 2; ++i)
+    subcycle_bridge_frame(rows, nullptr, /*limit=*/false);
+  auto const cycles_of_4 = [&] {
+    uint64_t const first = subcycle_bridge_machine()->master_cycle();
+    for (int i = 0; i < 4; ++i) {
+      subcycle_bridge_frame(rows, nullptr, /*limit=*/true);
+      subcycle_bridge_pace();
+    }
+    return subcycle_bridge_machine()->master_cycle() - first;
+  };
+  uint64_t const at_real_time = cycles_of_4();
+  subcycle_bridge_frame(rows, nullptr, /*limit=*/false);
+  subcycle_bridge_set_speed(2);
+  uint64_t const start = host_perf_counter();
+  uint64_t const at_half = cycles_of_4();
+  double const wall_ms = static_cast<double>(host_perf_counter() - start) *
+                         1000.0 / static_cast<double>(host_perf_frequency());
+  EXPECT_GE(wall_ms, 119.5);
+  EXPECT_EQ(at_real_time, at_half);
 }
 
 // The pacer's sleep is what the DevTools "sleep" stat reports; it was never
@@ -716,4 +744,22 @@ TEST_F(EmuFrameIdeTest, TheQuitDialogSeesUnsavedIdeWrites) {
   // Written back (an exit nobody was asked about), there is nothing to ask.
   subcycle_bridge_write_back_discs();
   EXPECT_FALSE(subcycle_bridge_ide_altered());
+}
+
+// Above real time 60 frames a second are converted for the window; at real
+// time and below, every one (beads-kxrj).
+TEST(BlitThrottle, SixtyASecondAboveRealTime) {
+  constexpr uint64_t kFreq = 1000000;
+  auto const converted = [](uint64_t period, bool every_frame) {
+    BlitThrottle throttle;
+    int n = 0;
+    for (uint64_t t = 0; t < 10 * kFreq; t += period)
+      n += throttle.due(5 * kFreq + t, kFreq, every_frame) ? 1 : 0;
+    return n / 10;
+  };
+  EXPECT_EQ(50, converted(20000, true));
+  EXPECT_EQ(25, converted(40000, true));
+  EXPECT_NEAR(60, converted(2500, false), 1);   // speed 32
+  EXPECT_NEAR(60, converted(10000, false), 1);  // speed 8
+  EXPECT_NEAR(60, converted(16000, false), 1);  // speed 5: no beat down to 31
 }

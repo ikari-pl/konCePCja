@@ -47,6 +47,7 @@
 #include "amdrum.h"
 #include "amx_mouse.h"
 #include "asic_debug.h"
+#include "audio_pace_testable.h"
 #include "autotype.h"
 #include "avi_recorder.h"
 #include "chip_view.h"
@@ -59,6 +60,7 @@
 #include "drive_sounds.h"
 #include "emu_frame.h"
 #include "fifo_mutex.h"
+#include "frame_pacer.h"
 #include "gfx_finder.h"
 #include "host_clock.h"
 #include "host_present.h"
@@ -123,6 +125,7 @@ KoncepcjaIpcServer* g_ipc = new KoncepcjaIpcServer();
 
 #include "argparse.h"
 #include "cartridge.h"
+#include "disc_save.h"  // disc_read_file, disc_replace_file
 #include "errors.h"
 #include "fileutils.h"
 #include "imgui_ui_testable.h"
@@ -495,9 +498,10 @@ byte bit_values[8] = {0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80};
 
 extern char chAppPath[_MAX_PATH + 1];
 char chAppPath[_MAX_PATH + 1];
-namespace {
+extern std::filesystem::path binPath;
 std::filesystem::path binPath;  // Where the binary is
-}  // namespace
+extern CapriceArgs args;        // test/configuration.cpp names a -c file here
+CapriceArgs args;
 std::string chROMFile[4] = {"cpc464.rom", "cpc664.rom", "cpc6128.rom",
                             "system.cpr"};
 
@@ -560,6 +564,10 @@ namespace {
 // is not written back, so the file keeps any edit made by hand while the
 // emulator ran (see config::Config::setBaseline).
 config::ConfigMap g_config_baseline;
+// The folders this session worked out from the one it was started in, for path
+// keys its configuration lacks. They are no settings: only a changed one is
+// saved, so that the next start works them out again.
+config::ConfigMap g_launch_folder_defaults;
 // The file loadConfiguration() last read (main thread; the IPC thread gets
 // its own published copy).
 std::string g_config_file;
@@ -579,6 +587,13 @@ void koncpc_capture_config_intent() {
   g_cfg_intent_serial = CPC.devices.serial;
 }
 
+namespace {
+// The configuration the package ships, saved to the profile path. Its
+// relative paths hold there too: getConfigurationFilename() goes to the
+// program's folder for both.
+bool is_shipped_template(const std::string& path);
+}  // namespace
+
 bool koncpc_save_configuration_preserving_intent() {
   if (!g_config_loaded) return false;
   // Serialize against every other save path — see g_config_save_mutex.
@@ -589,20 +604,47 @@ bool koncpc_save_configuration_preserving_intent() {
   // key whose live value EQUALS the loaded one, and a toggled scr_window
   // differs. CPC itself is not touched: other threads read it meanwhile.
   ConfigIntent const intent{g_cfg_intent_printer, g_cfg_intent_scr_window};
-  // Target the file this session loaded, not a re-resolved candidate:
-  // getConfigurationFilename() walks the lookup list again (and can print /
-  // chdir), and its first readable hit need not be g_config_file.
-  std::string const cfg =
-      g_config_file.empty() ? getConfigurationFilename(true) : g_config_file;
+  std::string const& cfg = koncpc_config_file();
   // The serial settings get the same treatment through the override: a
   // "save without restart" edit would otherwise be overwritten by the live
   // (still old) config the next time anything writes the file.
   bool const ok =
       koncpc_save_live_configuration(cfg, &g_cfg_intent_serial, &intent);
   if (!ok) {
-    LOG_ERROR("Failed to save configuration to '" << cfg << "'");
+    LOG_ERROR("Failed to save configuration to '"
+              << koncpc_config_save_target(cfg) << "'");
   }
   return ok;
+}
+
+bool koncpc_autosave_configuration() {
+  if (!g_config_loaded) return false;
+  std::string const& cfg = koncpc_config_file();
+  // Another instance may have created the profile since we started.
+  // We have no baseline for it: an automatic save would replace its choices
+  // with our defaults. An explicit Save still writes the current settings.
+  if (cfg.empty() && args.cfgFilePath.empty()) {
+    const auto target = koncpc_config_save_target(cfg);
+    if (!target.empty() && access(target.c_str(), F_OK) == 0) {
+      LOG_WARNING("Skipping automatic save: " << target
+                                              << " appeared after startup");
+      return false;
+    }
+  }
+  if (args.cfgFilePath.empty() && koncpc_config_save_target(cfg) != cfg &&
+      !is_shipped_template(cfg) &&
+      !config_autosave_may_move(cfg, DESTDIR "/etc/koncepcja.cfg")) {
+    static std::string told;  // main thread; every opened file comes here
+    if (told != cfg) {
+      told = cfg;
+      LOG_WARNING("'" << cfg
+                      << "' cannot be written, so changes are not saved on "
+                         "their own; save in Settings to keep them in '"
+                      << koncpc_config_save_target(cfg) << "'");
+    }
+    return false;
+  }
+  return koncpc_save_configuration_preserving_intent();
 }
 extern t_CRTC CRTC;
 t_CRTC CRTC;
@@ -626,9 +668,6 @@ enum ApplicationWindowState : std::uint8_t {
   LostFocus     // application window lost input focus
 };
 }  // namespace
-
-extern CapriceArgs args;  // test/configuration.cpp names a -c file here
-CapriceArgs args;
 
 void ga_init_banking(t_MemBankConfig& membank_config, unsigned char RAM_bank) {
   // Eight 16K banks feed the decode: 0-3 are base RAM, 4-7 the selected
@@ -845,6 +884,10 @@ constexpr size_t kJumpblockProbe = 3;
 constexpr word kMcStartProgram =
     0xBD16;  // firmware jumpblock: MC START PROGRAM
 byte g_jumpblock_at_power_on[kJumpblockProbe] = {};
+// The frame runner owns the probe. The GUI only consumes its result.
+enum class InjectionState : uint8_t { Off, Waiting, Ready };
+std::atomic<InjectionState> g_injection{InjectionState::Off};
+unsigned int g_injection_frames = 0;  // frame runner or reset under its lease
 }  // namespace
 
 void emulator_reset(const CpcRunCause& cause) {
@@ -879,6 +922,10 @@ void emulator_reset(const CpcRunCause& cause) {
     return;
   }
   session_end_playback();
+  // A reset invalidates the previous firmware's readiness.
+  g_injection_frames = 0;
+  auto ready = InjectionState::Ready;
+  g_injection.compare_exchange_strong(ready, InjectionState::Waiting);
   subcycle_bridge_reset();  // no-op unless the sub-cycle engine is active
   g_telnet.clear_output();  // drop pre-reset console output (beads-dr4)
   if (CPC.model > 2) {
@@ -891,8 +938,7 @@ void emulator_reset(const CpcRunCause& cause) {
 
   // CPC
   CPC.cycle_count = CYCLE_COUNT_INIT;
-  for (auto& row : keyboard_matrix)
-    row.store(0xff, std::memory_order_relaxed);  // clear CPC keyboard matrix
+  kbd_matrix_release_all(keyboard_matrix);
   for (auto& row : keyboard_matrix_live)
     row.store(0xff, std::memory_order_relaxed);  // and its per-frame snapshot
   CPC.tape_motor = 0;
@@ -974,7 +1020,7 @@ void koncpc_reload_host_keymap() {
   // would be released through the new one — a different CPC key, leaving the
   // original matrix bit stuck down.  Release everything first; the user gets
   // one keyup they did not type, not a key that never comes up.
-  for (auto& row : keyboard_matrix) row.store(0xFF, std::memory_order_relaxed);
+  kbd_matrix_release_all(keyboard_matrix);
   for (auto& row : keyboard_matrix_live)
     row.store(0xFF, std::memory_order_relaxed);
   reload_input_mapper();
@@ -1518,7 +1564,9 @@ int cpc_cartridge_insert(const std::string& path) {
   return rc;
 }
 
-BinLoadResult bin_load(const std::string& filename, const size_t offset) {
+namespace {
+BinLoadResult load_binary(const std::string& filename, size_t offset,
+                          bool startup) {
   LOG_INFO("Load " << filename << " in memory at offset 0x" << std::hex
                    << offset);
   FILE* file;
@@ -1564,6 +1612,12 @@ BinLoadResult bin_load(const std::string& filename, const size_t offset) {
     LOG_ERROR("Binary not loaded: Z80 thread is not responding");
     return BinLoadResult::NotIdle;
   }
+  // A reset or rebuild during file I/O invalidates the startup probe.
+  // Leave the new machine alone until its own firmware is ready.
+  if (startup && g_injection.load() != InjectionState::Ready) {
+    lease.restore_run_state();
+    return BinLoadResult::NotIdle;
+  }
   // The size was checked before the lease; re-check under it. A rebuild
   // (config apply, KCPC CONFIG_APPLY) can shrink the machine's RAM
   // between the fread and here, and writing past the current buffer with
@@ -1599,6 +1653,12 @@ BinLoadResult bin_load(const std::string& filename, const size_t offset) {
   if (subcycle_bridge_active()) subcycle_bridge_regs_to_machine();
   lease.restore_run_state();
   return BinLoadResult::Ok;
+}
+
+}  // namespace
+
+BinLoadResult bin_load(const std::string& filename, const size_t offset) {
+  return load_binary(filename, offset, false);
 }
 
 bool koncpc_firmware_jumpblock_present(byte opcode_at_bd16) {
@@ -1713,6 +1773,11 @@ uint64_t audio_push_interval_max =
     0;  // longest gap between pushes (perf ticks)
 }  // namespace
 
+namespace {
+// The pace the board's sound plays at (AudioPace). Frame runner only.
+float audio_ratio = 1.0f;
+}  // namespace
+
 #ifdef KONCPC_SDL
 namespace {
 void audio_note_queue_depth(int queued) {
@@ -1734,6 +1799,19 @@ void audio_push_buffer(const byte* data, int len) {
   int queued = SDL_GetAudioStreamQueued(audio_stream);
   queued = std::max(queued, 0);  // SDL error — treat as empty
 
+  // The sound plays at the pace the machine runs at. An unpaced machine keeps
+  // the ordinary pitch and loses what is too much to the cap below.
+  static AudioPace pace;
+  unsigned const speed = subcycle_bridge_paced() ? subcycle_bridge_speed()
+                                                 : FramePacer::kRealTimeSpeed;
+  constexpr unsigned kSampleBytes = 2 * sizeof(int16_t);
+  audio_ratio =
+      pace.ratio(now, perfFreq, static_cast<unsigned>(len) / kSampleBytes,
+                 freq_table[CPC.snd_playback_rate], speed,
+                 subcycle_bridge_frame_was_late());
+  SDL_SetAudioStreamFrequencyRatio(audio_stream, audio_ratio);
+  AudioQueueBounds const bounds = audio_queue_bounds(audio_ratio);
+
   // Cap total latency (beads-49ir). With the speed limiter off the emulation is
   // unpaced and produces audio hundreds of times faster than the 44.1kHz sink
   // drains it; with no ceiling the SDL queue grows without bound and audio lags
@@ -1741,7 +1819,15 @@ void audio_push_buffer(const byte* data, int len) {
   // than ~160ms. That is well above the 80ms underrun floor topped up below, so
   // paced playback (queue ~80ms) never trips it; unpaced audio then tracks
   // realtime with bounded latency (skipping ahead) instead of backlogging.
-  const int max_queue_bytes = static_cast<int>(CPC.snd_buffersize) * 8;
+  const int buffer_bytes = static_cast<int>(CPC.snd_buffersize);
+  const int max_queue_bytes = buffer_bytes * bounds.cap;
+  static AudioQueueBounds last_bounds = bounds;
+  if (audio_queue_starts_afresh(last_bounds, bounds, queued, buffer_bytes)) {
+    SDL_ClearAudioStream(audio_stream);
+    queued = 0;
+    audio_last_push_tick = 0;  // the empty queue is not an underrun
+  }
+  last_bounds = bounds;
   if (queued >= max_queue_bytes) return;
 
   // Detect underruns (skip if we have no previous push timestamp to
@@ -1774,12 +1860,13 @@ void audio_push_buffer(const byte* data, int len) {
   // Maintain minimum queue depth to absorb macOS compositor stalls
   // (observed up to ~70ms). Target: 4 frames = 80ms headroom.
   // Top-up with silence so the hardware never runs dry mid-stall.
-  // Adds at most 80ms audio latency — acceptable for emulation.
+  // Adds at most 80ms audio latency — acceptable for emulation (below 100 %
+  // speed the same sound lasts longer).
   {
     // Use snd_buffersize (one full CPC frame) as the chunk unit, not the
     // current push size which can be a small partial frame at end-of-frame.
     const int frame_bytes = static_cast<int>(CPC.snd_buffersize);
-    const int target_bytes = frame_bytes * 4;  // ~80ms at 50Hz
+    const int target_bytes = frame_bytes * bounds.floor;  // ~80ms
     int const queued_now = SDL_GetAudioStreamQueued(audio_stream);
     if (queued_now >= 0 && queued_now < target_bytes) {
       static std::vector<byte> silence_frame;
@@ -3405,8 +3492,7 @@ void update_timings() {
 }
 }  // namespace
 
-// Recalculate emulation speed (to verify, seems to work reasonably well)
-void update_cpc_speed() { update_timings(); }
+void update_cpc_speed() { subcycle_bridge_set_speed(CPC.speed); }
 
 namespace {
 // The running bundle's Contents/Resources, when this binary runs from a
@@ -3486,8 +3572,8 @@ std::string koncpc_pref_dir() {
   return {};
 }
 
-std::string getConfigurationFilename(bool forWrite) {
-  int const mode = R_OK | (F_OK * forWrite);
+std::string getConfigurationFilename() {
+  int const mode = R_OK;
 
   const char* PATH_OK = "";
 
@@ -3533,8 +3619,7 @@ std::string getConfigurationFilename(bool forWrite) {
     if (!p.first) continue;
     std::string s = std::string(p.first) + p.second;
     if (access(s.c_str(), mode) == 0) {
-      std::cout << "Using configuration file" << (forWrite ? " to save" : "")
-                << ": " << s << '\n';
+      std::cout << "Using configuration file: " << s << '\n';
       // When config is found relative to the binary (not CWD), change
       // to the binary dir so relative paths in the config resolve correctly.
       // This handles Finder double-click (CWD=~) and macOS bundles.
@@ -3554,7 +3639,7 @@ std::string getConfigurationFilename(bool forWrite) {
         std::filesystem::current_path(binPath);
       }
 #ifdef _WIN32
-      if (s == profile_config_path()) {
+      if (s == profile_config_path() && !binPath.empty()) {
         // Copied from beside the program by the first save, so its relative
         // paths ("rom") are relative to the program's folder.
         std::filesystem::current_path(binPath);
@@ -3570,6 +3655,14 @@ std::string getConfigurationFilename(bool forWrite) {
 }
 
 const std::string& koncpc_config_file() { return g_config_file; }
+
+namespace {
+bool is_shipped_template(const std::string& path) {
+  return config_save_path(path, shipped_config_dir(), profile_config_path()) !=
+         path;
+}
+}  // namespace
+
 std::string koncpc_config_save_target(const std::string& path) {
   // A session started with -c saves to that file, also when it was not there
   // and the settings were read from another one.
@@ -3579,24 +3672,46 @@ std::string koncpc_config_save_target(const std::string& path) {
   // keeps its settings with it.
   if (!named.empty()) return named;
 #endif
-  return config_save_path(named.empty() ? path : named, shipped_config_dir(),
-                          profile_config_path());
+  std::string profile = profile_config_path();
+  if (!named.empty())
+    return config_save_path(named, shipped_config_dir(), profile);
+  if (is_shipped_template(path)) return profile;
+#ifdef _WIN32
+  // A copy under %APPDATA% would never be read: the next start finds this
+  // one first.
+  if (!config_windows_profile_path(getenv("APPDATA")).empty() &&
+      config_is_read_before_appdata(path, getenv("XDG_CONFIG_HOME"),
+                                    getenv("HOME")))
+    return path;
+#endif
+  // The order is right: `path` is what was loaded.
+  // NOLINTNEXTLINE(readability-suspicious-call-argument)
+  return config_writable_save_path(path, profile, [](const std::string& p) {
+    // A file deleted since it was read is not read-only: the save makes it.
+    return access(p.c_str(), F_OK) == 0 && access(p.c_str(), W_OK) != 0;
+  });
 }
 
 namespace {
-// A -c file's relative paths are read against the folder the program is
-// started from, those of the file it was copied from against the working
-// folder of this session.
-void make_config_paths_absolute(const std::string& file) {
+// Copies the configuration `from` to the new file `to`, whole or not at all: a
+// piece of one would outrank the original on the next start. With
+// `absolute_paths`, its relative paths, which this session reads against its
+// working folder, hold wherever the program is started from.
+bool copy_config(const std::string& from, const std::string& to,
+                 bool absolute_paths) {
+  std::vector<uint8_t> bytes;
+  if (!disc_read_file(from, bytes)) return false;
+  if (!absolute_paths) return disc_replace_file(to, bytes);
   std::error_code ec;
   const std::filesystem::path base = std::filesystem::current_path(ec);
   if (ec) {
     LOG_ERROR("Could not read the working folder: " << ec.message());
-    return;
+    return false;
   }
   config::Config conf;
-  conf.parseFile(file);
-  for (const auto& [section, items] : conf.parsedValues()) {
+  conf.parseString(std::string(bytes.begin(), bytes.end()));
+  const config::ConfigMap values = conf.parsedValues();
+  for (const auto& [section, items] : values) {
     for (const auto& [key, value] : items) {
       if (config_key_is_path(section, key) && !value.empty() &&
           value[0] != '~') {
@@ -3604,9 +3719,70 @@ void make_config_paths_absolute(const std::string& file) {
       }
     }
   }
-  if (!conf.saveToFile(file)) {
-    LOG_ERROR("Could not write the paths of '" << file << "'");
+  return conf.saveToFile(to);
+}
+}  // namespace
+
+bool copy_config_sidecars(const std::filesystem::path& from,
+                          const std::filesystem::path& to) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const auto copy_one = [&](const fs::path& src, const fs::path& dst) {
+    const auto status = fs::symlink_status(dst, ec);
+    if (fs::exists(status)) return fs::is_regular_file(status);
+    if (status.type() != fs::file_type::not_found) return false;
+    std::vector<uint8_t> bytes;
+    if (!disc_read_file(src.string(), bytes)) return false;
+    // Create exclusively. Only a file we created may be removed on a short
+    // write. A partial layout must never count as a successful earlier copy.
+    FILE* out = fopen(dst.string().c_str(), "wbx");
+    if (out == nullptr) return false;
+    const bool whole = bytes.empty() || fwrite(bytes.data(), 1, bytes.size(),
+                                               out) == bytes.size();
+    if (fclose(out) == 0 && whole) return true;
+    fs::remove(dst, ec);
+    return false;
+  };
+  const auto ini = fs::status(from / "imgui.ini", ec);
+  if (ini.type() != fs::file_type::not_found &&
+      (!fs::is_regular_file(ini) ||
+       !copy_one(from / "imgui.ini", to / "imgui.ini")))
+    return false;
+  const auto layouts = from / "layouts";
+  const auto status = fs::status(layouts, ec);
+  if (status.type() == fs::file_type::not_found) return true;
+  if (!fs::is_directory(status)) return false;
+  fs::create_directories(to / "layouts", ec);
+  if (ec) return false;
+  for (fs::recursive_directory_iterator it(layouts, ec), end; !ec && it != end;
+       it.increment(ec)) {
+    const fs::path dst = to / it->path().lexically_relative(from);
+    const auto entry = it->symlink_status(ec);
+    if (ec) return false;
+    if (fs::is_directory(entry)) {
+      fs::create_directories(dst, ec);
+      if (ec) return false;
+    } else if (!fs::is_regular_file(entry) || !copy_one(it->path(), dst)) {
+      return false;
+    }
   }
+  return !ec;
+}
+
+namespace {
+bool prepare_config_sidecars(const std::string& cfg,
+                             const std::string& target) {
+  if (cfg.empty() || target == cfg) return true;
+#ifndef _WIN32
+  // Bundle migration handles these. A new -c file is a separate choice.
+  if (!args.cfgFilePath.empty() || is_shipped_template(cfg)) return true;
+#endif
+  if (copy_config_sidecars(std::filesystem::path(cfg).parent_path(),
+                           std::filesystem::path(target).parent_path()))
+    return true;
+  LOG_ERROR("Cannot copy window layouts from beside '" << cfg << "' to beside '"
+                                                       << target << "'");
+  return false;
 }
 }  // namespace
 
@@ -3623,49 +3799,36 @@ std::string koncpc_config_write_path(const std::string& path) {
   // With no configuration read there is nothing to copy: the save writes a
   // new file.
   if (is_new && !path.empty()) {
+    // Publishing the profile first would hide the original layouts on restart.
+    if (!prepare_config_sidecars(path, target)) return {};
     // The file read is the template: comments, keys this build does not
     // set and the bundle's relative paths all carry over, and the save then
     // edits the copy (saveConfiguration() reads before it writes).
-    if (ec || !fs::copy_file(path, target, ec) || ec) {
+    // It is a new file, so not read-only when the original is.
+    if (ec ||
+        !copy_config(path, target,
+                     !args.cfgFilePath.empty() || !is_shipped_template(path))) {
       if (!args.cfgFilePath.empty()) {
-        LOG_ERROR("Could not copy the configuration to '"
-                  << target << "' (" << ec.message() << ")");
+        LOG_ERROR("Could not copy the configuration to '" << target << "'");
         return target;  // never into a file the user did not name
       }
       LOG_ERROR("Could not copy the configuration to '"
-                << target << "' (" << ec.message() << "); saving to '" << path
-                << "'");
+                << target << "'; saving to '" << path << "'");
       return path;
     }
-    // copy_file() keeps the bundle file's mode, and an app installed by
-    // another user can ship it read-only: the copy is the user's own file.
-    fs::permissions(target, fs::perms::owner_read | fs::perms::owner_write,
-                    fs::perm_options::add, ec);
-    if (ec) {
-      LOG_ERROR("Could not make '" << target << "' writable (" << ec.message()
-                                   << ")");
-    }
-    if (!args.cfgFilePath.empty()) make_config_paths_absolute(target);
     LOG_INFO("Configuration copied to '" << target << "'");
-  }
-  if (g_config_file == path) {
-    g_config_file = target;
-    ipc_publish_config_file(target);
   }
   return target;
 }
 
 std::string koncpc_config_sidecar_file() {
-  const std::string cfg = getConfigurationFilename();
+  std::string cfg = getConfigurationFilename();
   std::string target = koncpc_config_save_target(cfg);
   if (target != cfg) {
     std::error_code ec;
     std::filesystem::create_directories(
         std::filesystem::path(target).parent_path(), ec);
-#ifdef _WIN32
-    copy_config_sidecars(std::filesystem::path(cfg).parent_path(),
-                         std::filesystem::path(target).parent_path());
-#endif
+    if (!prepare_config_sidecars(cfg, target)) return cfg;
   }
   return target;
 }
@@ -3708,8 +3871,10 @@ void apply_device_config(const t_CPC& CPC) {
     silicon_disc_init(g_silicon_disc);
   }
   g_amdrum.enabled = d.amdrum;
-  g_drive_sounds.disk_enabled = d.disk_sounds;
-  g_drive_sounds.tape_enabled = d.tape_sounds;
+  auto output = g_drive_sounds.output;
+  output.disk_enabled = d.disk_sounds;
+  output.tape_enabled = d.tape_sounds;
+  drive_sounds_set_output(output);
   g_smartwatch.enabled = d.smartwatch;
   g_amx_mouse.enabled = d.amx_mouse;
   g_symbiface.enabled = d.symbiface;
@@ -3730,9 +3895,21 @@ void keep_silicon_disc_beside_config() {
   std::filesystem::path beside = std::filesystem::path(config).parent_path();
   if (beside.empty()) beside = ".";
   const std::string dir = writable_dir_or(beside.string(), koncpc_pref_dir);
-  if (!dir.empty())
-    silicon_disc_keep_in(
-        (std::filesystem::absolute(dir) / "silicon-disc.ksdx").string());
+  if (dir.empty()) return;
+  namespace fs = std::filesystem;
+  const char* const name = "silicon-disc.ksdx";
+  const fs::path kept = fs::absolute(dir) / name;
+  if (config == profile_config_path()) {
+    // The disc of a configuration that is saved here now was beside that
+    // one, or in the preferences folder when that took no file (/etc).
+    std::vector<fs::path> places;
+    if (!g_config_file.empty())
+      places.push_back(fs::path(g_config_file).parent_path());
+    places.emplace_back(koncpc_pref_dir());
+    silicon_disc_adopt(places, name, kept);
+    return;
+  }
+  silicon_disc_keep_in(kept.string());
 }
 }  // namespace
 
@@ -3740,8 +3917,8 @@ void capture_device_config(t_CPC& CPC) {
   t_DeviceConfig& d = CPC.devices;
   d.silicon_disc = g_silicon_disc.enabled;
   d.amdrum = g_amdrum.enabled;
-  d.disk_sounds = g_drive_sounds.disk_enabled;
-  d.tape_sounds = g_drive_sounds.tape_enabled;
+  d.disk_sounds = g_drive_sounds.output.disk_enabled;
+  d.tape_sounds = g_drive_sounds.output.tape_enabled;
   d.smartwatch = g_smartwatch.enabled;
   d.amx_mouse = g_amx_mouse.enabled;
   d.symbiface = g_symbiface.enabled;
@@ -3766,7 +3943,16 @@ bool koncpc_save_live_configuration(const std::string& path,
   std::scoped_lock const save_lock(g_config_save_mutex);
   capture_device_config(CPC);
   if (serial_override != nullptr) CPC.devices.serial = *serial_override;
-  return saveConfiguration(CPC, koncpc_config_write_path(path), intent);
+  const std::string target = koncpc_config_write_path(path);
+  if (target.empty() || !saveConfiguration(CPC, target, intent)) return false;
+  // Until the first successful write, a session that loaded no file still
+  // has none to show in Settings or publish to IPC.
+  if (g_config_file != target &&
+      (g_config_file.empty() || g_config_file == path)) {
+    g_config_file = target;
+    ipc_publish_config_file(target);
+  }
+  return true;
 }
 
 namespace {
@@ -3931,6 +4117,7 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   config::Config conf;
   conf.parseFile(configFilename);
   g_config_baseline = conf.parsedValues();
+  g_launch_folder_defaults.clear();
   // Which file this session runs on is otherwise invisible from inside the
   // app; the Settings dialog and `config get file` show it.
   g_config_file = configFilename;
@@ -4000,6 +4187,9 @@ void loadConfiguration(t_CPC& CPC, const std::string& configFilename) {
   for (const TextSetting& t : text_settings(CPC, chAppPath)) {
     *t.value = t.path ? read_path(t.section, t.key, t.fallback)
                       : conf.getStringValue(t.section, t.key, t.fallback);
+    // Not one moved out of a macOS bundle: that is no launch folder.
+    if (t.path && *t.value == t.fallback)
+      g_launch_folder_defaults[t.section][t.key] = *t.value;
   }
   const auto profile_dir =
       bundle.empty()
@@ -4286,6 +4476,11 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
   }
   for (const TextSetting& t : text_settings(CPC, "")) {
     if (t.path && g_bundle_migration.retry(t.key)) continue;
+    // The baseline has the keys that were loaded, or saved by this session.
+    if (config::hasValue(g_launch_folder_defaults, t.section, t.key) &&
+        g_launch_folder_defaults[t.section][t.key] == *t.value &&
+        !config::hasValue(g_config_baseline, t.section, t.key))
+      continue;
     conf.setStringValue(t.section, t.key, *t.value);
   }
 
@@ -4374,7 +4569,9 @@ bool saveConfiguration(t_CPC& CPC, const std::string& configFilename,
        iRomNum++) {  // loop for ROMs 0-31
     char chRomId[14];
     snprintf(chRomId, sizeof(chRomId), "slot%02d", iRomNum);  // build ROM ID
-    conf.setStringValue("rom", chRomId, CPC.rom_file[iRomNum]);
+    conf.setStringValue("rom", chRomId,
+                        config_rom_slot_value(CPC.rom_file[iRomNum],
+                                              CPC.rom_path, getenv("APPDIR")));
   }
 
   // Save MRU (recent files) lists
@@ -4450,6 +4647,15 @@ void cpc_aim_light_gun(std::optional<float> x, std::optional<float> y,
   // The video plugin is set up on this same thread, but an IPC command can
   // come before that.
   if (vid_plugin == nullptr) return;
+  if (g_headless) {
+    // No window: a point is a pixel of what `screenshot` saves, the whole frame
+    // with every row twice.
+    constexpr auto kWidth = static_cast<float>(kHostFrameWidth);
+    constexpr auto kHeight = static_cast<float>(kHostFrameHeight * 2);
+    if (x) CPC.phazer_x = host_frame_x_at(*x, 0, kWidth);
+    if (y) CPC.phazer_y = host_frame_y_at(*y, 0, kHeight, kHostFrameHeight);
+    return;
+  }
   HostPicture shown{static_cast<float>(vid_plugin->x_offset),
                     static_cast<float>(vid_plugin->y_offset),
                     static_cast<float>(vid_plugin->width),
@@ -5278,7 +5484,7 @@ void doCleanUp(bool write_back_discs, bool save_config) {
   // the archive, staged for the Recent list as on an eject (beads-8c1o).
   if (save_config) {
     ipc_mru_apply_staged(false);
-    koncpc_save_configuration_preserving_intent();
+    koncpc_autosave_configuration();
   }
   printer_stop();
   // Stop the text servers BEFORE the machine memory is freed: their stop()
@@ -5462,25 +5668,6 @@ void handle_mouse_joystick_button(const SDL_MouseButtonEvent& event,
 }  // namespace
 #endif
 
-// Publish a consistent snapshot of the pending keyboard matrix into the live
-// matrix that the CPC firmware actually scans.  Called once per frame, before
-// z80_execute(), on whichever thread runs the emulation (the Z80 thread in GUI
-// mode, the main thread in headless mode).  Holding g_kbd_matrix_mutex makes
-// the 16-byte copy atomic with respect to any in-progress key+shift write on
-// the main/IPC threads, so the firmware never scans a shifted key without its
-// SHIFT line set ('1'->'&' on shifted-digit layouts).  See beads-2qg/d1n.
-namespace {
-void publish_keyboard_snapshot() {
-  std::scoped_lock const matrix_lock(g_kbd_matrix_mutex);
-  for (int i = 0; i < 16; i++) {
-    keyboard_matrix_live[i].store(
-        keyboard_matrix[i].load(std::memory_order_relaxed),
-        std::memory_order_relaxed);
-  }
-  g_kbd_publish_serial.fetch_add(1, std::memory_order_release);
-}
-}  // namespace
-
 // ---- One emulated frame, shared by both loops (beads-cv2.2) ----
 //
 // The GUI's Z80 thread (z80_thread_main) and the -H main loop used to carry
@@ -5576,12 +5763,12 @@ void publish_frame_stats() {
     metrics.audio_queue_min_ms = 0;
     metrics.audio_push_interval_max_us = 0;
   } else {
-    // Convert queue depth from bytes to milliseconds
+    // Convert queue depth from bytes to milliseconds of listening
     double const avg_bytes = audio_queue_sum_bytes / audio_push_count;
     int frame_size = CPC.snd_stereo ? 4 : 2;  // 16-bit stereo=4, mono=2
     if (CPC.snd_bits == 0) frame_size /= 2;   // 8-bit halves it
     int const sample_rate = freq_table[CPC.snd_playback_rate];
-    double const bytes_per_ms = sample_rate * frame_size / 1000.0;
+    double const bytes_per_ms = sample_rate * frame_size / 1000.0 * audio_ratio;
     metrics.audio_queue_avg_ms = static_cast<float>(avg_bytes / bytes_per_ms);
     metrics.audio_queue_min_ms =
         static_cast<float>(audio_queue_min_bytes / bytes_per_ms);
@@ -5624,17 +5811,19 @@ dword run_machine_frame(bool limit_now, void (*hand_over)()) {
   // like the legacy renderer's). An uncapped run emits thousands of
   // frames a second while the render side consumes ~60; converting
   // every one of them was measured at ~2 ms/frame — a 6× cap on the
-  // Fast tier under §8.3. Capped (50 Hz) sessions blit every frame as
-  // before; consumers (display, screenshots, recorders) see a surface
-  // at most one presentation period stale.
-  static uint64_t s_last_blit = 0;
-  const uint64_t blit_now = host_perf_counter();
+  // Fast tier under §8.3. The same goes for a paced machine above real
+  // time, up to 400 frames a second. At real time and below every frame is
+  // converted. The window is at most one presentation period stale, and a
+  // machine that pauses shows its last frame (show_unblitted_frame()).
+  // Screenshots and recordings take the machine's own frame.
+  static BlitThrottle blit_throttle;
+  const bool every_frame =
+      limit_now && subcycle_bridge_speed() <= FramePacer::kRealTimeSpeed;
   // A frame auto frameskip drops is never published, so its blit would be
   // wasted: skipping the conversion is the time frameskip wins back.
-  const bool blit_due =
-      !CPC.skip_rendering &&
-      (limit_now || blit_now - s_last_blit >= host_perf_frequency() / 60);
-  if (blit_due) s_last_blit = blit_now;
+  const bool blit_due = !CPC.skip_rendering &&
+                        blit_throttle.due(host_perf_counter(),
+                                          host_perf_frequency(), every_frame);
   g_frame_unblitted = !blit_due;
   const std::vector<int16_t>& frame_audio =
       subcycle_bridge_frame(rows, blit_due ? back_surface : nullptr, limit_now);
@@ -5714,9 +5903,10 @@ void record_frame_timing() {
 void session_frame() {
   if (g_session.state() == SessionState::RECORDING) {
     uint8_t rows[16];
-    for (int row = 0; row < 16; row++) {
+    // Record the pending matrix for the next frame, including mouse motion.
+    kbd_matrix_read(keyboard_matrix, rows);
+    for (int row = kKbdMatrixRows; row < 16; row++)
       rows[row] = keyboard_matrix[row].load(std::memory_order_relaxed);
-    }
     g_session.record_keys(rows);
     g_session.record_frame_sync();
   }
@@ -5785,7 +5975,17 @@ void autotype_frame() {
 
 // Everything that follows a completed frame, in this order.
 void frame_epilogue() {
+  // An injected binary waits for the firmware's MC START PROGRAM. A
+  // prepared ROM may never build the jumpblock, so allow direct entry
+  // after another five seconds of emulated frames.
+  constexpr unsigned int kJumpblockGraceFrames = 250;
   dwFrameCountOverall++;
+  if (g_injection.load() == InjectionState::Waiting &&
+      ++g_injection_frames > CPC.boot_time &&
+      (g_injection_frames - CPC.boot_time > kJumpblockGraceFrames ||
+       koncpc_firmware_jumpblock_ready())) {
+    g_injection.store(InjectionState::Ready);
+  }
   dwFrameCount++;
 
   relay_scanned_rows();
@@ -5904,12 +6104,12 @@ EmuFrameResult emu_run_frame(void (*hand_over)()) {
 
   publish_frame_stats();
 
-  // Real-time pacing is forced on while autotype is active so the Z80 stays
-  // at real time: the autotype is paced by the firmware's keyboard scans
-  // (with a frame-based timeout fallback), which is only meaningful at
-  // real-time speed — an uncapped Z80 would drain the queue during a busy CPU
+  // Pacing is forced on while autotype is active so the Z80 stays at the pace
+  // of [system] speed: the autotype is paced by the firmware's keyboard scans
+  // (with a frame-based timeout fallback), which is only meaningful
+  // at a steady speed — an uncapped Z80 would drain the queue during a busy CPU
   // stretch (e.g. while BASIC executes a typed command) and drop the keys it
-  // isn't reading. The pacing itself is the bridge's own 50 Hz deadline.
+  // isn't reading. The pacing itself is the bridge's own frame deadline.
   const bool limit_now = CPC.limit_speed || g_autotype_queue.is_active();
 
   // Auto frameskip keys on the pacer's verdict on the previous frame
@@ -6033,10 +6233,10 @@ void emu_hand_frame_to_render() {
   // Finalise the write buffer (ASIC sprites must be drawn before publish)
   // then publish it to the ring and advance back_surface to a free buffer.
   // The Z80 keeps writing the new buffer; the render thread reads the
-  // published one.  A frame that was not converted (frameskip, or an unpaced
-  // run between two blits) is not in the buffer, which still holds an earlier
-  // picture: nothing is published, the previous frame stays current and the
-  // same write buffer is reused next frame.
+  // published one.  A frame that was not converted (frameskip, or a run above
+  // real time between two blits) is not in the buffer, which still holds an
+  // earlier picture: nothing is published, the previous frame stays current and
+  // the same write buffer is reused next frame.
   if (!g_frame_unblitted) {
     back_surface = video_ring_publish();
   }
@@ -6053,8 +6253,9 @@ void emu_hand_frame_to_render() {
 
 namespace {
 // A paused window keeps showing the last frame published. If the machine
-// stopped on one that was not converted (unpaced, or frameskip), show it. Runs
-// before the runner reports itself idle: until then the frame is its own.
+// stopped on one that was not converted (above real time, or frameskip), show
+// it. Runs before the runner reports itself idle: until then the frame is its
+// own.
 void show_unblitted_frame() {
   if (!g_frame_unblitted) return;
   g_frame_unblitted = false;
@@ -6438,10 +6639,6 @@ void use_the_terminal_we_started_from() {
 }  // namespace
 
 namespace {
-// The frame that lets go of the joystick directions the mouse pushed
-// (JoystickEmulation::Mouse).
-dword g_next_mouse_reset = 0;
-
 // The folder the program runs from, for what lies beside it.
 void find_program_folder(const char* argv0) {
   try {
@@ -6474,6 +6671,11 @@ void own_the_termination_signals() {
 
 #ifdef KONCPC_SDL
 void init_sdl() {
+#ifdef __APPLE__
+  // SDL's "About", "Hide" and "Quit" menu items: outside the .app there is no
+  // Info.plist, and SDL would take the executable's name (beads-1w33).
+  SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING, "konCePCja");
+#endif
   if (g_headless) {
     // SDL3: timer is always available, init core only for headless
     if (!SDL_Init(0)) {
@@ -6756,10 +6958,9 @@ void release_every_key() {
   // freeze the legacy core never hit — depending on when SDL releases each row.
   // Headless is immune (it feeds 0xFF explicitly), which is why the pin-level
   // PlusCartBoot tests always pass while the GUI raced. Publish released first.
-  for (int i = 0; i < 16; ++i) {
-    keyboard_matrix[i].store(0xFF, std::memory_order_relaxed);
-    keyboard_matrix_live[i].store(0xFF, std::memory_order_relaxed);
-  }
+  kbd_matrix_release_all(keyboard_matrix);
+  for (auto& row : keyboard_matrix_live)
+    row.store(0xFF, std::memory_order_relaxed);
 }
 
 void start_machine(const std::string& config_file) {
@@ -6813,37 +7014,11 @@ void start_machine(const std::string& config_file) {
 }
 
 void load_bin_when_ready() {
-  static bool bin_loaded = false;
-  // We can only load bin files after the CPC finished the init: boot_time
-  // frames at least, and — since the launch goes through the firmware's
-  // MC START PROGRAM — once the firmware has built its jumpblock. A ROM
-  // that never builds one (a prepared test ROM) gets the direct entry after
-  // a grace period rather than never.
-  constexpr unsigned int kJumpblockGraceFrames = 250;  // 5s at 50Hz
-  if (!bin_loaded && dwFrameCountOverall > CPC.boot_time &&
-      (koncpc_firmware_jumpblock_ready() ||
-       dwFrameCountOverall > CPC.boot_time + kJumpblockGraceFrames)) {
-    bin_loaded = true;
-    if (!args.binFile.empty()) bin_load(args.binFile, args.binOffset);
-  }
-}
-
-void release_mouse_joystick() {
-  // Mouse-as-joystick: release all joystick axes periodically so they don't
-  // stick
-  if (dwFrameCountOverall >= g_next_mouse_reset &&
-      CPC.joystick_emulation == JoystickEmulation::Mouse) {
-    // We set release_modifiers = false because otherwise, this somehow breaks
-    // some keys, like | on a french keyboard!
-    applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_RIGHT),
-                  keyboard_matrix, false, false);
-    applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_LEFT),
-                  keyboard_matrix, false, false);
-    applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_DOWN),
-                  keyboard_matrix, false, false);
-    applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_UP),
-                  keyboard_matrix, false, false);
-  }
+  if (g_injection.load() != InjectionState::Ready) return;
+  // load_binary reads the file without holding the machine, then takes its
+  // own lease and checks the jumpblock again when choosing the entry path.
+  if (load_binary(args.binFile, args.binOffset, true) != BinLoadResult::NotIdle)
+    g_injection.store(InjectionState::Off);
 }
 
 #ifdef KONCPC_SDL
@@ -7066,26 +7241,9 @@ void handle_local_event(const SDL_Event& event) {
       }
       feed_mouse_devices(event.motion.xrel, event.motion.yrel,
                          SDL_GetMouseState(nullptr, nullptr));
-      if (CPC.joystick_emulation == JoystickEmulation::Mouse) {
-        int const threshold = 2;
-        if (event.motion.yrel > threshold) {
-          applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_DOWN),
-                        keyboard_matrix, true);
-        }
-        if (event.motion.yrel < -threshold) {
-          applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_UP),
-                        keyboard_matrix, true);
-        }
-        if (event.motion.xrel > threshold) {
-          applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_RIGHT),
-                        keyboard_matrix, true);
-        }
-        if (event.motion.xrel < -threshold) {
-          applyKeypress(CPC.InputMapper->CPCscancodeFromCPCkey(CPC_J0_LEFT),
-                        keyboard_matrix, true);
-        }
-        g_next_mouse_reset = dwFrameCountOverall + 2;
-      }
+      if (CPC.joystick_emulation == JoystickEmulation::Mouse &&
+          !cpc_announced_stopped())
+        kbd_mouse_motion(event.motion);
     } break;
 
     case SDL_EVENT_MOUSE_BUTTON_DOWN: {
@@ -7391,6 +7549,7 @@ int koncpc_main(int argc, char** argv) {
 
   queue_autocmd();
 
+  update_cpc_speed();
   update_timings();
   if (!g_headless) audio_resume();
 
@@ -7399,6 +7558,7 @@ int koncpc_main(int argc, char** argv) {
   g_exit_start_ticks = host_ticks_ms();
 
   release_every_key();
+  if (!args.binFile.empty()) g_injection.store(InjectionState::Waiting);
   start_machine(config_file);
 
   while (true) {
@@ -7410,7 +7570,6 @@ int koncpc_main(int argc, char** argv) {
       }
     }
     load_bin_when_ready();
-    release_mouse_joystick();
 #ifdef KONCPC_SDL
     SDL_Event event;
     while (!g_headless && SDL_PollEvent(&event)) handle_local_event(event);

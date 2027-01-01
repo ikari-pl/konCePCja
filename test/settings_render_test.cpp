@@ -13,6 +13,7 @@
 
 #include "argparse.h"
 #include "configuration.h"
+#include "drive_sounds.h"
 #include "headless_imgui.h"
 #include "hw_views.h"
 #include "imgui.h"
@@ -20,6 +21,7 @@
 #include "imgui_state.h"
 #include "imgui_ui.h"
 #include "imgui_ui_host.h"
+#include "imgui_ui_testable.h"
 #include "ipc_mru.h"
 #include "keyboard.h"
 #include "koncepcja.h"
@@ -65,6 +67,8 @@ class SettingsRenderTest : public ::testing::Test {
     imgui_state.show_options = true;
     CPC.model = 2;
     CPC.ram_size = 128;
+    CPC.speed = DEF_SPEED_SETTING;
+    update_cpc_speed();
     CPC.scr_style = 0;
     CPC.snd_enabled = 0;
     CPC.printer = 0;
@@ -85,6 +89,7 @@ class SettingsRenderTest : public ::testing::Test {
     cpc_run();
     imgui_state = saved_state_;
     CPC = saved_cpc_;
+    subcycle_bridge_set_speed(DEF_SPEED_SETTING);
     vid_plugin = saved_plugin_;
     CRTC.crtc_type = saved_crtc_;
     g_m4board.sd_root_path = saved_m4_path_;
@@ -179,6 +184,30 @@ TEST_F(SettingsRenderTest, OpensWithTheTabsAndTheButtonsInView) {
       << "the General tab must fit the default size";
 }
 
+TEST_F(SettingsRenderTest, CancelRestoresBothLiveDriveVolumes) {
+  const auto before = g_drive_sounds.output;
+  open_tab(4);  // Audio
+  ASSERT_GT(ImGui::GetDrawData()->TotalVtxCount, 0);
+  const auto nudge = [&](const char* label, int volume) {
+    press_in_tab(label);
+    const auto key = volume == 100 ? ImGuiKey_LeftArrow : ImGuiKey_RightArrow;
+    ImGui::GetIO().AddKeyEvent(key, true);
+    draw();
+    ImGui::GetIO().AddKeyEvent(key, false);
+    draw();
+  };
+  nudge("Disk volume", before.disk_volume);
+  EXPECT_NE(before.disk_volume, g_drive_sounds.output.disk_volume);
+  EXPECT_EQ(before.tape_volume, g_drive_sounds.output.tape_volume);
+  const int disk = g_drive_sounds.output.disk_volume;
+  nudge("Tape hiss volume", before.tape_volume);
+  EXPECT_NE(before.tape_volume, g_drive_sounds.output.tape_volume);
+  EXPECT_EQ(disk, g_drive_sounds.output.disk_volume);
+  press("Cancel");
+  EXPECT_EQ(before.disk_volume, g_drive_sounds.output.disk_volume);
+  EXPECT_EQ(before.tape_volume, g_drive_sounds.output.tape_volume);
+}
+
 TEST_F(SettingsRenderTest, LargeTextDoesNotMakeItWiderThanTheMainWindow) {
   press("Cancel");
   ImGui::GetIO().DisplaySize = ImVec2(768.0f, 576.0f);
@@ -187,6 +216,28 @@ TEST_F(SettingsRenderTest, LargeTextDoesNotMakeItWiderThanTheMainWindow) {
   draw(3);
   EXPECT_GE(window()->Pos.x, 0.0f);
   EXPECT_LE(window()->Pos.x + window()->Size.x, 768.0f);
+}
+
+TEST(SpeedSlider, ShowsThePaceBesideTheSetting) {
+  EXPECT_EQ("%d (100%%)", speed_slider_format(4, DEF_SPEED_SETTING));
+  EXPECT_EQ("%d (25%%)", speed_slider_format(1, DEF_SPEED_SETTING));
+  EXPECT_EQ("%d (800%%)", speed_slider_format(32, DEF_SPEED_SETTING));
+}
+
+// beads-kxrj: the slider moved CPC.speed and nothing read it.
+TEST_F(SettingsRenderTest, TheSpeedSliderPacesTheMachineAndCancelUndoesIt) {
+  ASSERT_EQ(4u, subcycle_bridge_speed());
+  press_in_tab("Speed");
+  for (bool const down : {true, false}) {
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_RightArrow, down);
+    draw(2);
+  }
+  EXPECT_EQ(5u, CPC.speed);
+  EXPECT_EQ(CPC.speed, subcycle_bridge_speed());
+
+  press("Cancel");
+  EXPECT_EQ(4u, CPC.speed);
+  EXPECT_EQ(4u, subcycle_bridge_speed());
 }
 
 TEST_F(SettingsRenderTest, CancelLeavesTheMediaAndTheRecentFilesAlone) {

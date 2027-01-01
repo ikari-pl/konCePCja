@@ -62,9 +62,18 @@ enum DriveSoundBuffer : std::uint8_t {
   DS_ALL = DS_MOTOR | DS_SEEK | DS_TAPE,
 };
 
-struct DriveSounds {
+struct DriveSoundOutput {
   bool disk_enabled = false;
   bool tape_enabled = false;
+
+  int disk_volume = 40;    // 0-100, motor and seek
+  int tape_volume = 40;    // 0-100, hiss
+  float pan_left = 0.80f;  // left-channel attenuation (right = 1.0)
+};
+
+struct DriveSounds {
+  // Main thread reads a copy and publishes edits via drive_sounds_set_output.
+  DriveSoundOutput output;
 
   // Tunable synthesis parameters (see DriveSoundParams).
   DriveSoundParams params;
@@ -86,21 +95,19 @@ struct DriveSounds {
   double resample_ratio = 1.0;  // target_rate / 44100
   double motor_frac = 0.0;
   double tape_frac = 0.0;
-
-  int volume = 40;  // 0-100, applied live (no re-bake)
-  float pan_left =
-      0.80f;  // left-channel attenuation (right = 1.0), applied live
 };
 
 extern DriveSounds g_drive_sounds;
 
 void drive_sounds_init(int target_sample_rate);
+// Publish the whole mix between audio chunks without re-baking any samples.
+void drive_sounds_set_output(DriveSoundOutput output);
 // Re-bake the selected buffers (DriveSoundBuffer mask) from
 // g_drive_sounds.params. Thread-safe: holds the generator lock while swapping
 // so the SDL audio thread never reads a torn buffer. Playback positions are
 // clamped to the new sizes.
 void drive_sounds_regenerate(unsigned which);
-// Puts the parameters, volume and pan back to the shipped sound. Does not
+// Puts the parameters, volumes and pan back to the shipped sound. Does not
 // re-bake: call drive_sounds_regenerate(DS_ALL) for that.
 void drive_sounds_reset_tuning();
 int16_t drive_sounds_next_sample();

@@ -302,6 +302,7 @@ std::string cmd_profile(const Words& parts, const std::string& /*line*/) {
         if (!in_flight && held_again) {
           config_profile_apply(before, CPC);
           audio_apply_volume();
+          update_cpc_speed();
           g_profile_manager.set_current(name_before);
           if (names_model) g_pending_model.store(staged_model);
         } else {
@@ -310,9 +311,8 @@ std::string cmd_profile(const Words& parts, const std::string& /*line*/) {
         if (!in_flight) lease.restore_run_state();
         return rebuild_err;
       }
-    } else {
-      update_cpc_speed();
-      if (CPC.InputMapper) CPC.InputMapper->set_joystick_emulation();
+    } else if (CPC.InputMapper) {
+      CPC.InputMapper->set_joystick_emulation();
     }
     tell_settings_profile(named);
 
@@ -414,9 +414,9 @@ std::string cmd_config(const Words& parts, const std::string& line) {
       path = g_ipc_config_file.path;
     }
     // The save may write another file than the one read: the one named
-    // with -c (also when no configuration was read), or on macOS the
-    // profile config for one inside the app bundle. It creates that
-    // file's directories: check that file.
+    // with -c (also when no configuration was read), or the profile
+    // config for one that is a template, not writable or not there. It
+    // creates that file's directories: check that file.
     const std::string target = koncpc_config_save_target(path);
     switch (config_save_preflight(
         target,
@@ -444,7 +444,7 @@ std::string cmd_config(const Words& parts, const std::string& line) {
     }
     switch (result) {
       case IpcConfigSaveResult::Ok: {
-        // koncpc_config_write_path() republished the file when it is not
+        // koncpc_save_live_configuration() republished the file when it is not
         // the one that was read: name the one written.
         std::scoped_lock const lock(g_ipc_config_file.mutex);
         return "OK saved to " + g_ipc_config_file.path + "\n";
@@ -749,7 +749,8 @@ void register_tools_commands() {
       "choices; `set` applies on the next frame, like the Settings combo), "
       "fullscreen (0|1; `set` applies on the next frame, like the View menu), "
       "window (read-only: w=<px> h=<px> scale=<idx> fullscreen=<0|1>), "
-      "file (read-only: the configuration file this session loaded).\n"
+      "file (read-only: the configuration file this session loaded; ERR 503 "
+      "not-ready when it found none).\n"
       "  `set model` STAGES the change and answers 'OK (apply required)': it "
       "needs `config apply`, not the plain `reset` command -- reset resets the "
       "board and will not reload the model's ROMs. Until apply, `config get "
@@ -758,7 +759,9 @@ void register_tools_commands() {
       "drained once per frame). Refused as an `event` command:\n"
       "         ERR 409 not-from-event.\n"
       "  save:  Write the configuration to the loaded config file (see\n"
-      "         `config get file`) via the autosave-on-exit path: printer/\n"
+      "         `config get file`), or to the profile config when there is\n"
+      "         none or it cannot be written (a -c file is never swapped),\n"
+      "         via the autosave-on-exit path: printer/\n"
       "         scr_window/serial come from the captured intent. Runs on the\n"
       "         main thread; works in --headless too, where nothing saves\n"
       "         on its own. A staged `config set model` is NOT saved until\n"
