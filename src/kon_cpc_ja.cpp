@@ -6658,8 +6658,7 @@ void start_updater() {
       bundle_user_data_dir());
   if (g_bundle_migration.pending()) {
     std::string const message =
-        "Updates disabled. Move the remaining files out of the app bundle "
-        "and restart. First problem: " +
+        "Updates disabled. Resolve this issue and restart. " +
         g_bundle_migration.problem();
     LOG_ERROR(message);
     if (!g_headless) ui_host().toast(UiToastLevel::Error, message);

@@ -697,18 +697,26 @@ struct BundleSettingMove {
 struct BundleSettingInPlace {
   std::string name;  // "rom.slot07"
   std::filesystem::path path;
+
+  bool writable() const {
+    return name == "peripheral.serial_output_file" ||
+           name == "peripheral.m4_sd_path" || name == "peripheral.ide_master" ||
+           name == "peripheral.ide_slave";
+  }
 };
 
 // The first of `in_place` that names `source` or something in it, by whatever
-// spelling or link; null when none does. A setting whose file is missing has
-// nothing to lose.
+// spelling or link; null when none does. An output needs its containing folder
+// even before the device has written its first file.
 inline const BundleSettingInPlace* bundle_setting_inside(
     const std::filesystem::path& source,
     const std::vector<BundleSettingInPlace>& in_place) {
   namespace fs = std::filesystem;
   for (const auto& setting : in_place) {
     std::error_code ec;
-    const fs::path file = fs::canonical(setting.path, ec);
+    const fs::path file = setting.writable()
+                              ? fs::weakly_canonical(setting.path, ec)
+                              : fs::canonical(setting.path, ec);
     if (ec) continue;
     fs::path above;
     for (const auto& part : file) {
@@ -737,6 +745,34 @@ inline std::vector<UserFileMoves> migrate_bundle_settings(
   UserFileMoves inspection;
   if (!migration.read_sources(contents, user, sources)) {
     inspection.failed.push_back(migration.problem());
+  }
+  // Serial capture can open a new file just after this check. The M4
+  // can populate an empty card at any time. Reserve writable locations
+  // before moving anything, and remember them even across a change of -c.
+  std::vector<UserFileMoves> reports;
+  for (const auto& setting : in_place) {
+    if (!setting.writable()) continue;
+    auto source =
+        bundle_disk_path(setting.path.string(), resources.string(), {});
+    const auto inside_app = [&] {
+      const auto relative = source.lexically_relative(contents.parent_path());
+      return !relative.empty() && *relative.begin() != "..";
+    };
+    if (!inside_app()) {
+      // An external alias can lead back into the app. A link inside
+      // the app needs protection in its own right, even if it points out.
+      std::error_code ec;
+      const auto resolved = fs::weakly_canonical(setting.path, ec);
+      if (ec) continue;
+      source = bundle_disk_path(resolved.string(), resources.string(), {});
+      if (!inside_app()) continue;
+    }
+    UserFileMoves report;
+    report.failed.push_back(
+        setting.name + " points inside the app at " + source.string() +
+        ". Back up any data and choose a location outside the app");
+    migration.record(report, {}, source);
+    reports.push_back(std::move(report));
   }
   const ShippedFiles shipped(contents);
   const auto needs = [&](const BundleSettingMove& setting) {
@@ -771,7 +807,8 @@ inline std::vector<UserFileMoves> migrate_bundle_settings(
     migration.record(inspection);
     for (const auto& setting : settings)
       migration.record(inspection, setting.key, setting.source);
-    return {inspection};
+    reports.push_back(std::move(inspection));
+    return reports;
   }
 
   // A location with shipped files in it is never moved as a whole.
@@ -781,7 +818,6 @@ inline std::vector<UserFileMoves> migrate_bundle_settings(
       });
   moves.insert(moves.end(), settings.begin(), mixed);
 
-  std::vector<UserFileMoves> reports;
   for (auto& [source, destination, key] : moves) {
     if (migration.defer_if_pending(source, key)) continue;
     destination = bundle_strip_slash(destination);
@@ -828,10 +864,11 @@ inline std::vector<UserFileMoves> migrate_bundle_settings(
     migration.record(report, it->key, it->source);
     reports.push_back(std::move(report));
   }
-  // A ROM slot or IDE image can point into the app without sharing any
+  // A ROM slot or serial input can point into the app without sharing any
   // folder the migration moves. Check what remains after the moves. Record
   // it for later launches too, even if they use another configuration.
   for (const auto& setting : in_place) {
+    if (setting.writable()) continue;
     const auto source =
         bundle_disk_path(setting.path.string(), resources.string(), {});
     auto file = source;

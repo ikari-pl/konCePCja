@@ -42,15 +42,18 @@ everything konCePCja writes for you goes to
 `~/Library/Application Support/konCePCja/konCePCja/`: snapshots and save
 states in `snap/`, screenshots in `screenshots/`, the printer output in
 `printer.dat`, and `disk/`, `tape/` and `cart/` as the folders the file
-dialogs open in. A path setting that points inside the bundle is moved there
-when the configuration is read, and the first launch of a version that does
-this moves any files an earlier version left in the bundle (and its
-`imgui.ini` and `layouts/`, which go next to the profile configuration). Files
+dialogs open in. On startup, konCePCja redirects these paths to your user
+folder if they point inside the bundle. It also moves files that earlier
+versions left there. The window settings in `imgui.ini` and `layouts/` go
+next to your profile configuration. Files
 of yours that lie among the app's own, for example snapshots directly in its
 `rom/` folder, are not moved, and neither is a folder that another setting
-still uses, such as a ROM slot: konCePCja names one, and updates stay off until
-you have moved them out yourself. If
-a folder cannot be written, screenshots and snapshots go to that same
+still uses, such as a ROM slot. Updates stay off until you move those files
+outside the app, adjust the settings and restart. Updates also stay off if serial output, an
+IDE image or the M4 SD folder points inside the app, even if the destination
+is empty. Choose a location outside the app for each of these.
+
+If a folder cannot be written, screenshots and snapshots go to that same
 `Application Support` folder. A path value may start with `~/`, which is your
 home folder.
 

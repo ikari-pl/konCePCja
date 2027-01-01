@@ -781,6 +781,40 @@ TEST(ConfigLocation, AnImageInTheAppKeepsUpdatesOffEvenWithoutAMove) {
   t.expect_shipped_files_intact();
 }
 
+TEST(ConfigLocation, CaptureAndCardCanFillAfterTheStartupCheck) {
+  ShippedTree t;
+  const auto capture = t.contents / "MacOS/log.bin";
+  const auto card = t.resources / "card";
+  fs::create_directories(card);
+  EXPECT_TRUE(
+      t.launch({}, {{"peripheral.serial_output_file", capture}}).pending());
+  EXPECT_TRUE(t.launch({}, {{"peripheral.m4_sd_path", card}}).pending());
+  // A later launch with a different config must still find both outputs.
+  t.write(capture, "serial");
+  t.write(card / "save.bin", "card");
+  EXPECT_TRUE(t.launch({}).pending());
+  fs::remove(capture);
+  EXPECT_TRUE(t.launch({}).pending());
+  fs::remove(card / "save.bin");
+  EXPECT_FALSE(
+      t.launch({}, {{"peripheral.serial_input_file", capture},
+                    {"peripheral.serial_output_file", t.user / "log.bin"},
+                    {"peripheral.m4_sd_path", t.user / "card"}})
+          .pending());
+}
+
+TEST(ConfigLocation, MigrationKeepsTheFolderForANewOutput) {
+  ShippedTree t;
+  const auto dir = t.resources / "custom";
+  t.write(dir / "a.dsk", "disk");
+  const auto migration =
+      t.launch({{"dsk_path", "../Resources/custom"}},
+               {{"peripheral.serial_output_file", dir / "log.bin"}});
+  EXPECT_TRUE(migration.pending());
+  EXPECT_TRUE(migration.retry("dsk_path"));
+  EXPECT_EQ("disk", t.read(dir / "a.dsk"));
+}
+
 TEST(ConfigLocation, AnotherLetterCaseIsTheSameFolder) {
   ShippedTree t;
   if (!fs::exists(t.root / "TEST.APP")) {
@@ -802,6 +836,22 @@ TEST(ConfigLocation, AnotherLetterCaseIsTheSameFolder) {
 }
 
 #ifndef _WIN32
+TEST(ConfigLocation, ProtectBothAnOutputAliasAndItsTargetInsideTheApp) {
+  ShippedTree t;
+  fs::create_directories(t.user);
+  fs::create_directory_symlink(t.user, t.resources / "out");
+  fs::create_directory_symlink(t.resources, t.user / "in");
+  EXPECT_TRUE(t.launch({}, {{"peripheral.serial_output_file",
+                             t.resources / "out/log.bin"}})
+                  .pending());
+  const auto alias = t.user / "in/card";
+  EXPECT_TRUE(t.launch({}, {{"peripheral.m4_sd_path", alias}}).pending());
+  fs::remove(t.resources / "out");
+  EXPECT_FALSE(t.launch({}).pending());
+  t.write(alias / "save.bin", "data");
+  EXPECT_TRUE(t.launch({}).pending());
+}
+
 // On a volume that tells letter cases apart, ROM/ beside rom/ is the user's.
 TEST(ConfigLocation, AFolderThatOnlyLooksShippedIsMoved) {
   ShippedTree t;
