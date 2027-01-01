@@ -6226,6 +6226,7 @@ void emu_hand_frame_to_render() {
   // Drive LED state and FPS text. The sub-cycle FDC Device is the only FDC.
   HostStatusView status;
   status.disc_altered = discsAltered();
+  status.capture_drives();
   subcycle_bridge_disk_leds(status.drive_a_led, status.drive_b_led);
   if (CPC.scr_fps) {
     char chStr[15];

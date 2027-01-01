@@ -5,6 +5,7 @@
 #include <string>
 
 #include "flux_save.h"
+#include "host_state.h"
 #include "hw/fdc.h"
 #include "hw_views.h"
 #include "koncepcja.h"
@@ -62,6 +63,11 @@ std::string emulator_status_summary() {
   oss << "paused=" << (cpc_announced_stopped() ? 1 : 0)
       << " model=" << CPC.model << " speed=" << CPC.speed;
   return oss.str();
+}
+
+void HostStatusView::capture_drives() {
+  drives[0] = {drive_medium(0).present, driveA.current_track};
+  drives[1] = {drive_medium(1).present, driveB.current_track};
 }
 
 DriveViews drive_views() {

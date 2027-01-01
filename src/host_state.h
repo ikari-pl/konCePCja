@@ -8,6 +8,7 @@
 // emulation loop, the bridge and the IPC server depend on a UI header.
 // Nothing here knows about ImGui; the core build links it as is.
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -50,11 +51,19 @@ void host_tape_push_decoded(byte bit);
 void host_tape_clear_decoded();
 
 // The status-bar values the frame runner refreshes once per completed frame.
+struct HostDriveStatus {
+  bool present = false;
+  unsigned track = 0;
+};
 struct HostStatusView {
   bool drive_a_led = false;
   bool drive_b_led = false;
   bool disc_altered = false;
   std::string fps_text;  // "50FPS 100%", empty when CPC.scr_fps is off
+  std::array<HostDriveStatus, 2> drives{};
+
+  // Frame runner or stopped-machine reader only.
+  void capture_drives();
 };
 
 // A copy, and its replacement, under a lock: the render thread draws while the
