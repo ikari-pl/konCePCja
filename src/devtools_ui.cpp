@@ -377,7 +377,11 @@ void DevToolsUI::apply_default_window_layout(int stagger, float w, float h) {
 
 void DevToolsUI::render() {
   t_ = &debug_target();
-  t_->begin_frame();
+  // Only the four core windows need a local CPU and RAM snapshot. The
+  // remote target also services other windows and pending edits here.
+  if (!t_->has_local_state() || show_registers_ || show_disassembly_ ||
+      show_memory_hex_ || show_stack_)
+    t_->begin_frame();
   memhex_takes_digits_ = false;
   // Without the machine in this process only the windows whose data comes
   // over the wire are drawn (kDevToolsWindows): the others read state the

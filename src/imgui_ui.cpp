@@ -44,7 +44,6 @@ bool g_speedtest_open = false;
 #include "devtools_ui.h"
 #include "disk_format.h"
 #include "drive_sounds.h"
-#include "drive_status.h"
 #include "fileutils.h"
 #include "flux_save.h"
 #include "hw_views.h"
@@ -3118,18 +3117,22 @@ void imgui_render_statusbar() {
       draw_tape_scope(scope, tape_playing, false);
     }
 
+    // Draw both drives and the empty-state hint from the same frame.
+    // While paused, an insert or eject has no next frame to publish it.
+    HostStatusView status = host_status();
+    if (cpc_announced_stopped())
+      cpc_read_while_stopped([&] { status.capture_drives(); });
+
     // ── Drive activity LEDs ──
     {
       float const frameH = ImGui::GetFrameHeight();
-      const HostStatusView status = host_status();
       for (int drv = 0; drv < 2; drv++) {
         bool const active = drv == 0 ? status.drive_a_led : status.drive_b_led;
-        t_drive const& drive = drv == 0 ? driveA : driveB;
         const char* driveLabel = drv == 0 ? "A:" : "B:";
         // Ask the medium, not the sector view: a flux-backed disc (.hfe/.scp/
         // .a2r) leaves drive.tracks at 0, which read here as "(no disk)" for a
         // disc the CPC was happily reading.
-        const DriveMedium medium = drive_medium(drv);
+        const auto& medium = status.drives[drv];
 
         if (drv > 0) ImGui::SameLine(0, ui_dpi_px(12.0f));
 
@@ -3166,7 +3169,7 @@ void imgui_render_statusbar() {
         if (medium.present) {
           char trkStr[8];
           snprintf(trkStr, sizeof(trkStr), "T%02d",
-                   static_cast<int>(drive.current_track));
+                   static_cast<int>(medium.track));
           ImGui::PushStyleColor(ImGuiCol_Text,
                                 ImVec4(0.60f, 0.60f, 0.60f, 1.0f));
           ImGui::AlignTextToFramePadding();
@@ -3247,7 +3250,7 @@ void imgui_render_statusbar() {
     // ── First-run empty-state hint ──
     // beads-mng: when no media is loaded anywhere, show an unobtrusive,
     // right-aligned dim hint so a fresh launch isn't a blank dead-end.
-    if (!drive_medium(0).present && !drive_medium(1).present &&
+    if (!status.drives[0].present && !status.drives[1].present &&
         !media_state(MediaSlot::Tape).present && !user_cartridge_present()) {
       std::string const text = "Drop a file here, or press " +
                                host_chord_label(HostChord::OpenDisk) +

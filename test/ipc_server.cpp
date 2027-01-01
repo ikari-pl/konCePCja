@@ -1089,7 +1089,7 @@ class FakeFrameLoop {
       : thread_([this, &s] {
           uint64_t serial = 0;
           while (!quit_.load()) {
-            if (!CPC.paused) {
+            if (!g_emu_paused.load()) {
               frames_.fetch_add(1);
               if (s.frame_step_tick(++serial)) {
                 cpc_pause();
@@ -1199,6 +1199,33 @@ bool commit_exec_stop(uint64_t epoch, uint64_t generation, word pc) {
                                     /*watchpoint=*/false);
 }
 }  // namespace
+
+// A hit can already be latched while a temporary lease still holds the
+// machine. The frame wait must not return the hit until the stop settles.
+TEST_F(IpcServerTest, FrameWaitReportsOnlyAnAnnouncedBreakpoint) {
+  using Wait = KoncepcjaIpcServer::FrameStepWait;
+  auto poll = [&] {
+    auto const ticket = server.arm_frame_step(1);
+    EXPECT_NE(ticket, 0u);
+    return server.wait_frame_step_until(ticket,
+                                        std::chrono::steady_clock::now(), {});
+  };
+  cpc_run();
+  CpcPauseLease lease(CpcPauseLeaseMode::PauseOnly);
+  EXPECT_TRUE(commit_exec_stop(cpc_resume_epoch(), z80_breakpoint_generation(),
+                               0x0038));
+  EXPECT_TRUE(server.breakpoint_hit_pending());
+  EXPECT_FALSE(cpc_announced_stopped());
+  EXPECT_EQ(poll(), Wait::Timeout);
+  lease.restore_run_state();
+  EXPECT_TRUE(cpc_announced_stopped());
+  EXPECT_EQ(poll(), Wait::Breakpoint);
+  uint16_t pc = 0;
+  bool watch = false;
+  EXPECT_TRUE(server.consume_breakpoint_hit(pc, watch));
+  cpc_resume();
+}
+
 TEST_F(IpcServerTest, StaleBreakpointStopCannotOvertakeResume) {
   uint16_t hit_pc = 0;
   bool watch = false;

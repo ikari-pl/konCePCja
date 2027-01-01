@@ -349,8 +349,20 @@ std::string cmd_config(const Words& parts, const std::string& line) {
   if (parts[1] == "get" && parts.size() >= 3) {
     // The window mirror needs no machine fields. At startup the main
     // thread can still be writing them as it loads the configuration.
-    auto const machine =
-        is_window_key(parts[2]) ? IpcConfigMachine{} : ipc_config_machine();
+    IpcConfigMachine machine;
+    auto const& key = parts[2];
+    if (!is_window_key(key) && key != "file" && key != "kbd_layout" &&
+        key != "kbd_layouts" && key != "m4_sd_path") {
+      // The runner updates even the CRTC type on each chip-view refresh.
+      // As for `regs crtc`, only a fixture without a board reads directly.
+      auto const status = kcpc_host_read_machine(
+          sizeof(machine),
+          [&](const subcycle::Machine&) { machine = ipc_config_machine(); });
+      if (status == kcpc::Status::kInternal)
+        machine = ipc_config_machine();
+      else if (const char* why = frame_copy_refusal(status))
+        return std::string("ERR 503 ") + why + "\n";
+    }
     IpcConfigValue got;
     switch (ipc_config_get(parts[2], machine, got)) {
       case IpcConfigStatus::Ok:

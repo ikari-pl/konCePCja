@@ -110,6 +110,7 @@
 #include "ipc_mru.h"
 #include "iui_host.h"
 #ifdef KONCPC_MODERN_UI
+#include "debug_target.h"
 #include "imgui_ui_host.h"
 #endif
 #include "menu_actions.h"
@@ -6040,6 +6041,9 @@ void frame_epilogue() {
   // KCPC: count the frame and run the reads clients queued for this boundary.
   kcpc_service_frame();
   ipc_publish_debug_context();
+#ifdef KONCPC_MODERN_UI
+  dbg::publish_local_debug_frame();
+#endif
 
   // IPC frame step. This thread published the snapshot this frame began
   // with, so the current serial is that frame's.
@@ -6222,6 +6226,7 @@ void emu_hand_frame_to_render() {
   // Drive LED state and FPS text. The sub-cycle FDC Device is the only FDC.
   HostStatusView status;
   status.disc_altered = discsAltered();
+  status.capture_drives();
   subcycle_bridge_disk_leds(status.drive_a_led, status.drive_b_led);
   if (CPC.scr_fps) {
     char chStr[15];
@@ -7009,6 +7014,9 @@ void start_machine(const std::string& config_file) {
 
 #ifdef KONCPC_SDL
   if (!g_headless) {
+#ifdef KONCPC_MODERN_UI
+    dbg::use_threaded_debug_target();
+#endif
     g_z80_thread = std::thread(z80_thread_main);
   }
 #endif

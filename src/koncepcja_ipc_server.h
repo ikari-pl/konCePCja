@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -265,11 +264,9 @@ enum class IpcConfigStatus : uint8_t {
 };
 
 // The host settings the keys `model`, `crtc_type`, `crtc_info`, `ram_size`,
-// `silicon_disc`, `m4board`, `m4_rom_slot` and `m4_sd_path` read. They are
-// plain fields a machine rebuild and `config set` rewrite, so a reader on
-// another thread takes them in one copy while nothing changes them: the text
-// IPC as it always has, the binary server through its machine gate. Fixed
-// size and no allocation, so the copy may run on the frame runner.
+// `silicon_disc`, `m4board`, `m4_rom_slot`, `stereo_width` and `channel_b`
+// read. Both servers copy these plain fields through the machine gate.
+// Keep the copy allocation-free. The M4 path has a lock of its own.
 struct IpcConfigMachine {
   unsigned int model = 0;
   int crtc_type = 0;
@@ -280,9 +277,6 @@ struct IpcConfigMachine {
   int m4_rom_slot = 0;
   unsigned int stereo_width = 0;
   unsigned int channel_b = 0;
-  // Cut at the size of the array; no terminator.
-  std::array<char, 1024> m4_sd_path{};
-  size_t m4_sd_path_len = 0;
 };
 IpcConfigMachine ipc_config_machine();
 
