@@ -135,9 +135,12 @@ def check_shared_folder(exe, root, profile, work, env):
     image = folder / "work.img"
     contents = b"X" * 512
     image.write_bytes(contents)
+    snapshot = folder.parent / "test.sna"
+    snapshot.write_bytes(b"snapshot")
     cfg = Path(profile)
     text = cfg.read_text(encoding="utf-8")
     settings = {
+        "snap_path": "../Resources/rom",
         "dsk_path": "../Resources/rom/mine",
         "ide_master": "../Resources/rom/mine/work.img",
     }
@@ -153,11 +156,13 @@ def check_shared_folder(exe, root, profile, work, env):
         check_config(label, out, str(app), profile)
         if not image.is_file() or image.read_bytes() != contents:
             fail(f"{label}: lost the configured IDE image", out)
+        if not snapshot.is_file() or snapshot.read_bytes() != b"snapshot":
+            fail(f"{label}: lost the snapshot beside the shipped ROMs", out)
         saved = cfg.read_text(encoding="utf-8").splitlines()
         for key, value in settings.items():
             if f"{key}={value}" not in saved:
                 fail(f"{label}: lost {key} on save", out)
-    print("Shared folder and IDE image survived both launches")
+    print("Shared folder, IDE image and snapshot survived both launches")
 
 
 def main():

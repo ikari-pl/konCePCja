@@ -822,7 +822,9 @@ inline std::vector<UserFileMoves> migrate_bundle_settings(
     for (const auto& setting : settings)
       migration.record(inspection, setting.key, setting.source);
     reports.push_back(std::move(inspection));
-    return reports;
+    // Cancel the moves, but still record unrelated ROMs and serial input
+    // below. The next launch may use a different configuration.
+    settings.clear();
   }
 
   // A location with shipped files in it is never moved as a whole.

@@ -321,6 +321,22 @@ TEST(ConfigLocation, AnotherLetterCaseIsTheSameFolder) {
 }
 
 #ifndef _WIN32
+TEST(ConfigLocation, FailedInspectionStillRecordsUnrelatedFiles) {
+  ShippedTree t;
+  const auto rom = t.resources / "private.rom";
+  t.write(rom, "rom");
+  const auto link = t.resources / "alias";
+  fs::create_directory_symlink("docs", link);
+  const auto first =
+      t.launch({{"snap_path", "../Resources/alias"}}, {{"rom.slot07", rom}});
+  EXPECT_TRUE(first.retry("snap_path"));
+  fs::remove(link);
+  EXPECT_TRUE(t.launch({}).pending());
+  EXPECT_EQ("rom", t.read(rom));
+  fs::remove(rom);
+  EXPECT_FALSE(t.launch({}).pending());
+}
+
 TEST(ConfigLocation, SearchPermissionAloneCannotVerifyTheSpelling) {
   ShippedTree t;
   if (geteuid() == 0 || !fs::exists(t.resources / "DOCS"))

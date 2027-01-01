@@ -54,6 +54,12 @@ also disables updates if serial output, an IDE image or the M4 SD folder
 points inside the app, even if the destination is empty. Always choose
 locations outside the app, including when changing settings during a session.
 
+To use your own M4 ROM on a Mac, copy the app's
+`Contents/Resources/resources` folder to a location outside the app. Set
+`resources_path` in `[system]` to the full path of that copy. Inside the copy,
+create a `roms` folder and put `M4ROM.BIN` or `m4board.rom` there. Leave
+`rom_path` at its default so updates still supply your system ROMs.
+
 If a folder cannot be written, screenshots and snapshots go to that same
 `Application Support` folder. A path value may start with `~/`, which is your
 home folder.
