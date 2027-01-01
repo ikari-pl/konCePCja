@@ -302,6 +302,7 @@ std::string cmd_profile(const Words& parts, const std::string& /*line*/) {
         if (!in_flight && held_again) {
           config_profile_apply(before, CPC);
           audio_apply_volume();
+          update_cpc_speed();
           g_profile_manager.set_current(name_before);
           if (names_model) g_pending_model.store(staged_model);
         } else {
@@ -310,9 +311,8 @@ std::string cmd_profile(const Words& parts, const std::string& /*line*/) {
         if (!in_flight) lease.restore_run_state();
         return rebuild_err;
       }
-    } else {
-      update_cpc_speed();
-      if (CPC.InputMapper) CPC.InputMapper->set_joystick_emulation();
+    } else if (CPC.InputMapper) {
+      CPC.InputMapper->set_joystick_emulation();
     }
     tell_settings_profile(named);
 

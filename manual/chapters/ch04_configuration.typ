@@ -65,7 +65,7 @@ in `silicon-disc.ksdx`, next to the configuration file.
 model=2           ; 0=464, 1=664, 2=6128, 3=6128+
 crtc_type=-1      ; video chip: -1=the model's own, 0-3=that type
 ram_size=128      ; RAM in KB
-speed=4           ; clock speed in MHz
+speed=4           ; pace: 4=a real CPC, 8=twice as fast, 2=half
 ```
 
 #idx("CPC model")The #cfg-key[system.model] option selects which machine to

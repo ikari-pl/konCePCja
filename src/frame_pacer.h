@@ -14,9 +14,15 @@
 // it. A loop more than a quarter second behind -- a stalled host -- resyncs to
 // "now" instead of racing to catch up. Time the machine spent stopped is not
 // owed at all, however short the stop: see stopped().
+//
+// [system] speed sets the pace: at `speed` the machine runs at
+// speed / kRealTimeSpeed of real time, so a frame is owed that much less (or
+// more) host time. The machine itself computes the same at every pace.
 class FramePacer {
  public:
   static constexpr uint64_t kMasterHz = 16000000;
+  // The speed setting that is real time: the 4 MHz of a CPC.
+  static constexpr unsigned kRealTimeSpeed = 4;
 
   // A frame of `masters` 16 MHz cycles has finished at `now` (perf-counter
   // ticks, `freq` per second). Returns the tick to release it at (<= now:
@@ -26,10 +32,22 @@ class FramePacer {
   // less is jitter the drift correction absorbs on the next frame -- typically
   // the sleep itself overshooting on a busy host, which no amount of skipped
   // rendering wins back. Only a machine that cannot keep up falls that far
-  // behind, and that is when auto frameskip should drop renders.
-  uint64_t arrive(uint64_t now, uint64_t freq, uint64_t masters) {
-    uint64_t const run = (masters * freq) + part_;
-    uint64_t const deadline = line_ + (run / kMasterHz);
+  // behind, and that is when auto frameskip should drop renders. The jitter is
+  // the host's, so the allowance is the same at every speed.
+  //
+  // A change of `speed` (1 or more) takes effect with this frame. What the old
+  // pace still owed is dropped, as after a stop: a machine that could not keep
+  // up with a high speed does not race on when it is set back.
+  uint64_t arrive(uint64_t now, uint64_t freq, uint64_t masters,
+                  unsigned speed = kRealTimeSpeed) {
+    if (speed != speed_) {
+      speed_ = speed;
+      part_ = 0;  // counted in the old pace's units
+      stopped_ = true;
+    }
+    uint64_t const rate = kMasterHz * speed;
+    uint64_t const run = (masters * freq * kRealTimeSpeed) + part_;
+    uint64_t const deadline = line_ + (run / rate);
     bool const resync = line_ == 0 || now > deadline + (freq / 4) ||
                         (stopped_ && now > deadline);
     stopped_ = false;
@@ -37,7 +55,7 @@ class FramePacer {
     // would otherwise call the first frame back late.
     late_ = !resync && now > deadline + (freq / 50);
     line_ = resync ? now : deadline;
-    part_ = resync ? 0 : run % kMasterHz;
+    part_ = resync ? 0 : run % rate;
     return line_;
   }
 
@@ -63,6 +81,7 @@ class FramePacer {
  private:
   uint64_t line_ = 0;  // when the last frame was due; 0: not pacing
   uint64_t part_ = 0;  // the fraction of a tick the deadline still owes
+  unsigned speed_ = kRealTimeSpeed;
   bool late_ = false;
   bool stopped_ = false;
 };
@@ -77,17 +96,24 @@ class FramePacer {
 // time-constraint thread that does that, and it crowds out other threads
 // meanwhile. Such a frame turns pacing off, and kRetryFrames frames that fit
 // turn it back on. Every tier fits on a healthy host: Faithful computes about
-// 14 ms of the 20. Pure, like FramePacer: the caller measures the frame.
+// 14 ms of the 20. At another speed the period is another too (period_us()).
+// Pure, like FramePacer: the caller measures the frame.
 class PacingThreadRule {
  public:
-  static constexpr uint32_t kPeriodUs = 20000;
+  static constexpr uint32_t kPeriodUs = 20000;  // at real time
   static constexpr unsigned kRetryFrames = 50;
 
+  // The host time of a 20 ms frame at a [system] speed of 1 or more.
+  static constexpr uint32_t period_us(unsigned speed) {
+    return kPeriodUs * FramePacer::kRealTimeSpeed / speed;
+  }
+
   // A frame that computed for `busy_us` has finished; `paced` says whether it
-  // is about to sleep to its deadline. Returns whether the runner should be a
-  // pacing thread for that sleep.
-  bool frame(bool paced, uint64_t busy_us) {
-    if (busy_us >= kPeriodUs) {
+  // is about to sleep to its deadline, `period_us` how long after the last
+  // one that is. Returns whether the runner should be a pacing thread for that
+  // sleep.
+  bool frame(bool paced, uint64_t busy_us, uint32_t period_us = kPeriodUs) {
+    if (busy_us >= period_us) {
       fit_ = 0;
     } else if (fit_ < kRetryFrames) {
       ++fit_;

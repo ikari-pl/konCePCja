@@ -24,6 +24,7 @@ the sub-cycle board live in `hw/`.
 | `devtools_render_test.cpp`, `pause_hub_render_test.cpp`, `headless_imgui.h` | Render tests for DevTools windows. `headless_imgui.h` starts a Dear ImGui context with no window or backend. |
 | `light_gun_aim_test.cpp` | Window point to frame pixel for the light gun, in the classic and the docked layout. |
 | `host_present_test.cpp`, `host_present_goldens.inc` | Hash-checked output of the host presentation path; the `.inc` file holds the expected hashes. |
+| `audio_pace_test.cpp` | The pitch, queue bounds and tape line-out samples at each `[system] speed` (`audio_pace_testable.h`), with made-up times. |
 | `frame_pacer_test.cpp`, `host_pacing_thread_test.cpp`, `remote_pacing_test.cpp` | The 50 Hz pacing decisions (own clock, no real sleeping, except the OS thread-wake measurement in `host_pacing_thread_test.cpp`). |
 | `ipc_test_client.h`, `stuck_z80_thread.h`, `test_bridge_rom.h`, `reset_host.h` | Fixtures: a client of the text IPC server under test, a Z80 thread that never ends its frame, a board brought up on a synthetic 32 KB ROM, and the host memory `emulator_reset()` needs. |
 | `flux_encode_util.h`, `file_size_limit.h`, `timing_data.h` | Header-only helpers: synthetic disc builders, a scoped file-size limit for disk-full cases, Z80 timing tables. |

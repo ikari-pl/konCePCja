@@ -17,8 +17,14 @@ bool tape_line_in_start(int channel);
 void tape_line_in_stop();
 bool tape_line_in_active();
 
+/* A cassette plays in real time, so a machine held to another [system] speed
+ * cannot load from it: `tape linein on` is refused then. An unpaced machine is
+ * not looked at. Any thread. */
+bool tape_line_in_speed_ok();
+
 /* Z80-thread, once per frame: drain captured samples through the Schmitt
- * stage into the machine's rate-clocked line queue. */
+ * stage into the machine's rate-clocked line queue. Stops the line-in when the
+ * speed is no longer real time. */
 void tape_line_in_pump(subcycle::Machine& machine);
 
 /* --- Tape OUTPUT to the jack (the deck-recording / motor-REMOTE legs) ---

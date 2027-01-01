@@ -4260,13 +4260,18 @@ void imgui_render_options() {
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
       // mutated (out-param/compound-assign/loop/reference)
       int speed = static_cast<int>(CPC.speed);
-      if (ImGui::SliderInt("Speed", &speed, MIN_SPEED_SETTING,
-                           MAX_SPEED_SETTING)) {
+      if (ImGui::SliderInt(
+              "Speed", &speed, MIN_SPEED_SETTING, MAX_SPEED_SETTING,
+              speed_slider_format(speed, DEF_SPEED_SETTING).c_str(),
+              ImGuiSliderFlags_AlwaysClamp)) {
         CPC.speed = speed;
+        update_cpc_speed();
       }
       if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip(
-            "CPU clock speed in MHz (default: 4).\nHigher = faster emulation.");
+            "How fast the whole CPC runs, picture and sound together.\n4 is a "
+            "real CPC (100%%), 8 is twice as fast, 2 is half as fast.\nOnly "
+            "has an effect when 'Limit Speed' is enabled.");
       }
 
       // NOLINTNEXTLINE(misc-const-correctness): clang-tidy FP — variable is
@@ -5399,7 +5404,6 @@ void imgui_render_options() {
     // STOP regardless of Save/Apply: leaving the server publishing a disabled
     // board's SD directory is the surprising half of the asymmetry.
     if (!g_m4board.enabled && g_m4_http.is_running()) g_m4_http.stop();
-    update_cpc_speed();
     video_set_palette();
     close_options();
   };
@@ -5426,6 +5430,7 @@ void imgui_render_options() {
       controller_release_all();
     }
     options_revert_settings(CPC, old_cpc);
+    update_cpc_speed();
     restore_rom_slots(old_cpc);
     // The host keymap was reloaded live when the combo changed; a reverted
     // kbd_layout has to reach the live map the same way.

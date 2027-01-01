@@ -116,7 +116,7 @@ It is the fastest route to a feature whose menu location you have forgotten.
 == Configuration profiles
 
 #idx("configuration profiles")A configuration profile is a named bundle of
-machine settings --- model, RAM size, clock speed, frame-skip, screen scale and
+machine settings --- model, RAM size, emulation speed, frame-skip, screen scale and
 scanlines, the sound options, and the joystick and keyboard modes. Save the
 current settings as a named profile and switch between profiles in one step,
 rather than changing options one at a time. This is convenient for keeping, say,

@@ -195,6 +195,39 @@ TEST_F(TapeDeckBridgeTest, ADeviceChangeClosesTheMonitorInThePump) {
   SDL_QuitSubSystem(SDL_INIT_AUDIO | SDL_INIT_EVENTS);
 }
 
+// A cassette plays in real time: the line-in cannot load at another speed.
+TEST_F(TapeDeckBridgeTest, ASpeedChangeStopsTheLineInInThePump) {
+  if (SDL_WasInit(SDL_INIT_AUDIO) != 0) GTEST_SKIP() << "audio is up";
+  SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE);
+  const bool up = SDL_InitSubSystem(SDL_INIT_AUDIO);
+  SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
+  if (!up) GTEST_SKIP() << SDL_GetError();
+  subcycle::Machine* const m = subcycle_bridge_machine();
+  const std::vector<uint8_t> no_keys(16, 0xFF);
+  const auto frame = [&](bool limit) {
+    subcycle_bridge_frame(no_keys.data(), nullptr, limit);
+    tape_line_in_pump(*m);
+  };
+  subcycle_bridge_set_speed(4);
+  if (tape_line_in_start(0)) {
+    m->tape_line_in(true);
+    frame(true);
+    EXPECT_TRUE(tape_line_in_active());
+    subcycle_bridge_set_speed(8);
+    frame(false);
+    EXPECT_TRUE(tape_line_in_active()) << "an unpaced machine is left alone";
+    frame(true);
+    EXPECT_FALSE(tape_line_in_active());
+    EXPECT_EQ(0, deck().line_mode);
+    EXPECT_EQ(1u, count_of(log_.str(), "tape line-in: the speed"));
+  } else {
+    ADD_FAILURE() << "the dummy driver has a recording device";
+  }
+  subcycle_bridge_set_speed(4);
+  tape_line_audio_shutdown();
+  SDL_QuitSubSystem(SDL_INIT_AUDIO);
+}
+
 // The next machine starts with both motors off and never reports them stopping,
 // so the noises of the one taken down must end with it.
 TEST(BridgeStop, SilencesTheDriveAndTheTape) {

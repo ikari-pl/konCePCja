@@ -329,6 +329,10 @@ Use `commands` when you only need the list of names.
 `tape volume [0-100]`\
 `tape linein on [left|right|mix]`\
 `tape linein off`
+
+A cassette plays in real time, so `tape linein on` needs a speed of 4 and
+answers `ERR 409 speed-not-real-time` at any other. Changing the speed stops
+a live input.
 ]
 
 #block(breakable: false)[
