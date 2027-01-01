@@ -138,3 +138,24 @@ TEST(TapeSampleCopies, RealTimePlaysEachSampleOnce) {
 }
 
 }  // namespace
+
+TEST(TapeLineOutput, TheMotorCarrierStaysAt19kHz) {
+  for (const int speed : {1, 2, 4, 8}) {
+    TapeLineOutput output;
+    int samples = 0;
+    int rising = 0;
+    int16_t previous = 0;
+    for (int i = 0; i < 44100 * speed / 4; ++i) {
+      output.render(2, speed / 4.0, 1.0f, [&](int16_t, int16_t motor) {
+        // Count the second half after the soft start has taken effect.
+        if (samples >= 22050 && previous <= 0 && motor > 0) ++rising;
+        previous = motor;
+        ++samples;
+      });
+    }
+    EXPECT_EQ(44100, samples);
+    EXPECT_NEAR(9500, rising, 1) << speed;
+    output.render(0, 1.0, 1.0f,
+                  [](int16_t, int16_t motor) { EXPECT_EQ(0, motor); });
+  }
+}

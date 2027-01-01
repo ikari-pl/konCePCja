@@ -108,3 +108,42 @@ inline int tape_sample_copies(double& owed, double speed) {
   for (; owed >= speed; owed -= speed) ++copies;
   return copies;
 }
+
+// The motor carrier, soft start and de-click filter run on the 44.1 kHz
+// output clock. Only the tape wire changes pace with the emulated machine.
+class TapeLineOutput {
+ public:
+  template <typename Emit>
+  void render(uint8_t wire, double speed, float volume, Emit emit) {
+    constexpr float kCarrierStep = 2.0f * 3.14159265f * 19000.0f / 44100.0f;
+    for (int copies = tape_sample_copies(owed_, speed); copies > 0; --copies) {
+      gain_ += (1.0f - gain_) * 0.00002f;  // ~2 s soft-start (per emitted)
+      const bool data = (wire & 1) != 0;
+      const bool motor = (wire & 2) != 0;
+      const float amp = 24000.0f * gain_ * volume;
+      const float d_target = data ? amp : -amp;
+      // De-click only near realtime: the full-scale square's hard edges click
+      // on sparse transitions. In turbo the transitions are dense (a continuous
+      // high buzz, no discrete clicks) and the low-pass would kill the
+      // pitched-up brightness, so pass the square straight through.
+      if (speed < 2.0)
+        lp_ += (d_target - lp_) * 0.35f;
+      else
+        lp_ = d_target;
+      const int16_t d = static_cast<int16_t>(lp_);
+      int16_t carrier = 0;
+      if (motor) {
+        carrier = static_cast<int16_t>(std::sin(phase_) * amp);
+        phase_ += kCarrierStep;
+        if (phase_ > 6.2831853f) phase_ -= 6.2831853f;
+      }
+      emit(d, carrier);
+    }
+  }
+
+ private:
+  double owed_ = 0.0;
+  float gain_ = 0.0f;
+  float lp_ = 0.0f;
+  float phase_ = 0.0f;
+};

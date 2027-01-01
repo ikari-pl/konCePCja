@@ -47,11 +47,9 @@ Schmitt g_schmitt;
 std::atomic<SDL_AudioStream*> g_out_stream{nullptr};
 std::atomic<bool> g_out_device_changed{false};
 int g_out_data_ch = 0;
-float g_out_gain = 0.0f;                 // soft-start ramp 0 -> 1 over ~2 s
+TapeLineOutput g_output;
 std::atomic<float> g_out_volume{0.35f};  // user level 0..1 ([sound]
                                          // tape_data_volume)
-float g_out_lp = 0.0f;  // de-click one-pole state (rounds the square edges)
-float g_carrier_phase = 0.0f;
 
 // ANY audio device change disarms the output (cable-swap guard). SDL calls
 // this on a thread of its own choosing, while the frame runner may be feeding
@@ -86,9 +84,7 @@ bool tape_line_out_arm(subcycle::Machine& machine, int data_channel,
   g_out_device_changed.store(false);
   SDL_AddEventWatch(out_device_watch, nullptr);
   g_out_data_ch = data_channel ? 1 : 0;
-  g_out_gain = 0.0f;
-  g_out_lp = 0.0f;
-  g_carrier_phase = 0.0f;
+  g_output = {};
   machine.tape_out_capture(true, source_rdata);
   LOG_INFO("tape line-out: ARMED (data="
            << (g_out_data_ch ? "right" : "left")
@@ -163,40 +159,11 @@ void tape_line_out_pump(subcycle::Machine& machine) {
 
   static std::vector<int16_t> frames;
   frames.clear();
-  const float kCarrierStep = 2.0f * 3.14159265f * 19000.0f / 44100.0f;
-  // clang-tidy FP — variable is mutated
-  // (out-param/compound-assign/loop/reference)
-  // NOLINTNEXTLINE(misc-const-correctness)
-  static double decim_acc = 0.0;
   for (unsigned char const wire : wires) {
-    int copies = tape_sample_copies(decim_acc, speed);
-    if (copies == 0) continue;
-
-    g_out_gain +=
-        (1.0f - g_out_gain) * 0.00002f;  // ~2 s soft-start (per emitted)
-    const bool data = (wire & 1) != 0;
-    const bool motor = (wire & 2) != 0;
-    const float amp = 24000.0f * g_out_gain * g_out_volume;
-    const float d_target = data ? amp : -amp;
-    // De-click only near realtime: the full-scale square's hard edges click on
-    // sparse transitions. In turbo the transitions are dense (a continuous high
-    // buzz, no discrete clicks) and the low-pass would kill the pitched-up
-    // brightness, so pass the square straight through.
-    if (speed < 2.0)
-      g_out_lp += (d_target - g_out_lp) * 0.35f;
-    else
-      g_out_lp = d_target;
-    const int16_t d = static_cast<int16_t>(g_out_lp);
-    int16_t carrier = 0;
-    if (motor) {
-      carrier = static_cast<int16_t>(SDL_sinf(g_carrier_phase) * amp);
-      g_carrier_phase += kCarrierStep;
-      if (g_carrier_phase > 6.2831853f) g_carrier_phase -= 6.2831853f;
-    }
-    for (; copies > 0; --copies) {
+    g_output.render(wire, speed, g_out_volume, [&](int16_t d, int16_t carrier) {
       frames.push_back(g_out_data_ch == 0 ? d : carrier);  // left channel
       frames.push_back(g_out_data_ch == 0 ? carrier : d);  // right channel
-    }
+    });
   }
   if (!frames.empty())
     SDL_PutAudioStreamData(g_out_stream, frames.data(),
