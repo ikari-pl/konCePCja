@@ -1309,18 +1309,18 @@ void sync_peripheral_flags(Bridge& b) {
   }
   // The light gun (light-gun-device.md §4): map the host aim (framebuffer
   // pixels in CPC.phazer_x/y) into the CRTC beam space the gun matches.
-  // Standard-timing linear approximation — the fb is kVisChars=48 columns of
-  // CHARW=16 px (subcycle::kFbWidth/48) and kFbHeight rows; the active display
-  // sits inside a ~4-char / ~kTopBorder-line border. The ±2 tolerance window
-  // plus real-gun fuzziness absorbs the slop (exactness is neither achievable
-  // nor wanted).
+  // At standard timing the 40 x 25 BASIC screen is centred in the
+  // framebuffer. CRTC frame_line zero is the first active line. The top
+  // border belongs to the end of the preceding 312-line raster.
   {
-    constexpr int kCharW = subcycle::kFbWidth / 48;  // 16 px per char column
-    constexpr int kActiveLeftChars = 4;  // centered 40-col display border
-    constexpr int kTopBorderLines = 34;  // frame top → visible-window top
+    constexpr int kCharW = subcycle::kFbWidth / 48;
+    constexpr int kActiveLeftChars = 4;
+    constexpr int kTopBorderLines = (subcycle::kFbHeight - (25 * 8)) / 2;
+    constexpr int kFrameLines = 312;
     int col = (static_cast<int>(CPC.phazer_x) / kCharW) - kActiveLeftChars;
     col = std::max(col, 0);
-    const int line = static_cast<int>(CPC.phazer_y) + kTopBorderLines;
+    int line = static_cast<int>(CPC.phazer_y) - kTopBorderLines;
+    if (line < 0) line += kFrameLines;
     const int gun_type = static_cast<PhazerType::Value>(CPC.phazer_emulation);
     b.machine.set_light_gun(gun_type, static_cast<uint16_t>(line),
                             static_cast<uint16_t>(col), CPC.phazer_pressed);

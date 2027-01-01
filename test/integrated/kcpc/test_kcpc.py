@@ -3692,6 +3692,20 @@ def test_gun_needs_a_gun_and_moves_the_light_pen() -> None:
 
             # The aim and trigger are applied by the main loop and reach the
             # machine with a later frame: three frames are plenty.
+            # The standard BASIC display occupies lines 36..235. Check
+            # absolute rows too: a constant vertical offset passes every
+            # relative-motion check below (beads-1x7e).
+            regs = o.chip_get(kc.CHIP_CRTC).reg
+            base = (regs[12] << 8) | regs[13]
+            c.gun((200, 12), True)  # top border
+            run_frames(c, 3)
+            assert light_pen(o) == 0, hex(light_pen(o))
+            for row in (0, 12, 24):
+                c.gun((200, 36 + row * 8 + 3))
+                run_frames(c, 3)
+                pen = light_pen(o)
+                assert (pen - base) // 40 == row, (row, hex(base), hex(pen))
+
             c.gun((200, 100), True)
             run_frames(c, 3)
             spot = light_pen(o)

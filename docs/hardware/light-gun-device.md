@@ -95,18 +95,18 @@ mouse position within the drawn picture, `cpc_aim_light_gun()`: the main
 window's picture, or in the docked layout the one in the CPC Screen window).
 Without a window a point is a pixel of the 768x544 picture `screenshot` saves,
 so its row is halved. The bridge converts once per frame into beam space using
-the machine's fixed render geometry:
+standard CPC timing (beads-1x7e). The 640 × 200 active area is centred
+in the 768 × 272 framebuffer. CRTC line zero is framebuffer row 36.
+The top border wraps to the previous raster's last 36 lines.
 
 ```
-aim_line = phazer_y + kTopBorderLines       // framebuffer row → scanline
-aim_col  = (phazer_x - ACTIVE_X0) / CHARW   // framebuffer x → active column
+aim_line = (phazer_y - 36 + 312) mod 312
+aim_col  = max(0, floor(phazer_x / 16) - 4)
 ```
 
-`ACTIVE_X0` (left edge of the active display in the framebuffer) and `CHARW`
-(framebuffer pixels per character column) come from the same geometry the
-video Device renders with — expose them as constants/accessors rather than
-hard-coding a second copy. The conversion lives in the bridge (host-facing),
-NOT in the Device, which stays in pure beam space and host-agnostic.
+This approximation assumes the standard display position. Changes to the
+programmed sync position or overscan can shift the picture relative to
+the aim. The conversion lives in the bridge. The Device sees beam coordinates.
 
 ## 5. Host API
 
