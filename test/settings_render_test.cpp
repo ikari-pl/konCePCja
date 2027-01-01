@@ -183,6 +183,7 @@ TEST_F(SettingsRenderTest, OpensWithTheTabsAndTheButtonsInView) {
 TEST_F(SettingsRenderTest, CancelRestoresBothLiveDriveVolumes) {
   const auto before = g_drive_sounds.output;
   open_tab(4);  // Audio
+  ASSERT_GT(ImGui::GetDrawData()->TotalVtxCount, 0);
   const auto nudge = [&](const char* label, int volume) {
     press_in_tab(label);
     const auto key = volume == 100 ? ImGuiKey_LeftArrow : ImGuiKey_RightArrow;

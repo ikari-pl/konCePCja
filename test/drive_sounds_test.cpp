@@ -78,6 +78,8 @@ TEST(DriveSounds, DefaultsMatchTunedProfile) {
 // to_string -> from_string must reconstruct every field. Catches the CSV field
 // order drifting out of sync with the struct.
 TEST(DriveSounds, ParamsRoundTrip) {
+  const auto saved_params = g_drive_sounds.params;
+  const auto saved_output = g_drive_sounds.output;
   set_distinctive(g_drive_sounds.params);
   g_drive_sounds.output.disk_volume = 55;
   g_drive_sounds.output.tape_volume = 23;
@@ -112,6 +114,9 @@ TEST(DriveSounds, ParamsRoundTrip) {
   EXPECT_NEAR(p.tape_noise, 0.8f, 1e-4);
   EXPECT_NEAR(p.tape_lpf, 0.6f, 1e-4);
   EXPECT_NEAR(p.tape_gain, 3000.0f, 0.1);
+
+  g_drive_sounds.params = saved_params;
+  drive_sounds_set_output(saved_output);
 }
 
 TEST(DriveSounds, LegacyPresetSetsBothVolumes) {
