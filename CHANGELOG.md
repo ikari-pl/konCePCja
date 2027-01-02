@@ -1,5 +1,64 @@
 # Changelog
 
+## [6.16.0](https://github.com/ikari-pl/konCePCja/compare/v6.15.0...v6.16.0) (2027-01-01)
+
+
+### Features
+
+* **audio:** give disk sounds and tape hiss independent volume controls ([fb85bb4](https://github.com/ikari-pl/konCePCja/commit/fb85bb49b75249fadd354706342fda31fa822ec7))
+* **audio:** give disk sounds and tape hiss independent volume controls ([5207bbc](https://github.com/ikari-pl/konCePCja/commit/5207bbc493b0f6e043ca5a3cb1d22e46fa00d398))
+* **ipc:** report the Plus split registers (&6801-&6803) in regs asic ([dac1f1d](https://github.com/ikari-pl/konCePCja/commit/dac1f1d027f89b32fc749504a976dec78b15a618))
+
+
+### Bug Fixes
+
+* **asic:** show the pixels lost during Plus sprite RAM writes ([9d0bb8e](https://github.com/ikari-pl/konCePCja/commit/9d0bb8e5a0ca3f5e0c4be8778ab35baeab981fb9))
+* **build:** omit the SDL input helper in UI-free debug builds ([5d25706](https://github.com/ikari-pl/konCePCja/commit/5d257067b233b38d8b1ee90e380f519719a1dced))
+* **config:** allow moving the fallback path on return ([a0d70ae](https://github.com/ikari-pl/konCePCja/commit/a0d70ae0483a23c2cd96885771e41bf55ccd036e))
+* **config:** keep Windows settings saves where the next start reads them ([6b5d44b](https://github.com/ikari-pl/konCePCja/commit/6b5d44be0d9265fbfaacdf8b40e1795e3bc992d5))
+* **config:** recover a failed Silicon Disc copy and publish saves only on success ([ef375f7](https://github.com/ikari-pl/konCePCja/commit/ef375f79ad4d541f253e7472eca67f0e25e455c2))
+* **config:** retry failed window layout copies before switching profiles ([9785fa0](https://github.com/ikari-pl/konCePCja/commit/9785fa070f480c5fdb0031952c3492ec17f92c17))
+* **config:** save settings to the profile when the loaded file is read-only ([5907874](https://github.com/ikari-pl/konCePCja/commit/5907874de1dd34eb908d8ea690c98b2eb7630ea3))
+* **config:** save settings to the profile when the loaded file is read-only ([0b6fc4a](https://github.com/ikari-pl/konCePCja/commit/0b6fc4a8007ecf5b6d8faf4aa6e69958017fe9bf))
+* **connect:** cancel a pending connection when the frontend quits ([02da59d](https://github.com/ikari-pl/konCePCja/commit/02da59d5d5e21a86cbebbc68f18a13fced76e3af))
+* **input:** aim the light gun at the displayed BASIC row ([deaa8bd](https://github.com/ikari-pl/konCePCja/commit/deaa8bda5336d5a6c916a7fda9384d9ff46e59bf))
+* **input:** let "input gun move" aim without a window ([51d5e33](https://github.com/ikari-pl/konCePCja/commit/51d5e33cb5804fa8d07b9d9f56d6f9667eaa72c5))
+* **input:** let "input gun move" aim without a window ([16ca606](https://github.com/ikari-pl/konCePCja/commit/16ca606fc5a28dbefac0cdd318b65db4f6870480))
+* **input:** map gun aim from the top of the active raster (beads-1x7e) ([92c3170](https://github.com/ikari-pl/konCePCja/commit/92c31703cedd3ba91a24d74b15fa3c9dd5032553))
+* **macos:** avoid identifying user files without a shipped list ([9e88e93](https://github.com/ikari-pl/konCePCja/commit/9e88e93dcaec2a455e87d89bf96d81cc3e2d6a24))
+* **macos:** call the app konCePCja in the menu bar ([ce9fc1b](https://github.com/ikari-pl/konCePCja/commit/ce9fc1b6f69c7fe9d179ebbc9b52ce41c04751f4))
+* **macos:** call the app konCePCja in the menu bar ([c50c704](https://github.com/ikari-pl/konCePCja/commit/c50c7041e6951634746f67d25c545ffe17e7d136))
+* **macos:** check legacy paths against the manifest and test bundle restarts ([a9cc39c](https://github.com/ikari-pl/konCePCja/commit/a9cc39cc0f9d3439dc640fb12b4be309c8892483))
+* **macos:** do not leave the user's files behind in folders the app ships ([cafc8a5](https://github.com/ikari-pl/konCePCja/commit/cafc8a5adfd51e4294c390ca4a8a5e0b44fe4fe1))
+* **macos:** do not leave the user's files behind in folders the app ships ([d4175b9](https://github.com/ikari-pl/konCePCja/commit/d4175b940a174bd73eedc4a78e81721b239b656f))
+* **macos:** leave ROM serialization to the settings change ([7935e03](https://github.com/ikari-pl/konCePCja/commit/7935e031cbc076f855c020be01d125a4e8029787))
+* **macos:** protect configured ROMs and images left inside the app ([3192fc9](https://github.com/ikari-pl/konCePCja/commit/3192fc9709e03dc22b42f36fc02648b38c4571e3))
+* **macos:** recognize signature files without hiding user folders ([bef6d56](https://github.com/ikari-pl/konCePCja/commit/bef6d563e1eb15cc8f24679d0d8c5fd06440861a))
+* **macos:** remember unrelated bundle files when inspection cancels moves ([18e42bd](https://github.com/ikari-pl/konCePCja/commit/18e42bd9bf7ad73e30fac227f509777fc01f3c0b))
+* **macos:** reserve writable bundle paths before the first device write ([2665e0b](https://github.com/ikari-pl/konCePCja/commit/2665e0b750dbf97ef830283e982588809b94b374))
+* **macos:** verify source names before moving files on case-insensitive volumes ([288149c](https://github.com/ikari-pl/konCePCja/commit/288149cbfd2ff062c83d400e0ddb8274af184818))
+* **review:** keep a bundle folder that another setting still uses ([8dce370](https://github.com/ikari-pl/konCePCja/commit/8dce370149d587b92af60583a0e0444d5873ba4e))
+* **review:** never save the folder a session was started in ([97e944c](https://github.com/ikari-pl/konCePCja/commit/97e944ced01d118e8252c4fdffd4c507ee4ed156))
+* **review:** play the sound at the pace the host achieves ([0ebcfaa](https://github.com/ikari-pl/konCePCja/commit/0ebcfaa0ded2351237f531e384c90117a7de7123))
+* **review:** save the settings whole, and only where asked ([9e4923e](https://github.com/ikari-pl/konCePCja/commit/9e4923e5f6837b5a83d4050b343823fe2121e5cf))
+* **review:** say in help input that headless gun aim is in screenshot pixels ([0c24a4f](https://github.com/ikari-pl/konCePCja/commit/0c24a4f513f00fb8b91a024451b21dc214c7486d))
+* **snapshot:** restore four-bit sprite RAM and horizontal scroll on Plus ([31bfc22](https://github.com/ikari-pl/konCePCja/commit/31bfc22e5d018df7d9cad1767f044e6cee9772b8))
+* **speed:** make the Speed setting change the pace of the machine ([3c74039](https://github.com/ikari-pl/konCePCja/commit/3c740392b8c9eebd6feccbf1dddc8816ca7bb6ca))
+* **speed:** make the Speed setting change the pace of the machine ([8a37615](https://github.com/ikari-pl/konCePCja/commit/8a37615f8f0c0c42ece0a82191e72a1228ec52b9))
+* **startup:** guard firmware probes and release only mouse-driven directions ([4b32edd](https://github.com/ikari-pl/konCePCja/commit/4b32eddec40585a77e3154331e78592ff92b252f))
+* **startup:** print "No valid configuration file found" in one piece too ([cc6a686](https://github.com/ikari-pl/konCePCja/commit/cc6a686db5a571ba1413e2c7e1c5f6124827416b))
+* **startup:** print the configuration file line in one piece ([05c3296](https://github.com/ikari-pl/konCePCja/commit/05c3296d129d468a7a614187b727da99483be522))
+* synchronize IPC waits and debugger reads across frame and breakpoint transitions ([3b1c384](https://github.com/ikari-pl/konCePCja/commit/3b1c384a5c1e5e183dd548b44bda0f11137541fb))
+* **tape:** discard stale line-in samples between recordings and builds (beads-ie19) ([bbaae14](https://github.com/ikari-pl/konCePCja/commit/bbaae1414577c205878fe6e0f892044b80794292))
+* **tape:** drop stale line-in samples on stop, stream change and rebuild ([2a83e66](https://github.com/ikari-pl/konCePCja/commit/2a83e66d1e96204533f254dd86d351953f1bd905))
+* **tape:** keep the line-out motor carrier at 19 kHz at every speed ([179fab9](https://github.com/ikari-pl/konCePCja/commit/179fab97269472287e9df789b6ec0a3347175679))
+* **tape:** preserve CDT output and close live input on teardown or startup failure ([1375575](https://github.com/ikari-pl/konCePCja/commit/13755756b3f3b09f82dbd20e3bc7e72d9806bb6a))
+
+
+### Performance
+
+* **fast:** breakpoints keep the Fast tier ([cbf270c](https://github.com/ikari-pl/konCePCja/commit/cbf270cca0ef480dc6e1a03f456de660d082fe65))
+
 ## [6.15.0](https://github.com/ikari-pl/konCePCja/compare/v6.14.0...v6.15.0) (2026-12-30)
 
 
